@@ -607,7 +607,7 @@ fn test_one_unplannable_platform_writes_nothing() {
     let dir = project();
     fs::write(
         dir.path().join("cibox.ron"),
-        "(docker_release: (platforms: [WindowsAmd64]))",
+        "(docker_release: (platforms: [\"windows/amd64\"]))",
     )
     .unwrap();
 

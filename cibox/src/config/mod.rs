@@ -1,5 +1,6 @@
 pub mod android;
 pub mod aur;
+pub mod docker_platform;
 pub mod image;
 pub mod infer;
 pub mod platform;

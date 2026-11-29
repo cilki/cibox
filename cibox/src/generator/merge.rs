@@ -1838,8 +1838,8 @@ jobs:
         let facts = full_facts();
         let mut config = CiboxConfig::default();
         config.docker_release.platforms = Some(vec![
-            crate::config::DockerPlatform::LinuxAmd64,
-            crate::config::DockerPlatform::WindowsAmd64,
+            "linux/amd64".to_string(),
+            "windows/amd64".to_string(),
         ]);
         let resolved = resolve(&facts, &config);
         let file = planned_file(Platform::GitHub, &resolved, 1);
@@ -1882,8 +1882,8 @@ jobs:
         let facts = full_facts();
         let mut config = CiboxConfig::default();
         config.docker_release.platforms = Some(vec![
-            crate::config::DockerPlatform::LinuxAmd64,
-            crate::config::DockerPlatform::WindowsAmd64,
+            "linux/amd64".to_string(),
+            "windows/amd64".to_string(),
         ]);
         let resolved = resolve(&facts, &config);
         let file = planned_file(Platform::GitHub, &resolved, 1);

@@ -231,7 +231,7 @@ pub fn resolve(facts: &ProjectFacts, config: &CiboxConfig) -> Vec<ResolvedRule> 
                 .docker_release
                 .platforms
                 .clone()
-                .unwrap_or_default(),
+                .unwrap_or_else(crate::config::docker_platform::default_platforms),
             sync_readme: config.docker_release.sync_readme.unwrap_or(false),
         }),
         Box::new(Gitleaks),
@@ -364,10 +364,8 @@ mod tests {
         // Guards against a rule emitting variant job ids (like
         // docker-release-linux) without overriding owns_job_id
         let mut config = CiboxConfig::default();
-        config.docker_release.platforms = Some(vec![
-            crate::config::DockerPlatform::LinuxAmd64,
-            crate::config::DockerPlatform::WindowsAmd64,
-        ]);
+        config.docker_release.platforms =
+            Some(vec!["linux/amd64".to_string(), "windows/amd64".to_string()]);
         config.aur_release.packages = Some(vec!["a".to_string(), "b".to_string()]);
         let facts = rust_facts();
         for r in resolve(&facts, &config) {
@@ -510,7 +508,7 @@ mod tests {
             .any(|c| *c == format!("docker build -t {image} .")));
         assert!(commands
             .iter()
-            .any(|c| c.contains(&format!("docker push {image}:latest"))));
+            .any(|c| c.contains(&format!("-t {image}:latest"))));
     }
 
     #[test]
@@ -536,22 +534,42 @@ mod tests {
         fs::write(dir.path().join("Dockerfile"), "FROM alpine\n").unwrap();
         let facts = crate::detection::gather_facts(dir.path());
 
+        let release_commands = |config: &CiboxConfig| -> Vec<String> {
+            let resolved = resolve(&facts, config);
+            let release = resolved
+                .iter()
+                .find(|r| r.rule.id() == "docker-release")
+                .unwrap();
+            release
+                .rule
+                .jobs(&facts)
+                .into_iter()
+                .flat_map(|job| job.steps)
+                .filter_map(|step| match step {
+                    crate::ir::Step::Run { command, .. } => Some(command),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // Omitted: amd64 and arm64
         let mut config = CiboxConfig::default();
-        config.docker_release.platforms = Some(vec![
-            crate::config::DockerPlatform::LinuxAmd64,
-            crate::config::DockerPlatform::LinuxArm64,
-        ]);
-        let resolved = resolve(&facts, &config);
-        let release = resolved
+        assert!(release_commands(&config)
             .iter()
-            .find(|r| r.rule.id() == "docker-release")
-            .unwrap();
-        let jobs = release.rule.jobs(&facts);
-        assert!(jobs[0].steps.iter().any(|s| matches!(
-            s,
-            crate::ir::Step::Run { command, .. }
-                if command.contains("--platform linux/amd64,linux/arm64")
-        )));
+            .any(|c| c.contains("--platform linux/amd64,linux/arm64 ")));
+
+        // Any buildx platform, in the order written
+        config.docker_release.platforms =
+            Some(vec!["linux/s390x".to_string(), "linux/arm/v6".to_string()]);
+        assert!(release_commands(&config)
+            .iter()
+            .any(|c| c.contains("--platform linux/s390x,linux/arm/v6 ")));
+
+        // Empty: a plain build on the runner
+        config.docker_release.platforms = Some(Vec::new());
+        let commands = release_commands(&config);
+        assert!(!commands.iter().any(|c| c.contains("buildx")), "{commands:?}");
+        assert!(commands.iter().any(|c| c.starts_with("docker build ")));
     }
 
     #[test]

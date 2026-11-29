@@ -1,6 +1,6 @@
 use super::Rule;
 use crate::config::image::{registry_host, with_tag_suffix};
-use crate::config::DockerPlatform;
+use crate::config::docker_platform;
 use crate::detection::ProjectFacts;
 use crate::ir::{Job, Stage, Step};
 
@@ -62,16 +62,17 @@ const READ_VERSION: &str = "version=\"$(git describe --tags --exact-match)\"; ";
 /// name uses Docker Hub itself. Login is skipped at runtime when the
 /// credentials aren't configured.
 ///
-/// With `platforms` set, linux targets build in a single buildx+QEMU job.
-/// `WindowsAmd64` cannot be emulated, so it gets its own Windows-runner job
+/// Linux `platforms` build in a single buildx job, with QEMU set up for
+/// foreign architectures. `windows/amd64` cannot be emulated, so it gets its own Windows-runner job
 /// (the same Dockerfile must support a Windows base image); when linux and
 /// windows are mixed, both jobs push staging tags and a final job merges them
 /// into one multi-platform manifest. The staging tags are derived from
 /// `image`, folding into whatever tag it already carries.
 pub struct DockerRelease {
     pub image: String,
-    /// Target platforms; empty = single-arch build/push on the host runner
-    pub platforms: Vec<DockerPlatform>,
+    /// Target buildx platforms, e.g. "linux/arm64"; empty = single-arch
+    /// build/push on the host runner
+    pub platforms: Vec<String>,
     /// Push README.md as the Docker Hub repository description after the
     /// release; no effect for ghcr.io images or Windows-only releases, and
     /// skipped at runtime when the credentials or the README are missing
@@ -212,7 +213,7 @@ impl DockerRelease {
     fn buildx_steps(
         &self,
         facts: &ProjectFacts,
-        linux: &[DockerPlatform],
+        linux: &[String],
         tag: Option<&str>,
     ) -> Vec<Step> {
         let mut steps = vec![
@@ -220,18 +221,14 @@ impl DockerRelease {
             Step::run("Login to registry", self.login_command()),
         ];
         // QEMU is only needed to emulate foreign architectures
-        if linux.iter().any(|p| *p != DockerPlatform::LinuxAmd64) {
+        if linux.iter().any(|p| docker_platform::needs_emulation(p)) {
             steps.push(Step::run(
                 "Set up QEMU",
                 "docker run --privileged --rm tonistiigi/binfmt --install all",
             ));
         }
         steps.push(Step::run("Set up buildx", "docker buildx create --use"));
-        let platform_list = linux
-            .iter()
-            .map(|p| p.as_str())
-            .collect::<Vec<_>>()
-            .join(",");
+        let platform_list = linux.join(",");
         let (read_version, tag_flags) = match tag {
             Some(tag) => ("", format!("-t {tag}")),
             None => (READ_VERSION, self.release_tag_flags()),
@@ -314,10 +311,10 @@ impl Rule for DockerRelease {
     }
 
     fn jobs(&self, facts: &ProjectFacts) -> Vec<Job> {
-        let (windows, linux): (Vec<DockerPlatform>, Vec<DockerPlatform>) =
-            DockerPlatform::normalize(&self.platforms)
+        let (windows, linux): (Vec<String>, Vec<String>) =
+            docker_platform::normalize(&self.platforms)
                 .into_iter()
-                .partition(|p| p.is_windows());
+                .partition(|p| docker_platform::is_windows(p));
 
         match (linux.is_empty(), windows.is_empty()) {
             // No linux targets: one plain build/push of the final tag, on a
@@ -457,8 +454,16 @@ mod tests {
     fn test_linux_multiarch_uses_one_buildx_job() {
         let rule = DockerRelease {
             image: "owner/app".to_string(),
-            // Deliberately unsorted; the emitted list is in ALL order
-            platforms: vec![DockerPlatform::LinuxArm64, DockerPlatform::LinuxAmd64],
+            // Kept in the order written, duplicates dropped
+            platforms: [
+                "linux/arm64",
+                "linux/amd64",
+                "linux/arm/v7",
+                "linux/ppc64le",
+                "linux/arm64",
+            ]
+            .map(String::from)
+            .to_vec(),
             sync_readme: false,
         };
         let jobs = rule.jobs(&docker_facts());
@@ -470,7 +475,7 @@ mod tests {
         assert_eq!(
             run_command(job, "Build and push image"),
             "version=\"$(git describe --tags --exact-match)\"; \
-             docker buildx build --platform linux/amd64,linux/arm64 \
+             docker buildx build --platform linux/arm64,linux/amd64,linux/arm/v7,linux/ppc64le \
              -t owner/app:latest -t \"owner/app:$version\" --push ."
         );
         assert_eq!(
@@ -484,7 +489,7 @@ mod tests {
     fn test_amd64_only_skips_qemu() {
         let rule = DockerRelease {
             image: "owner/app".to_string(),
-            platforms: vec![DockerPlatform::LinuxAmd64],
+            platforms: vec!["linux/amd64".to_string()],
             sync_readme: false,
         };
         let job = &rule.jobs(&docker_facts())[0];
@@ -504,7 +509,7 @@ mod tests {
     fn test_mixed_platforms_stage_and_merge() {
         let rule = DockerRelease {
             image: "owner/app".to_string(),
-            platforms: vec![DockerPlatform::WindowsAmd64, DockerPlatform::LinuxArm64],
+            platforms: vec!["windows/amd64".to_string(), "linux/arm64".to_string()],
             sync_readme: false,
         };
         let jobs = rule.jobs(&docker_facts());
@@ -557,7 +562,7 @@ mod tests {
     fn test_mixed_platforms_keep_an_existing_tag() {
         let rule = DockerRelease {
             image: "ghcr.io/owner/app:edge".to_string(),
-            platforms: vec![DockerPlatform::WindowsAmd64, DockerPlatform::LinuxAmd64],
+            platforms: vec!["windows/amd64".to_string(), "linux/amd64".to_string()],
             sync_readme: false,
         };
         let jobs = rule.jobs(&docker_facts());
@@ -605,7 +610,7 @@ mod tests {
     fn test_windows_only_is_single_windows_job() {
         let rule = DockerRelease {
             image: "owner/app".to_string(),
-            platforms: vec![DockerPlatform::WindowsAmd64],
+            platforms: vec!["windows/amd64".to_string()],
             sync_readme: false,
         };
         let jobs = rule.jobs(&docker_facts());
@@ -698,7 +703,7 @@ mod tests {
     fn test_ghcr_permission_covers_every_pushing_job() {
         let rule = DockerRelease {
             image: "ghcr.io/owner/app".to_string(),
-            platforms: vec![DockerPlatform::WindowsAmd64, DockerPlatform::LinuxArm64],
+            platforms: vec!["windows/amd64".to_string(), "linux/arm64".to_string()],
             sync_readme: false,
         };
         for job in rule.jobs(&docker_facts()) {
@@ -758,8 +763,8 @@ mod tests {
         // to travel in docker's own environment, forwarded by name.
         for platforms in [
             vec![],
-            vec![DockerPlatform::LinuxAmd64, DockerPlatform::LinuxArm64],
-            vec![DockerPlatform::WindowsAmd64, DockerPlatform::LinuxArm64],
+            vec!["linux/amd64".to_string(), "linux/arm64".to_string()],
+            vec!["windows/amd64".to_string(), "linux/arm64".to_string()],
         ] {
             let rule = DockerRelease {
                 image: "owner/app".to_string(),
@@ -809,7 +814,7 @@ mod tests {
         // checkout, so a bind mount of it would resolve to nothing there.
         // Stdin reaches the container wherever the daemon runs, and carries
         // the README alone rather than any of the checkout.
-        for platforms in [vec![], vec![DockerPlatform::LinuxArm64]] {
+        for platforms in [vec![], vec!["linux/arm64".to_string()]] {
             let rule = DockerRelease {
                 image: "owner/app".to_string(),
                 platforms,
@@ -830,7 +835,7 @@ mod tests {
     fn test_sync_readme_in_buildx_job() {
         let rule = DockerRelease {
             image: "owner/app".to_string(),
-            platforms: vec![DockerPlatform::LinuxAmd64, DockerPlatform::LinuxArm64],
+            platforms: vec!["linux/amd64".to_string(), "linux/arm64".to_string()],
             sync_readme: true,
         };
         let jobs = rule.jobs(&docker_facts());
@@ -842,7 +847,7 @@ mod tests {
     fn test_sync_readme_merge_job_gets_checkout() {
         let rule = DockerRelease {
             image: "owner/app".to_string(),
-            platforms: vec![DockerPlatform::WindowsAmd64, DockerPlatform::LinuxArm64],
+            platforms: vec!["windows/amd64".to_string(), "linux/arm64".to_string()],
             sync_readme: true,
         };
         let jobs = rule.jobs(&docker_facts());
@@ -863,7 +868,7 @@ mod tests {
     fn test_sync_readme_ignored_for_ghcr() {
         let rule = DockerRelease {
             image: "ghcr.io/owner/app".to_string(),
-            platforms: vec![DockerPlatform::WindowsAmd64, DockerPlatform::LinuxArm64],
+            platforms: vec!["windows/amd64".to_string(), "linux/arm64".to_string()],
             sync_readme: true,
         };
         let jobs = rule.jobs(&docker_facts());
@@ -880,7 +885,7 @@ mod tests {
     fn test_sync_readme_ignored_on_windows_runner() {
         let rule = DockerRelease {
             image: "owner/app".to_string(),
-            platforms: vec![DockerPlatform::WindowsAmd64],
+            platforms: vec!["windows/amd64".to_string()],
             sync_readme: true,
         };
         let jobs = rule.jobs(&docker_facts());

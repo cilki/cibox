@@ -774,14 +774,15 @@ mod tests {
             line.trim_start_matches('│').to_string()
         };
 
-        for knob in ["image_name:", "sync_readme", "linux/amd64", "add version…"] {
+        for knob in ["image_name:", "sync_readme", "platforms:", "add version…"] {
             let row = row(knob);
             assert!(row.starts_with("       "), "{knob}: {row:?}");
             assert!(!row.starts_with("        "), "{knob}: {row:?}");
         }
-        // The two boolean knobs are checkboxes, the rest are not
+        // The boolean knob is a checkbox, the rest are not
         assert!(row("sync_readme").contains("[ ]"));
-        assert!(row("linux/amd64").contains("[ ]"));
+        assert!(!row("platforms:").contains("[ ]"));
+        assert!(row("platforms:").contains("linux/amd64, linux/arm64"));
         assert!(!row("image_name:").contains("[ ]"));
     }
 

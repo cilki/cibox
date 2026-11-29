@@ -179,17 +179,18 @@ pub struct DockerReleaseRule {
     /// Image name, e.g. "fossable/cibox". Setting it on either docker rule
     /// applies to both; the default is derived from the git remote. Must be a
     /// valid docker reference: lowercase, optionally with a registry host and
-    /// a `:tag` — though not a tag when `platforms` is set, since multi-arch
-    /// staging tags are appended to it.
+    /// a `:tag`, which the release tags keep as a prefix.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image_name: Option<String>,
-    /// Target platforms for a multi-arch image, e.g. [LinuxAmd64, LinuxArm64].
-    /// Omit for a plain single-arch build on the host runner. Linux platforms
-    /// build in one buildx+QEMU job; WindowsAmd64 adds a Windows-runner job
+    /// Target platforms, as `docker buildx build --platform` takes them, e.g.
+    /// ["linux/amd64", "linux/arm64", "linux/arm/v7", "linux/ppc64le"]. Omit
+    /// for ["linux/amd64", "linux/arm64"]; [] for a plain single-arch build
+    /// on the host runner. Linux platforms build in one buildx job, with QEMU
+    /// for foreign architectures; "windows/amd64" adds a Windows-runner job
     /// (GitHub/Gitea only, and the Dockerfile must support a Windows base) and
     /// the final tag becomes a merged multi-platform manifest.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub platforms: Option<Vec<DockerPlatform>>,
+    pub platforms: Option<Vec<String>>,
     /// Sync README.md to the Docker Hub repository description during the
     /// release job (via chko/docker-pushrm, reusing DOCKER_USERNAME and
     /// DOCKER_PASSWORD). Docker Hub only — ignored for ghcr.io images and
@@ -242,55 +243,6 @@ pub struct AndroidBuildRule {
     /// "nightly", or "x.y[.z]". Ignored when there is no Rust crate to build.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rust_toolchain: Option<String>,
-}
-
-/// A target platform for a multi-arch docker image
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DockerPlatform {
-    /// linux/amd64
-    LinuxAmd64,
-    /// linux/arm64
-    LinuxArm64,
-    /// linux/arm/v7 (32-bit ARM)
-    LinuxArmV7,
-    /// linux/riscv64
-    LinuxRiscv64,
-    /// windows/amd64 — built on a Windows runner; GitHub/Gitea only
-    WindowsAmd64,
-}
-
-impl DockerPlatform {
-    pub const ALL: [DockerPlatform; 5] = [
-        DockerPlatform::LinuxAmd64,
-        DockerPlatform::LinuxArm64,
-        DockerPlatform::LinuxArmV7,
-        DockerPlatform::LinuxRiscv64,
-        DockerPlatform::WindowsAmd64,
-    ];
-
-    /// The docker platform string, e.g. "linux/amd64"
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            DockerPlatform::LinuxAmd64 => "linux/amd64",
-            DockerPlatform::LinuxArm64 => "linux/arm64",
-            DockerPlatform::LinuxArmV7 => "linux/arm/v7",
-            DockerPlatform::LinuxRiscv64 => "linux/riscv64",
-            DockerPlatform::WindowsAmd64 => "windows/amd64",
-        }
-    }
-
-    pub fn is_windows(&self) -> bool {
-        matches!(self, DockerPlatform::WindowsAmd64)
-    }
-
-    /// `selected` deduplicated and in [`Self::ALL`] order — the one order a
-    /// platform list has, whichever order it was written or clicked in
-    pub fn normalize(selected: &[DockerPlatform]) -> Vec<DockerPlatform> {
-        Self::ALL
-            .into_iter()
-            .filter(|p| selected.contains(p))
-            .collect()
-    }
 }
 
 /// Whether a value still holds every one of its defaults. A rule entry that
@@ -432,6 +384,7 @@ pub fn parse_config(ron_str: &str) -> Result<CiboxConfig> {
             }
         })?;
     validate_image_names(&config)?;
+    validate_docker_platforms(&config)?;
     validate_aur_packages(&config)?;
     validate_android_build(&config)?;
     validate_versions(&config)?;
@@ -506,6 +459,23 @@ fn validate_image_name(field: &str, name: Option<&str>) -> Result<()> {
         ),
         _ => Ok(()),
     }
+}
+
+/// Platforms are interpolated into `docker buildx build --platform <list>` in
+/// the generated pipeline, so a malformed one is a config error rather than
+/// something to quietly rewrite.
+fn validate_docker_platforms(config: &CiboxConfig) -> Result<()> {
+    for platform in config.docker_release.platforms.iter().flatten() {
+        if !crate::config::docker_platform::is_valid_platform(platform) {
+            anyhow::bail!(
+                "docker_release.platforms entry {platform:?} is not a platform \
+                 cibox can build: \"linux/<arch>\" or \"linux/<arch>/<variant>\" \
+                 as docker buildx takes it (e.g. \"linux/arm64\", \"linux/arm/v7\"), \
+                 or \"windows/amd64\"."
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Package names are interpolated into `git clone ssh://aur@.../<pkg>.git` in
@@ -666,26 +636,49 @@ mod tests {
 
     #[test]
     fn test_parse_docker_platforms() {
-        let config =
-            parse_config(r#"(docker_release: (platforms: [LinuxArm64, WindowsAmd64]))"#).unwrap();
+        let config = parse_config(
+            r#"(docker_release: (platforms: ["linux/arm/v7", "linux/s390x", "windows/amd64"]))"#,
+        )
+        .unwrap();
         assert_eq!(
             config.docker_release.platforms,
             Some(vec![
-                DockerPlatform::LinuxArm64,
-                DockerPlatform::WindowsAmd64
+                "linux/arm/v7".to_string(),
+                "linux/s390x".to_string(),
+                "windows/amd64".to_string(),
             ])
         );
         assert_eq!(config.docker_release.enabled, None);
     }
 
     #[test]
+    fn test_malformed_docker_platform_rejected() {
+        for platform in ["linux/amd64 --push", "windows/arm64", "Linux/AMD64", "arm64"] {
+            let err = parse_config(&format!(
+                r#"(docker_release: (platforms: ["{platform}"]))"#
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("docker_release.platforms"), "{platform}: {err}");
+        }
+        // The enum spelling from before platforms were buildx strings
+        assert!(parse_config("(docker_release: (platforms: [LinuxAmd64]))").is_err());
+    }
+
+    #[test]
     fn test_docker_platforms_round_trip() {
         let mut config = CiboxConfig::default();
         config.docker_release.platforms =
-            Some(vec![DockerPlatform::LinuxAmd64, DockerPlatform::LinuxArm64]);
+            Some(vec!["linux/amd64".to_string(), "linux/ppc64le".to_string()]);
         let ron_str = serialize_config(&config).unwrap();
         assert!(ron_str.contains("platforms"), "{ron_str}");
         assert!(!ron_str.contains("image_name"), "{ron_str}");
+        assert_eq!(parse_config(&ron_str).unwrap(), config);
+
+        // An empty list (single-arch) is an override of its own, not the default
+        config.docker_release.platforms = Some(Vec::new());
+        assert!(!config.is_default());
+        let ron_str = serialize_config(&config).unwrap();
         assert_eq!(parse_config(&ron_str).unwrap(), config);
     }
 

@@ -227,22 +227,29 @@ skipped when the credentials aren't configured or there is no `README.md`.
 
 #### Multi-arch images
 
-`docker-release` builds a single image for the runner's own architecture by
-default. Listing `platforms` turns it into a multi-arch build:
+`docker-release` builds a multi-arch image for `linux/amd64` and `linux/arm64`
+by default. `platforms` picks the targets, written as
+`docker buildx build --platform` takes them:
 
 ```ron
 (
     docker_release: (
         image_name: "ghcr.io/example/app",
-        platforms: [LinuxAmd64, LinuxArm64],
+        platforms: ["linux/amd64", "linux/arm64", "linux/arm/v7", "linux/s390x"],
     ),
 )
 ```
 
-The available platforms are `LinuxAmd64`, `LinuxArm64`, `LinuxArmV7`,
-`LinuxRiscv64`, and `WindowsAmd64`. Linux targets build together in one
-`docker buildx` job, with QEMU set up when a foreign architecture is
-involved. `WindowsAmd64` can't be emulated, so it gets its own job on a
+Any `linux/<arch>` or `linux/<arch>/<variant>` is accepted. `cibox validate`
+checks the format, not a list of architectures, so whether one is supported is
+up to buildx. The list keeps the order it was written in, with duplicates
+dropped. `platforms: []` goes back to a plain `docker build` + `docker push`
+for the runner's own architecture (the editor's platforms row takes `host` for
+that). Linux targets build together in one `docker buildx` job, with QEMU set
+up when any architecture other than amd64 is involved — which the default
+always does, and which needs privileged containers on GitLab and CircleCI.
+`windows/amd64` is the one Windows platform: it can't be emulated, so it gets
+its own job on a
 Windows runner — that means GitHub Actions or Gitea Actions only (GitLab and
 CircleCI refuse to generate), and the same Dockerfile has to work from a
 Windows base image. Mixing Linux and Windows targets emits three jobs: the

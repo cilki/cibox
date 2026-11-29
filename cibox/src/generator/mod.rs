@@ -120,7 +120,7 @@ pub fn plan(
             if let Some(job) = jobs.iter().find(|j| j.runs_on == crate::ir::RunnerOs::Windows) {
                 bail!(
                     "job '{}' needs a Windows runner, which is only supported on GitHub/Gitea; \
-                     remove WindowsAmd64 from docker_release.platforms or switch platform",
+                     remove \"windows/amd64\" from docker_release.platforms or switch platform",
                     job.id
                 );
             }
@@ -567,8 +567,8 @@ mod tests {
         let facts = full_facts();
         let mut config = CiboxConfig::default();
         config.docker_release.platforms = Some(vec![
-            crate::config::DockerPlatform::LinuxAmd64,
-            crate::config::DockerPlatform::WindowsAmd64,
+            "linux/amd64".to_string(),
+            "windows/amd64".to_string(),
         ]);
         let resolved = resolve(&facts, &config);
 
@@ -590,7 +590,7 @@ mod tests {
         let facts = full_facts();
         let mut config = CiboxConfig::default();
         config.docker_release.platforms =
-            Some(vec![crate::config::DockerPlatform::WindowsAmd64]);
+            Some(vec!["windows/amd64".to_string()]);
         let resolved = resolve(&facts, &config);
 
         for platform in [Platform::GitLab, Platform::CircleCI] {

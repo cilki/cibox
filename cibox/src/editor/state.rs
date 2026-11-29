@@ -1,4 +1,5 @@
-use crate::config::{serialize_config, target_platforms, CiboxConfig, DockerPlatform};
+use crate::config::docker_platform;
+use crate::config::{serialize_config, target_platforms, CiboxConfig};
 use crate::detection::ProjectFacts;
 use crate::editor::ui::PreviewDiff;
 use crate::error::Result;
@@ -75,6 +76,8 @@ pub enum TextKnob {
     /// on either rule applies to both, so all the row records is which
     /// field an edit writes to.
     ImageName { release: bool },
+    /// docker-release's `platforms`
+    DockerPlatforms,
     /// aur-release's `packages`
     AurPackages,
     /// android-build's `dir`
@@ -90,6 +93,7 @@ impl TextKnob {
     pub fn label(&self) -> &'static str {
         match self {
             TextKnob::ImageName { .. } => "image_name",
+            TextKnob::DockerPlatforms => "platforms",
             TextKnob::AurPackages => "packages",
             TextKnob::AndroidDir => "dir",
             TextKnob::AndroidAptPackages => "apt_packages",
@@ -102,6 +106,11 @@ impl TextKnob {
             TextKnob::ImageName { .. } => {
                 "Image name, e.g. \"fossable/cibox\"; applies to both docker rules. Press \
                  Enter to edit."
+            }
+            TextKnob::DockerPlatforms => {
+                "Comma-separated buildx platforms to release, e.g. \"linux/amd64, linux/arm64, \
+                 linux/arm/v7\"; \"windows/amd64\" adds a Windows-runner job. \"host\" builds \
+                 only for the runner's own architecture. Press Enter to edit."
             }
             TextKnob::AurPackages => {
                 "Comma-separated AUR package names, one release job each; the default is \
@@ -129,15 +138,12 @@ impl TextKnob {
 pub enum Checkbox {
     /// docker-release's `sync_readme`
     SyncReadme,
-    /// One entry of docker-release's `platforms`
-    Arch(DockerPlatform),
 }
 
 impl Checkbox {
     pub fn label(&self) -> &'static str {
         match self {
             Checkbox::SyncReadme => "sync_readme",
-            Checkbox::Arch(arch) => arch.as_str(),
         }
     }
 
@@ -147,12 +153,13 @@ impl Checkbox {
                                      release; needs DOCKER_USERNAME/DOCKER_PASSWORD. Docker Hub \
                                      only. Press Enter to toggle."
                 .to_string(),
-            Checkbox::Arch(arch) => {
-                format!("Include {} in the released multi-arch image", arch.as_str())
-            }
         }
     }
 }
+
+/// What the platforms row shows, and accepts, for an empty `platforms`
+/// list: a plain build for the runner's own architecture
+const HOST_PLATFORMS: &str = "host";
 
 pub struct EditorState {
     // Project context
@@ -288,6 +295,16 @@ impl EditorState {
                 },
                 crate::rules::docker_image(&self.facts, &self.config),
             ),
+            TextKnob::DockerPlatforms => {
+                let shown = |platforms: &Vec<String>| match platforms.as_slice() {
+                    [] => HOST_PLATFORMS.to_string(),
+                    platforms => platforms.join(", "),
+                };
+                from_override(
+                    self.config.docker_release.platforms.as_ref().map(shown),
+                    shown(&docker_platform::default_platforms()),
+                )
+            }
             TextKnob::AurPackages => (
                 joined(&self.config.aur_release.packages),
                 crate::rules::aur_packages(&self.facts, &self.config).join(", "),
@@ -320,6 +337,19 @@ impl EditorState {
                 } else {
                     self.config.docker_build.image_name = override_value;
                 }
+            }
+            // Entries buildx couldn't take are dropped; the default list, or
+            // nothing at all, removes the override
+            TextKnob::DockerPlatforms => {
+                self.config.docker_release.platforms = if value.eq_ignore_ascii_case(HOST_PLATFORMS)
+                {
+                    Some(Vec::new())
+                } else {
+                    let platforms = comma_list(value, docker_platform::coerce_platform);
+                    (!platforms.is_empty())
+                        .then_some(platforms)
+                        .filter(|platforms| *platforms != docker_platform::default_platforms())
+                };
             }
             TextKnob::AurPackages => {
                 let packages = comma_list(value, |name| {
@@ -405,26 +435,14 @@ impl EditorState {
             .map(|knob| self.text_knob_row(knob))
             .collect(),
             "docker-build" => vec![self.text_knob_row(TextKnob::ImageName { release: false })],
-            "docker-release" => {
-                let mut rows = vec![
-                    self.text_knob_row(TextKnob::ImageName { release: true }),
-                    Row::Checkbox {
-                        knob: Checkbox::SyncReadme,
-                        value: self.config.docker_release.sync_readme.unwrap_or(false),
-                    },
-                ];
-                let selected = self
-                    .config
-                    .docker_release
-                    .platforms
-                    .clone()
-                    .unwrap_or_default();
-                rows.extend(DockerPlatform::ALL.map(|arch| Row::Checkbox {
-                    knob: Checkbox::Arch(arch),
-                    value: selected.contains(&arch),
-                }));
-                rows
-            }
+            "docker-release" => vec![
+                self.text_knob_row(TextKnob::ImageName { release: true }),
+                Row::Checkbox {
+                    knob: Checkbox::SyncReadme,
+                    value: self.config.docker_release.sync_readme.unwrap_or(false),
+                },
+                self.text_knob_row(TextKnob::DockerPlatforms),
+            ],
             _ => Vec::new(),
         }
     }
@@ -619,30 +637,13 @@ impl EditorState {
         self.auto_save_ron();
     }
 
-    /// Flip one boolean knob. The off state matches the default in both
-    /// cases — `sync_readme` unset, `platforms` empty — so it collapses back
-    /// to "unset" and cibox.ron stays delta-only.
+    /// Flip one boolean knob. The off state matches the default, so it
+    /// collapses back to "unset" and cibox.ron stays delta-only.
     pub fn toggle_checkbox(&mut self, knob: Checkbox) {
         match knob {
             Checkbox::SyncReadme => {
                 let new = !self.config.docker_release.sync_readme.unwrap_or(false);
                 self.config.docker_release.sync_readme = new.then_some(true);
-            }
-            Checkbox::Arch(arch) => {
-                let mut selected = self
-                    .config
-                    .docker_release
-                    .platforms
-                    .clone()
-                    .unwrap_or_default();
-                if let Some(pos) = selected.iter().position(|p| *p == arch) {
-                    selected.remove(pos);
-                } else {
-                    selected.push(arch);
-                }
-                // Stored in ALL order, so the file doesn't record click order
-                let selected = DockerPlatform::normalize(&selected);
-                self.config.docker_release.platforms = (!selected.is_empty()).then_some(selected);
             }
         }
         self.refresh();
@@ -1037,11 +1038,14 @@ mod tests {
                 ..
             }
         ));
-        // image_name + sync_readme + one row per DockerPlatform
-        assert_eq!(
-            state.rows.len(),
-            collapsed_len + 2 + DockerPlatform::ALL.len()
-        );
+        assert!(matches!(
+            state.rows[idx + 3],
+            Row::TextKnob {
+                knob: TextKnob::DockerPlatforms,
+                ..
+            }
+        ));
+        assert_eq!(state.rows.len(), collapsed_len + 3);
 
         // Collapsing from a child row jumps back to the parent
         state.cursor = idx + 2;
@@ -1234,47 +1238,76 @@ mod tests {
         assert!(state.config.is_default());
     }
 
-    /// Index of the row holding a given checkbox
-    fn checkbox_index(state: &EditorState, knob: Checkbox) -> usize {
-        state
-            .rows
-            .iter()
-            .position(|r| matches!(r, Row::Checkbox { knob: k, .. } if *k == knob))
-            .unwrap()
-    }
-
     #[test]
-    fn test_arch_toggle_is_delta_only() {
+    fn test_platforms_editing_is_delta_only() {
         let dir = docker_dir();
         let mut state = state_for(dir.path());
 
         state.cursor = rule_index(&state, "docker-release");
         state.expand_current();
-
-        // Activating an arch row flips that arch and nothing else
-        let toggle = |state: &mut EditorState, arch| {
-            state.cursor = checkbox_index(state, Checkbox::Arch(arch));
+        let row = state
+            .rows
+            .iter()
+            .position(|r| {
+                matches!(
+                    r,
+                    Row::TextKnob {
+                        knob: TextKnob::DockerPlatforms,
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+        let commit = |state: &mut EditorState, typed: &str| {
+            state.cursor = row;
             state.activate_current();
+            clear_input(state);
+            for c in typed.chars() {
+                state.input_push(c);
+            }
+            state.commit_input();
         };
-        toggle(&mut state, DockerPlatform::LinuxArm64);
-        toggle(&mut state, DockerPlatform::LinuxAmd64);
-        assert_eq!(state.config.docker_release.sync_readme, None);
-        // Stored in ALL order regardless of toggle order
+
+        // The row starts out showing the default
+        state.cursor = row;
+        state.activate_current();
+        assert_eq!(
+            state.editing(row),
+            Some("linux/amd64, linux/arm64")
+        );
+        state.cancel_input();
+
+        // Any buildx platform is kept, in the order typed; entries buildx
+        // couldn't take are dropped and duplicates collapse
+        commit(&mut state, "Linux/S390X, linux/arm/v7, not a platform, linux/s390x");
         assert_eq!(
             state.config.docker_release.platforms,
-            Some(vec![DockerPlatform::LinuxAmd64, DockerPlatform::LinuxArm64])
+            Some(vec!["linux/s390x".to_string(), "linux/arm/v7".to_string()])
         );
+        assert_eq!(state.config.docker_release.sync_readme, None);
         let ron_str = fs::read_to_string(dir.path().join("cibox.ron")).unwrap();
-        assert!(ron_str.contains("LinuxArm64"), "{ron_str}");
+        assert!(ron_str.contains("linux/arm/v7"), "{ron_str}");
+        crate::config::parse_config(&ron_str).unwrap();
         assert!(
-            generated(&state).contains("buildx"),
+            generated(&state).contains("--platform linux/s390x,linux/arm/v7"),
             "{}",
             generated(&state)
         );
 
-        // Unselecting everything removes the key entirely
-        toggle(&mut state, DockerPlatform::LinuxArm64);
-        toggle(&mut state, DockerPlatform::LinuxAmd64);
+        // "host" is the empty list: a plain build on the runner
+        commit(&mut state, "host");
+        assert_eq!(state.config.docker_release.platforms, Some(Vec::new()));
+        assert!(!generated(&state).contains("buildx"), "{}", generated(&state));
+        state.cursor = row;
+        state.activate_current();
+        assert_eq!(state.editing(row), Some("host"));
+        state.cancel_input();
+
+        // The default, or nothing usable, removes the key entirely
+        commit(&mut state, "linux/amd64,linux/arm64");
+        assert!(state.config.is_default());
+        commit(&mut state, "host");
+        commit(&mut state, "");
         assert!(state.config.is_default());
     }
 
@@ -1489,9 +1522,9 @@ mod tests {
             .filter(|(_, row)| matches!(row, Row::TextKnob { .. }))
             .map(|(index, _)| index)
             .collect();
-        // image_name twice (once per docker rule), packages, and the three
-        // android knobs
-        assert_eq!(text_knobs.len(), 6, "a text knob has no row to edit");
+        // image_name twice (once per docker rule), platforms, packages, and
+        // the three android knobs
+        assert_eq!(text_knobs.len(), 7, "a text knob has no row to edit");
 
         for index in text_knobs {
             state.cursor = index;
@@ -1534,12 +1567,13 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(rows.len(), 6, "a text knob has no row to edit");
+        assert_eq!(rows.len(), 7, "a text knob has no row to edit");
 
         for (index, knob) in rows {
             let typed = match knob {
                 TextKnob::ImageName { release: false } => "owner/build",
                 TextKnob::ImageName { release: true } => "owner/release",
+                TextKnob::DockerPlatforms => "linux/riscv64",
                 TextKnob::AurPackages => "pkgx",
                 TextKnob::AndroidDir => "other/dir",
                 TextKnob::AndroidAptPackages => "llvm",
@@ -1561,6 +1595,10 @@ mod tests {
         assert_eq!(
             state.config.docker_release.image_name.as_deref(),
             Some("owner/release")
+        );
+        assert_eq!(
+            state.config.docker_release.platforms,
+            Some(vec!["linux/riscv64".to_string()])
         );
         assert_eq!(
             state.config.aur_release.packages,
