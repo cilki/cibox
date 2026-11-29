@@ -1,8 +1,8 @@
 use crate::config::Platform;
 use crate::ir::{Job, RunnerOs, Step};
 use crate::platforms::github::models::{
-    GitHubDefaults, GitHubJob, GitHubMatrix, GitHubMatrixInclude, GitHubRunDefaults, GitHubStep,
-    GitHubStrategy, GitHubTriggerConfig, GitHubWorkflow,
+    GitHubContainer, GitHubDefaults, GitHubJob, GitHubMatrix, GitHubMatrixInclude,
+    GitHubRunDefaults, GitHubStep, GitHubStrategy, GitHubTriggerConfig, GitHubWorkflow,
 };
 use std::collections::BTreeMap;
 
@@ -221,22 +221,80 @@ const NODE_SETUP: &str = "if ! command -v node >/dev/null; then \
     rm \"/tmp/$tarball\"; \
     fi";
 
-/// Moves the scratch space of a Gitea docker job onto podman's storage.
+/// The job container of a Gitea docker job.
 ///
-/// act_runner runs even a docker job inside a job container, and the `docker`
-/// there may be podman. Since podman 6, `podman build` mounts an overlay over
-/// the build context with its upper directory under `$TMPDIR` (`/var/tmp` by
-/// default), which is on the container's overlayfs root — and the kernel
-/// refuses overlayfs as an upperdir, so every build fails with "mounting an
-/// overlay over build context directory ... invalid argument".
-/// `/var/lib/containers` is podman's root storage, the path a podman-in-a-
-/// container setup puts on host storage (the `quay.io/podman` images declare
-/// it a volume). It can't sit in the checkout instead: an upperdir inside the
-/// lowerdir is rejected as overlapping, and would land in the context too.
-/// A job that can't create it (an unprivileged host runner) keeps its TMPDIR.
-const BUILD_TMPDIR: &str = "if mkdir -p /var/lib/containers/tmp 2>/dev/null; then \
-    echo \"TMPDIR=/var/lib/containers/tmp\" >> \"$GITHUB_ENV\"; \
-    fi";
+/// act_runner runs even a docker job inside a job container, built from
+/// whatever image the runner's label names, so the `docker` there may be
+/// missing, may be podman, or may talk to the runner host's own daemon
+/// through the socket act_runner mounts in by default. None of those is the
+/// docker + buildx every other platform gets, so cibox picks the container
+/// itself: the official image with the CLI, buildx and dockerd, which the job
+/// starts for itself (see [`DOCKERD_START`]). Starting dockerd needs the
+/// container privileged, which act_runner only grants when its config sets
+/// `container.privileged`; without that the option is dropped with a warning.
+const DIND_IMAGE: &str = "docker:dind";
+const DIND_OPTIONS: &str = "--privileged";
+
+/// What [`DIND_IMAGE`] lacks for the steps cibox puts in a docker job.
+/// actions/checkout needs `node` (act_runner execs the container's own
+/// unless it downloads one) and the release jobs read their version with
+/// `git describe`. The image is Alpine, so the glibc tarball [`NODE_SETUP`]
+/// installs wouldn't run there; Alpine packages its own. There is no bash
+/// either, and act_runner settles on `sh` for the whole job before this
+/// step could install it, so every generated command is POSIX shell.
+const DIND_TOOLS: &str = "apk add --no-cache git nodejs";
+
+/// Starts the job's own dockerd in [`DIND_IMAGE`] and points every later
+/// docker command at it through `DOCKER_HOST` in `$GITHUB_ENV`.
+///
+/// The daemon listens on `/var/run/cibox-docker.sock`, not the default
+/// `/var/run/docker.sock`: act_runner bind-mounts the host's daemon there
+/// unless told not to, and a job must never build or push through the host.
+/// `DOCKER_HOST` also overrides whatever daemon the runner points jobs at.
+///
+/// act_runner replaces the image's entrypoint with `sleep`, so the `dind`
+/// script that would set the container up for a nested daemon never runs,
+/// and the job does its one essential part itself. In a privileged container
+/// on cgroup v2, `/sys/fs/cgroup` is the root of the container's own cgroup
+/// namespace. It holds every process in the container (the `sleep`, each
+/// step's shell) and delegates no controllers to its children, and the
+/// kernel's no-internal-processes rule keeps it from delegating any while
+/// processes sit in it. dockerd's containers would get no `pids`, `cpuset`
+/// or `memory` controller, and runc refuses to start a container whose
+/// limits it can't apply. So every process moves into a leaf `init` cgroup
+/// first, and the root then enables all of its controllers for its
+/// children. Processes that exit between the read and the move are skipped.
+/// Later steps are still exec'd into the root cgroup, which now can't take
+/// processes, and runc puts them into init's cgroup instead.
+///
+/// dockerd keeps its storage on `/var/lib/docker`, which the image declares
+/// a volume, so it isn't an overlayfs on the container's own overlayfs root.
+/// The job waits up to a minute for the daemon to answer, and fails with
+/// the daemon's log if it doesn't, or exits first.
+const DOCKERD_START: &str = "cg=/sys/fs/cgroup; \
+    if [ -f \"$cg/cgroup.controllers\" ] && [ -w \"$cg/cgroup.subtree_control\" ] \
+    && [ -z \"$(cat \"$cg/cgroup.subtree_control\")\" ]; then \
+    mkdir -p \"$cg/init\"; \
+    for pid in $(cat \"$cg/cgroup.procs\"); do \
+    { echo \"$pid\" > \"$cg/init/cgroup.procs\"; } 2>/dev/null || :; \
+    done; \
+    sed -e 's/ / +/g' -e 's/^/+/' < \"$cg/cgroup.controllers\" > \"$cg/cgroup.subtree_control\" \
+    || echo \"Could not delegate cgroup controllers\" >&2; \
+    fi; \
+    nohup dockerd --host=unix:///var/run/cibox-docker.sock \
+    < /dev/null > /var/log/dockerd.log 2>&1 & \
+    pid=$!; tries=0; \
+    until docker --host=unix:///var/run/cibox-docker.sock version > /dev/null 2>&1; do \
+    tries=$((tries + 1)); \
+    if [ \"$tries\" -gt 60 ] || ! kill -0 \"$pid\" 2>/dev/null; then \
+    cat /var/log/dockerd.log >&2; \
+    echo \"dockerd did not start. It needs a privileged job container: \
+    set container.privileged in the act_runner config.\" >&2; \
+    exit 1; \
+    fi; \
+    sleep 1; \
+    done; \
+    echo \"DOCKER_HOST=unix:///var/run/cibox-docker.sock\" >> \"$GITHUB_ENV\"";
 
 /// Whether every image the job runs in already ships node
 fn ships_node(job: &Job) -> bool {
@@ -248,13 +306,20 @@ fn ships_node(job: &Job) -> bool {
 }
 
 fn lower_job(job: &Job, gate: TagGate, platform: Platform) -> GitHubJob {
-    // Docker-daemon jobs run directly on the host runner
-    let container = if job.needs_docker {
+    // Gitea runs these in a job container regardless, so cibox picks it
+    let dind = platform == Platform::Gitea && job.needs_docker && job.runs_on == RunnerOs::Linux;
+    let container = if dind {
+        Some(GitHubContainer::Spec {
+            image: DIND_IMAGE.to_string(),
+            options: DIND_OPTIONS.to_string(),
+        })
+    } else if job.needs_docker {
+        // Docker-daemon jobs run directly on the host runner
         None
     } else if job.matrix.is_some() {
-        Some("${{ matrix.image }}".to_string())
+        Some(GitHubContainer::Image("${{ matrix.image }}".to_string()))
     } else {
-        job.image.clone()
+        job.image.clone().map(GitHubContainer::Image)
     };
 
     let mut steps = Vec::new();
@@ -362,6 +427,7 @@ fn lower_job(job: &Job, gate: TagGate, platform: Platform) -> GitHubJob {
     // Before the first action, which on Gitea needs the container's own node
     if platform == Platform::Gitea
         && container.is_some()
+        && !dind
         && !ships_node(job)
         && steps.iter().any(|s| s.uses.is_some())
     {
@@ -376,16 +442,25 @@ fn lower_job(job: &Job, gate: TagGate, platform: Platform) -> GitHubJob {
         );
     }
 
-    // Through $GITHUB_ENV, so it holds for every docker command that follows
-    if platform == Platform::Gitea && job.needs_docker && job.runs_on == RunnerOs::Linux {
-        steps.insert(
-            0,
-            GitHubStep {
-                name: "Set up build scratch space".to_string(),
-                uses: None,
-                run: Some(BUILD_TMPDIR.to_string()),
-                with: None,
-            },
+    // Tools before the checkout that needs node; the daemon before any
+    // docker command
+    if dind {
+        steps.splice(
+            0..0,
+            [
+                GitHubStep {
+                    name: "Set up job tools".to_string(),
+                    uses: None,
+                    run: Some(DIND_TOOLS.to_string()),
+                    with: None,
+                },
+                GitHubStep {
+                    name: "Start Docker".to_string(),
+                    uses: None,
+                    run: Some(DOCKERD_START.to_string()),
+                    with: None,
+                },
+            ],
         );
     }
 
@@ -524,8 +599,8 @@ mod tests {
             Platform::GitHub,
         );
         assert_eq!(
-            workflow.jobs["rust-test"].container.as_deref(),
-            Some("rust:1.80")
+            workflow.jobs["rust-test"].container,
+            Some(GitHubContainer::Image("rust:1.80".to_string()))
         );
         assert_eq!(workflow.jobs["docker-build"].container, None);
     }
@@ -654,7 +729,7 @@ mod tests {
                 Job::new("node-matrix", "Node test", Stage::Test)
                     .with_matrix(node_matrix)
                     .with_steps(vec![Step::checkout()]),
-                // The runner's own image provides node on the host
+                // docker:dind gets node from its own package manager
                 Job::new("docker-release", "Docker push", Stage::Deploy)
                     .with_docker()
                     .with_steps(vec![Step::checkout()]),
@@ -702,18 +777,19 @@ mod tests {
         assert_eq!(node_setup_count(&gitea, "mixed"), 1);
     }
 
-    fn build_tmpdir_count(workflow: &GitHubWorkflow, id: &str) -> usize {
+    fn step_names(workflow: &GitHubWorkflow, id: &str) -> Vec<String> {
         workflow.jobs[id]
             .steps
             .iter()
-            .filter(|s| s.run.as_deref() == Some(BUILD_TMPDIR))
-            .count()
+            .map(|s| s.name.clone())
+            .collect()
     }
 
-    /// act_runner puts docker jobs in a job container too, whose overlayfs
-    /// /var/tmp podman can't overlay the build context from
+    /// act_runner puts docker jobs in a job container too, of whatever image
+    /// the runner's label names, so cibox picks one with docker and buildx
+    /// and the job starts its own daemon there before anything else
     #[test]
-    fn test_gitea_docker_jobs_move_the_scratch_space_first() {
+    fn test_gitea_docker_jobs_run_their_own_daemon() {
         let jobs = [
             Job::new("docker-build", "Docker build", Stage::Build)
                 .with_docker()
@@ -727,48 +803,182 @@ mod tests {
                 .with_steps(vec![Step::checkout()]),
         ];
         let gitea = lower_github(&jobs, WorkflowKind::Ci, Platform::Gitea);
-        let steps = &gitea.jobs["docker-build"].steps;
-        assert_eq!(steps[0].run.as_deref(), Some(BUILD_TMPDIR));
-        assert_eq!(steps[1].uses.as_deref(), Some("actions/checkout@v4"));
-        assert_eq!(build_tmpdir_count(&gitea, "docker-build"), 1);
-        // Neither a Windows runner nor a job that runs no docker needs it
-        assert_eq!(build_tmpdir_count(&gitea, "docker-release-windows"), 0);
-        assert_eq!(build_tmpdir_count(&gitea, "rust-test"), 0);
+        let build = &gitea.jobs["docker-build"];
+        assert_eq!(
+            build.container,
+            Some(GitHubContainer::Spec {
+                image: "docker:dind".to_string(),
+                options: "--privileged".to_string(),
+            })
+        );
+        assert_eq!(
+            step_names(&gitea, "docker-build"),
+            [
+                "Set up job tools",
+                "Start Docker",
+                "Checkout code",
+                "Trust the checkout",
+                "Build"
+            ]
+        );
+        assert_eq!(build.steps[0].run.as_deref(), Some(DIND_TOOLS));
+        assert_eq!(build.steps[1].run.as_deref(), Some(DOCKERD_START));
+        // The glibc node tarball wouldn't run on Alpine
+        assert_eq!(node_setup_count(&gitea, "docker-build"), 0);
+
+        // A Windows runner has docker of its own, and a job that runs no
+        // docker needs no daemon
+        assert_eq!(gitea.jobs["docker-release-windows"].container, None);
+        for id in ["docker-release-windows", "rust-test"] {
+            assert!(
+                !step_names(&gitea, id).iter().any(|s| s == "Start Docker"),
+                "{id}"
+            );
+        }
 
         // GitHub runs docker jobs on the runner host itself
         let github = lower_github(&jobs, WorkflowKind::Ci, Platform::GitHub);
-        assert_eq!(build_tmpdir_count(&github, "docker-build"), 0);
+        assert_eq!(github.jobs["docker-build"].container, None);
+        assert_eq!(
+            step_names(&github, "docker-build"),
+            ["Checkout code", "Build"]
+        );
     }
 
-    /// Run the scratch-space step against a directory of the test's own, and
-    /// against one it can't create
     #[test]
-    fn test_build_tmpdir_is_only_set_when_it_exists() {
-        use std::fs;
-        use std::path::Path;
-        use std::process::Command;
+    fn test_dind_container_serializes_in_the_long_form() {
+        let gitea = lower_github(
+            &[Job::new("docker-build", "Docker build", Stage::Build).with_docker()],
+            WorkflowKind::Ci,
+            Platform::Gitea,
+        );
+        let yaml = serde_yaml::to_string(&gitea.jobs["docker-build"]).unwrap();
+        assert!(
+            yaml.contains("container:\n  image: docker:dind\n  options: --privileged\n"),
+            "{yaml}"
+        );
+        // And reads back the same, as merging does
+        let job: GitHubJob = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(job, gitea.jobs["docker-build"]);
+    }
 
-        let dir = tempfile::tempdir().unwrap();
-        let env_file = dir.path().join("github_env");
-        let run = |root: &Path| {
-            fs::write(&env_file, "").unwrap();
-            let script = BUILD_TMPDIR.replace("/var/lib/containers", root.to_str().unwrap());
-            let output = Command::new("sh")
+    /// A stand-in for the job container: a cgroup root and a log path of the
+    /// test's own, stub `dockerd` and `docker`, and the real tools the step
+    /// needs
+    struct DockerdStart {
+        dir: tempfile::TempDir,
+    }
+
+    impl DockerdStart {
+        fn new(dockerd: &str, docker: &str, subtree_control: &str) -> Self {
+            use std::fs;
+            use std::os::unix::fs::PermissionsExt;
+            use std::process::Command;
+
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            let cgroup = dir.path().join("cgroup");
+            fs::create_dir_all(&bin).unwrap();
+            fs::create_dir_all(&cgroup).unwrap();
+            fs::write(cgroup.join("cgroup.controllers"), "cpuset cpu pids\n").unwrap();
+            fs::write(cgroup.join("cgroup.subtree_control"), subtree_control).unwrap();
+            fs::write(cgroup.join("cgroup.procs"), "1\n7\n").unwrap();
+            fs::write(dir.path().join("github_env"), "").unwrap();
+            for (name, script) in [("dockerd", dockerd), ("docker", docker)] {
+                let path = bin.join(name);
+                let script = script.replace("{dir}", dir.path().to_str().unwrap());
+                fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            for tool in ["cat", "sed", "mkdir", "sleep", "nohup", "sh"] {
+                let found = Command::new("sh")
+                    .args(["-c", &format!("command -v {tool}")])
+                    .output()
+                    .unwrap();
+                let target = String::from_utf8(found.stdout).unwrap();
+                std::os::unix::fs::symlink(target.trim(), bin.join(tool)).unwrap();
+            }
+            DockerdStart { dir }
+        }
+
+        fn path(&self, name: &str) -> std::path::PathBuf {
+            self.dir.path().join(name)
+        }
+
+        fn read(&self, name: &str) -> String {
+            std::fs::read_to_string(self.path(name)).unwrap_or_default()
+        }
+
+        /// Runs the step as act_runner does in an image without bash
+        fn run(&self) -> std::process::Output {
+            let script = DOCKERD_START
+                .replace("/sys/fs/cgroup", self.path("cgroup").to_str().unwrap())
+                .replace(
+                    "/var/log/dockerd.log",
+                    self.path("dockerd.log").to_str().unwrap(),
+                );
+            std::process::Command::new("sh")
                 .args(["-ec", &script])
-                .env("GITHUB_ENV", &env_file)
+                .env("PATH", self.path("bin"))
+                .env("GITHUB_ENV", self.path("github_env"))
                 .output()
-                .unwrap();
-            assert!(output.status.success(), "{output:?}");
-            fs::read_to_string(&env_file).unwrap()
-        };
+                .unwrap()
+        }
+    }
 
-        let root = dir.path().join("containers");
-        assert_eq!(run(&root), format!("TMPDIR={}/tmp\n", root.display()));
-        assert!(root.join("tmp").is_dir());
+    #[test]
+    fn test_dockerd_start_delegates_cgroups_and_waits_for_its_own_daemon() {
+        // The daemon answers on the second try; it records its pid so the
+        // test can stop it
+        let start = DockerdStart::new(
+            "echo \"$@\" > {dir}/dockerd.args; echo $$ > {dir}/dockerd.pid; exec sleep 30",
+            "n=$(cat {dir}/docker.count 2>/dev/null || echo 0); echo $((n + 1)) > {dir}/docker.count; \
+             echo \"$@\" >> {dir}/docker.log; [ \"$n\" -ge 1 ]",
+            "",
+        );
+        let output = start.run();
+        let _ = std::process::Command::new("kill")
+            .arg(start.read("dockerd.pid").trim())
+            .status();
+        assert!(output.status.success(), "{output:?}");
 
-        // A path under a regular file can't be created by anyone
-        let blocked = dir.path().join("github_env").join("containers");
-        assert_eq!(run(&blocked), "");
+        // Every process moved out of the root, which then delegates every
+        // controller it has
+        assert!(start.path("cgroup/init/cgroup.procs").is_file());
+        assert_eq!(
+            start.read("cgroup/cgroup.subtree_control"),
+            "+cpuset +cpu +pids\n"
+        );
+
+        // Its own socket, never the host's, for the daemon and every client
+        let socket = "--host=unix:///var/run/cibox-docker.sock";
+        assert_eq!(start.read("dockerd.args").trim(), socket);
+        let polls = start.read("docker.log");
+        assert_eq!(polls.lines().count(), 2, "{polls}");
+        assert!(polls.lines().all(|l| l.starts_with(socket)), "{polls}");
+        assert_eq!(
+            start.read("github_env"),
+            "DOCKER_HOST=unix:///var/run/cibox-docker.sock\n"
+        );
+    }
+
+    #[test]
+    fn test_dockerd_start_fails_with_the_daemon_log_when_it_exits() {
+        // An unprivileged container: dockerd gives up straight away. The
+        // controllers are already delegated, so the cgroups are left alone.
+        let start = DockerdStart::new(
+            "echo \"failed to start daemon: operation not permitted\" >&2; exit 1",
+            "exit 1",
+            "+pids\n",
+        );
+        let output = start.run();
+        assert!(!output.status.success(), "{output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("operation not permitted"), "{stderr}");
+        assert!(stderr.contains("container.privileged"), "{stderr}");
+        assert!(!start.path("cgroup/init").exists());
+        assert_eq!(start.read("cgroup/cgroup.subtree_control"), "+pids\n");
+        assert_eq!(start.read("github_env"), "");
     }
 
     /// Run the setup step with stub `curl`, `uname` and `node`-less PATH, and
@@ -1067,8 +1277,14 @@ mod tests {
             Platform::GitHub,
         );
         let job = &workflow.jobs["rust-test"];
-        assert_eq!(job.name.as_deref(), Some("Cargo test (${{ matrix.version }})"));
-        assert_eq!(job.container.as_deref(), Some("${{ matrix.image }}"));
+        assert_eq!(
+            job.name.as_deref(),
+            Some("Cargo test (${{ matrix.version }})")
+        );
+        assert_eq!(
+            job.container,
+            Some(GitHubContainer::Image("${{ matrix.image }}".to_string()))
+        );
         let strategy = job.strategy.as_ref().unwrap();
         assert!(!strategy.fail_fast);
         assert_eq!(strategy.matrix.include.len(), 2);

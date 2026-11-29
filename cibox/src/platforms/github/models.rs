@@ -37,7 +37,7 @@ pub struct GitHubJob {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub defaults: Option<GitHubDefaults>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub container: Option<String>,
+    pub container: Option<GitHubContainer>,
     /// Replaces the workflow-level scopes for this job alone
     #[serde(skip_serializing_if = "Option::is_none")]
     pub permissions: Option<BTreeMap<String, String>>,
@@ -50,6 +50,23 @@ pub struct GitHubJob {
     pub timeout_minutes: Option<u32>,
     #[serde(rename = "if", skip_serializing_if = "Option::is_none")]
     pub if_expr: Option<String>,
+}
+
+/// A job container: the bare image shorthand, or the long form when the
+/// container needs options of its own
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum GitHubContainer {
+    Image(String),
+    Spec { image: String, options: String },
+}
+
+impl GitHubContainer {
+    pub fn image(&self) -> &str {
+        match self {
+            GitHubContainer::Image(image) | GitHubContainer::Spec { image, .. } => image,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -70,7 +70,8 @@ gitleaks, the JDK for `android-build`) runs on `buildpack-deps:stable`
 installs them in a step of its own. It uses apt-get for Debian packages, and
 for anything else downloads a pinned upstream release and checks it against
 its sha256. `aur-release` runs on `archlinux:base-devel`, because makepkg
-only exists on Arch. `android-build` installs the Android SDK at job runtime
+only exists on Arch. Gitea docker jobs run on `docker:dind` (see "Platform
+selection and managed files" below). `android-build` installs the Android SDK at job runtime
 into a cached directory inside the checkout — it is multiple GB — the same
 reasoning that relocates CARGO_HOME into the checkout in the rust rules.
 
@@ -120,17 +121,35 @@ up Node" step. If the image has no `node`, the step installs the latest
 Node.js LTS from nodejs.org, checked against the release's SHASUMS256.txt.
 Jobs on `node:*` images and jobs on the runner host don't get the step.
 
-Docker jobs have a Gitea-only step too. act_runner runs a "host" job inside a
-job container as well, and the `docker` there may be podman. Since podman 6,
-`podman build` overlays the build context with an upper directory under
-`$TMPDIR`, which defaults to `/var/tmp` on the container's overlayfs root. The
-kernel refuses that, so the build fails with `mounting an overlay over build
-context directory ... invalid argument`. Every Linux docker job on Gitea
-therefore starts with a "Set up build scratch space" step, which creates
-`/var/lib/containers/tmp` and exports it as `TMPDIR` through `$GITHUB_ENV`.
-That path is podman's root storage, which podman-in-a-container setups keep on
-host storage (the `quay.io/podman` images declare it a volume). A job that
-can't create it, like an unprivileged host runner, keeps its own `TMPDIR`.
+Docker jobs differ on Gitea too. act_runner runs even a "host" job inside a
+job container, built from whatever image the runner's label names, so the
+`docker` there may be missing, may be podman, or may reach the runner host's
+own daemon through the socket act_runner mounts in by default. Every Linux
+docker job on Gitea therefore runs in `docker:dind`, privileged, and starts a
+Docker daemon of its own, so it gets the same docker and buildx as every other
+platform and never builds or pushes through the host's daemon. Two steps come
+before the checkout:
+
+- "Set up job tools" installs `git` and `nodejs` with `apk`, since the image is
+  Alpine and the glibc Node.js the "Set up Node" step downloads wouldn't run
+  there. The image has no bash, so act_runner runs every step with `sh`.
+- "Start Docker" starts `dockerd` on `/var/run/cibox-docker.sock`, not the
+  default `/var/run/docker.sock` where the host's socket may be mounted, and
+  exports `DOCKER_HOST` through `$GITHUB_ENV`. act_runner replaces the image's
+  entrypoint with `sleep`, so the image's own `dind` setup script never runs,
+  and the step does its cgroup part itself. On cgroup v2, the root of the
+  container's cgroup namespace holds every process and delegates no
+  controllers, and the kernel won't let it delegate any while it holds
+  processes. Without them dockerd's containers fail to start with errors like
+  "controller `pids` is not available". The step moves every process into a
+  leaf `init` cgroup and then enables all of the root's controllers for its
+  children. It waits up to a minute for the daemon, and fails with the daemon's
+  log if it doesn't answer.
+
+act_runner drops a workflow's `--privileged` unless its config sets
+`container.privileged: true`, so Gitea docker jobs need a runner configured
+that way. Each job starts with an empty `/var/lib/docker` (a volume the image
+declares), so nothing is cached between docker jobs.
 
 ### Merging on `cibox update`
 

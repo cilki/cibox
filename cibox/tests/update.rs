@@ -527,11 +527,11 @@ fn test_gitea_container_jobs_get_node_before_the_checkout() {
     assert!(!steps.iter().any(|s| s == "Set up Node"), "{steps:?}");
 }
 
-/// A Gitea docker job runs in act_runner's job container, where a podman
-/// `docker` can't overlay the build context from the container's /var/tmp:
-/// every docker job moves TMPDIR onto podman's storage before anything else
+/// A Gitea docker job runs in act_runner's job container, whose image is the
+/// runner's choice: every docker job runs in docker:dind instead and starts
+/// a daemon of its own before anything else
 #[test]
-fn test_gitea_docker_jobs_move_the_build_scratch_space() {
+fn test_gitea_docker_jobs_start_their_own_daemon() {
     let dir = project();
     bare_update(dir.path()).arg("--gitea").assert().success();
     let ci = dir.path().join(".gitea/workflows/ci.yml");
@@ -539,15 +539,24 @@ fn test_gitea_docker_jobs_move_the_build_scratch_space() {
     for (path, job) in [(&ci, "docker-build"), (&release, "docker-release")] {
         let steps = step_names(path, job);
         assert_eq!(
-            steps[..2],
-            ["Set up build scratch space", "Checkout code"],
+            steps[..3],
+            ["Set up job tools", "Start Docker", "Checkout code"],
             "{job}"
         );
-        let run = read_yaml(path)["jobs"][job]["steps"][0]["run"].clone();
+        let doc = read_yaml(path);
+        assert_eq!(
+            doc["jobs"][job]["container"]["image"], "docker:dind",
+            "{job}"
+        );
+        assert_eq!(
+            doc["jobs"][job]["container"]["options"], "--privileged",
+            "{job}"
+        );
+        let run = doc["jobs"][job]["steps"][1]["run"].clone();
         assert!(
-            run.as_str()
-                .unwrap()
-                .contains("echo \"TMPDIR=/var/lib/containers/tmp\" >> \"$GITHUB_ENV\""),
+            run.as_str().unwrap().contains(
+                "echo \"DOCKER_HOST=unix:///var/run/cibox-docker.sock\" >> \"$GITHUB_ENV\""
+            ),
             "{job}: {run:?}"
         );
     }
@@ -562,10 +571,10 @@ fn test_gitea_docker_jobs_move_the_build_scratch_space() {
     // GitHub's docker jobs run on the runner host
     update(dir.path()).assert().success();
     let steps = step_names(&dir.path().join(CI_YML), "docker-build");
-    assert!(
-        !steps.iter().any(|s| s == "Set up build scratch space"),
-        "{steps:?}"
-    );
+    assert!(!steps.iter().any(|s| s == "Start Docker"), "{steps:?}");
+    assert!(read_yaml(&dir.path().join(CI_YML))["jobs"]["docker-build"]
+        .get("container")
+        .is_none());
 }
 
 /// With nothing on disk, update falls back to the inferred platform

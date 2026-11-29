@@ -175,8 +175,7 @@ impl DockerRelease {
     /// The README reaches the container on its stdin (`-i … < README.md`,
     /// read back as `--file /dev/stdin`) rather than through a bind mount.
     /// The daemon is often not on the machine holding the checkout —
-    /// CircleCI's `setup_remote_docker`, a GitLab `docker:dind` service, a
-    /// Gitea act_runner job container talking to the host's socket — and a
+    /// CircleCI's `setup_remote_docker`, a GitLab `docker:dind` service — and a
     /// `-v "$PWD/README.md":…` path is resolved on the daemon's side, where
     /// it doesn't exist: docker creates an empty directory there instead and
     /// the push fails reading it. Stdin travels over the API connection, so
@@ -809,9 +808,9 @@ mod tests {
 
     #[test]
     fn test_sync_readme_streams_the_readme_instead_of_mounting_it() {
-        // CircleCI's remote docker, a GitLab dind service and a Gitea
-        // act_runner job container all talk to a daemon that can't see the
-        // checkout, so a bind mount of it would resolve to nothing there.
+        // CircleCI's remote docker and a GitLab dind service both talk to a
+        // daemon that can't see the checkout, so a bind mount of it would
+        // resolve to nothing there.
         // Stdin reaches the container wherever the daemon runs, and carries
         // the README alone rather than any of the checkout.
         for platforms in [vec![], vec!["linux/arm64".to_string()]] {
