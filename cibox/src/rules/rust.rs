@@ -303,6 +303,37 @@ impl Rule for RustMsrv {
     }
 }
 
+/// The cargo-hack release rust-feature-combos installs; the checksums are the
+/// sha256 digests GitHub lists for this release's assets
+const CARGO_HACK_VERSION: &str = "0.6.48";
+const CARGO_HACK_SHA256_X86_64: &str =
+    "45c033a88668a4ed9b38505c8ac13c60797d4db7a82a9eee240b4fb57c556eb9";
+const CARGO_HACK_SHA256_AARCH64: &str =
+    "c8e0d91070b6abc5a408ede2ffbe79fcaf012034227a7278d66cf9dc4becd80f";
+
+/// Install the pinned cargo-hack release binary for the runner's
+/// architecture. Prebuilt, because `cargo install` would compile for minutes.
+///
+/// `releases/latest` would hand the job whatever was published last, without
+/// any change in the user's repository for anyone to review, and the binary
+/// then runs against the checked-out source. Pinning the version and its
+/// digest makes the download the one cibox was reviewed with.
+fn install_cargo_hack() -> Step {
+    Step::run(
+        "Install cargo-hack",
+        format!(
+            "case \"$(uname -m)\" in \
+             x86_64) arch=x86_64; sum={CARGO_HACK_SHA256_X86_64} ;; \
+             aarch64) arch=aarch64; sum={CARGO_HACK_SHA256_AARCH64} ;; \
+             *) echo \"No cargo-hack build for $(uname -m)\" >&2; exit 1 ;; esac; \
+             curl -fsSL \"https://github.com/taiki-e/cargo-hack/releases/download/v{CARGO_HACK_VERSION}/cargo-hack-$arch-unknown-linux-gnu.tar.gz\" -o /tmp/cargo-hack.tar.gz && \
+             echo \"$sum  /tmp/cargo-hack.tar.gz\" | sha256sum -c - && \
+             tar -xzf /tmp/cargo-hack.tar.gz -C /usr/local/bin cargo-hack && \
+             rm /tmp/cargo-hack.tar.gz"
+        ),
+    )
+}
+
 /// Check every feature combination with cargo-hack
 pub struct RustFeatureCombos;
 
@@ -338,11 +369,7 @@ impl Rule for RustFeatureCombos {
         )
         .with_steps(vec![
             Step::checkout(),
-            // Prebuilt binary; `cargo install` would compile for minutes
-            Step::run(
-                "Install cargo-hack",
-                "curl -fsSL https://github.com/taiki-e/cargo-hack/releases/latest/download/cargo-hack-x86_64-unknown-linux-gnu.tar.gz | tar xz -C /usr/local/bin",
-            ),
+            install_cargo_hack(),
             Step::run("Check feature powerset", "cargo hack --feature-powerset check"),
         ])]
     }
@@ -712,6 +739,77 @@ mod tests {
             |s| matches!(s, Step::Run { command, .. }
                 if command == "cargo hack --feature-powerset check")
         ));
+    }
+
+    /// Run the cargo-hack install step the way GitLab and CircleCI do
+    /// (`bash -eo pipefail`) with `uname -m` reporting `machine`, `curl`
+    /// saving `payload` as the download, and `tar` stubbed out. Returns
+    /// whether the step succeeded, the URL it fetched, and whether it got as
+    /// far as unpacking.
+    #[cfg(unix)]
+    fn run_cargo_hack_install(machine: &str, payload: &str) -> (bool, String, bool) {
+        use std::os::unix::fs::PermissionsExt;
+        let Step::Run { command, .. } = install_cargo_hack() else {
+            unreachable!("install_cargo_hack is a run step")
+        };
+        let dir = tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let log = dir.path().join("log");
+        let stubs = [
+            ("uname", format!("#!/bin/sh\necho {machine}\n")),
+            // Records the URL, then writes the payload where -o points
+            (
+                "curl",
+                format!(
+                    "#!/bin/sh\nfor a; do case \"$a\" in https://*) echo \"url $a\" >> {log};; esac; done\n\
+                     while [ \"$1\" != -o ]; do shift; done\nprintf '%s' '{payload}' > \"$2\"\n",
+                    log = log.display()
+                ),
+            ),
+            ("tar", format!("#!/bin/sh\necho tar >> {}\n", log.display())),
+        ];
+        for (name, script) in stubs {
+            let path = bin.join(name);
+            fs::write(&path, script).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        let status = std::process::Command::new("bash")
+            .args(["-eo", "pipefail", "-c", &command])
+            .env("PATH", path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        let log = fs::read_to_string(&log).unwrap_or_default();
+        let url = log
+            .lines()
+            .find_map(|l| l.strip_prefix("url "))
+            .unwrap_or_default()
+            .to_string();
+        (status.success(), url, log.lines().any(|l| l == "tar"))
+    }
+
+    /// The install fetches the pinned release for the runner's architecture
+    /// and never unpacks a download whose digest doesn't match
+    #[cfg(unix)]
+    #[test]
+    fn test_cargo_hack_install_is_pinned_and_verified() {
+        for (machine, arch) in [("x86_64", "x86_64"), ("aarch64", "aarch64")] {
+            let (ok, url, unpacked) = run_cargo_hack_install(machine, "tampered");
+            assert_eq!(
+                url,
+                format!(
+                    "https://github.com/taiki-e/cargo-hack/releases/download/v{CARGO_HACK_VERSION}/cargo-hack-{arch}-unknown-linux-gnu.tar.gz"
+                )
+            );
+            assert!(!ok && !unpacked, "{machine}: unverified download was unpacked");
+        }
+
+        // An architecture without a release fails before downloading anything
+        let (ok, url, unpacked) = run_cargo_hack_install("riscv64", "tampered");
+        assert!(!ok && url.is_empty() && !unpacked);
     }
 
     #[test]
