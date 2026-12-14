@@ -5,6 +5,7 @@ pub mod image;
 pub mod infer;
 pub mod platform;
 pub mod ron_types;
+pub mod shellcheck;
 
 pub use infer::{infer_platform, platform_names, target_platforms, TargetSource};
 pub use platform::Platform;

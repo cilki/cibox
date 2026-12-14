@@ -119,9 +119,10 @@ pub struct CiboxConfig {
     pub gitleaks: RuleToggle,
     /// Lint shell scripts with shellcheck: tracked .sh/.bash files and
     /// extensionless files with a sh/bash/dash/ksh shebang. Detected when the
-    /// repository has one; settings go in the project's .shellcheckrc.
+    /// repository has one. Checks can be ignored with `exclude`, or in the
+    /// project's .shellcheckrc.
     #[serde(skip_serializing_if = "is_default")]
-    pub shellcheck: RuleToggle,
+    pub shellcheck: ShellcheckRule,
     /// Publish to the AUR on version tags (requires AUR_SSH_PRIVATE_KEY)
     #[serde(skip_serializing_if = "is_default")]
     pub aur_release: AurReleaseRule,
@@ -203,6 +204,21 @@ pub struct DockerReleaseRule {
     /// aren't configured or there is no README.md. Omit for off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sync_readme: Option<bool>,
+}
+
+/// Override for the shellcheck rule: toggle plus the checks to ignore
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ShellcheckRule {
+    /// Force this rule on or off; omit to let detection decide
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// ShellCheck checks to ignore in every script, e.g. ["SC2086",
+    /// "SC1091"], passed as `shellcheck --exclude`. `SC` followed by four
+    /// digits. Adds to whatever the project's .shellcheckrc disables; omit to
+    /// ignore nothing beyond that.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exclude: Option<Vec<String>>,
 }
 
 /// Override for the aur-release rule. Off by default — the AUR repo, not
@@ -392,6 +408,7 @@ pub fn parse_config(ron_str: &str) -> Result<CiboxConfig> {
     validate_image_names(&config)?;
     validate_docker_platforms(&config)?;
     validate_aur_packages(&config)?;
+    validate_shellcheck_exclude(&config)?;
     validate_android_build(&config)?;
     validate_versions(&config)?;
     Ok(config)
@@ -494,6 +511,21 @@ fn validate_aur_packages(config: &CiboxConfig) -> Result<()> {
                 "aur_release.packages entry {name:?} is not a valid AUR package \
                  name: lowercase alphanumerics and `@._+-`, not starting with \
                  `-` or `.`."
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Check codes are interpolated into `shellcheck --exclude=<codes>` in the
+/// generated pipeline, so a malformed one is a config error rather than
+/// something to quietly rewrite.
+fn validate_shellcheck_exclude(config: &CiboxConfig) -> Result<()> {
+    for code in config.shellcheck.exclude.iter().flatten() {
+        if !crate::config::shellcheck::is_valid_code(code) {
+            anyhow::bail!(
+                "shellcheck.exclude entry {code:?} is not a ShellCheck check code: \
+                 \"SC\" followed by four digits, e.g. \"SC2086\"."
             );
         }
     }
@@ -779,6 +811,33 @@ mod tests {
             assert!(msg.contains("aur_release.packages"), "{msg}");
             assert!(msg.contains("not a valid AUR package name"), "{msg}");
         }
+    }
+
+    #[test]
+    fn test_parse_shellcheck_exclude() {
+        let config = parse_config(r#"(shellcheck: (exclude: ["SC2086", "SC1091"]))"#).unwrap();
+        assert_eq!(
+            config.shellcheck.exclude,
+            Some(vec!["SC2086".to_string(), "SC1091".to_string()])
+        );
+        // The knob alone leaves detection in charge of enablement
+        assert_eq!(config.shellcheck.enabled, None);
+
+        let ron_str = serialize_config(&config).unwrap();
+        assert!(ron_str.contains("exclude"), "{ron_str}");
+        assert!(!ron_str.contains("enabled"), "{ron_str}");
+        assert_eq!(parse_config(&ron_str).unwrap(), config);
+    }
+
+    #[test]
+    fn test_malformed_shellcheck_code_rejected() {
+        for code in ["2086", "sc2086", "SC2086,SC1091", "SC2086 --severity=error"] {
+            let err = parse_config(&format!(r#"(shellcheck: (exclude: ["{code}"]))"#))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("shellcheck.exclude"), "{code}: {err}");
+        }
+        assert!(parse_config("(shellcheck: (enable: true))").is_err());
     }
 
     #[test]

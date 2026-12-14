@@ -11,20 +11,37 @@ use crate::ir::{Job, Stage, Step};
 /// characters reach shellcheck as the paths they are. The inner `sh -c`
 /// rebuilds its own argument list from the files that pass, so nothing is
 /// split or re-quoted on the way. Settings (disabled checks, the severity)
-/// come from the project's `.shellcheckrc`, which shellcheck reads itself.
-const LINT_COMMAND: &str = "git ls-files -z | xargs -0 -r sh -c '\
+/// come from the project's `.shellcheckrc`, which shellcheck reads itself;
+/// the `exclude` knob's checks are added with `--exclude`.
+fn lint_command(exclude: &[String]) -> String {
+    // The codes are validated (`SC` and four digits) before they get here,
+    // so nothing in them needs quoting inside the single-quoted script
+    let exclude = match exclude {
+        [] => String::new(),
+        codes => format!("--exclude={} ", codes.join(",")),
+    };
+    format!(
+        "git ls-files -z | xargs -0 -r sh -c '\
 for f; do shift; \
-case \"${f##*/}\" in \
+case \"${{f##*/}}\" in \
 *.sh|*.bash) ;; \
 *.*) continue ;; \
 *) head -n 1 -- \"$f\" 2>/dev/null | grep -Eq \"^#!.*[/[:space:]](ba|da|k)?sh([[:space:]]|$)\" || continue ;; \
 esac; \
 set -- \"$@\" \"$f\"; \
 done; \
-[ \"$#\" -eq 0 ] || exec shellcheck -- \"$@\"' sh";
+[ \"$#\" -eq 0 ] || exec shellcheck {exclude}-- \"$@\"' sh"
+    )
+}
 
 /// Lint the project's shell scripts with shellcheck
-pub struct Shellcheck;
+#[derive(Default)]
+pub struct Shellcheck {
+    /// Check codes to ignore, resolved by [`super::shellcheck_exclude`]:
+    /// always valid codes by the time they reach this struct, since they are
+    /// interpolated into the lint command
+    pub exclude: Vec<String>,
+}
 
 impl Rule for Shellcheck {
     fn id(&self) -> &'static str {
@@ -50,7 +67,7 @@ impl Rule for Shellcheck {
             .with_steps(vec![
                 Step::checkout(),
                 apt_install("shellcheck"),
-                Step::run("Run shellcheck", LINT_COMMAND),
+                Step::run("Run shellcheck", lint_command(&self.exclude)),
             ])]
     }
 }
@@ -72,22 +89,25 @@ mod tests {
 
     #[test]
     fn test_detected_from_a_script() {
-        assert!(!Shellcheck.detect(&ProjectFacts::default()));
+        assert!(!Shellcheck::default().detect(&ProjectFacts::default()));
         let dir = tempdir().unwrap();
         write(dir.path(), "scripts/release.sh", "echo hi\n");
-        assert!(Shellcheck.detect(&crate::detection::gather_facts(dir.path())));
+        assert!(Shellcheck::default().detect(&crate::detection::gather_facts(dir.path())));
     }
 
     #[test]
     fn test_job_shape() {
-        let jobs = Shellcheck.jobs(&ProjectFacts::default());
+        let jobs = Shellcheck::default().jobs(&ProjectFacts::default());
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].id, "shellcheck");
         assert_eq!(jobs[0].stage, Stage::Lint);
         assert_eq!(jobs[0].image.as_deref(), Some(super::super::DEBIAN_IMAGE));
         // DEBIAN_IMAGE has no shellcheck: it is installed before the lint
         assert_eq!(jobs[0].steps[1], apt_install("shellcheck"));
-        assert_eq!(jobs[0].steps[2], Step::run("Run shellcheck", LINT_COMMAND));
+        assert_eq!(
+            jobs[0].steps[2],
+            Step::run("Run shellcheck", lint_command(&[]))
+        );
     }
 
     /// Run the lint step in a repo of scripts and non-scripts, against a
@@ -157,7 +177,7 @@ mod tests {
         for shell in [&["bash", "-eo", "pipefail"][..], &["sh", "-e"][..]] {
             let output = Command::new(shell[0])
                 .args(&shell[1..])
-                .args(["-c", LINT_COMMAND])
+                .args(["-c", lint_command(&[]).as_str()])
                 .env("PATH", &path)
                 .current_dir(&repo)
                 .output()
@@ -186,7 +206,7 @@ mod tests {
         write(&repo, "bin/py", "#!/usr/bin/env python3\n");
         git_add_all(&repo);
         // shellcheck being called at all fails the step
-        let output = run_with_stub(dir.path(), &repo, "#!/bin/sh\nexit 1\n");
+        let output = run_with_stub(dir.path(), &repo, "#!/bin/sh\nexit 1\n", &[]);
         assert!(output.status.success(), "{output:?}");
     }
 
@@ -197,7 +217,7 @@ mod tests {
         let repo = dir.path().join("repo");
         write(&repo, "run.sh", "echo $1\n");
         git_add_all(&repo);
-        let output = run_with_stub(dir.path(), &repo, "#!/bin/sh\nexit 1\n");
+        let output = run_with_stub(dir.path(), &repo, "#!/bin/sh\nexit 1\n", &[]);
         assert!(!output.status.success(), "{output:?}");
     }
 
@@ -212,16 +232,54 @@ mod tests {
         }
     }
 
+    /// The `exclude` knob reaches shellcheck as one `--exclude` option ahead
+    /// of the scripts, and an empty list adds no option at all
+    #[test]
+    fn test_lint_step_passes_excluded_checks() {
+        // The stub prints every argument it gets, one per line
+        let stub = "#!/bin/sh\nfor a; do echo \"$a\"; done\n";
+        for (exclude, expected) in [
+            (
+                vec!["SC2086".to_string(), "SC1091".to_string()],
+                vec!["--exclude=SC2086,SC1091", "--", "run.sh"],
+            ),
+            (Vec::new(), vec!["--", "run.sh"]),
+        ] {
+            let dir = tempdir().unwrap();
+            let repo = dir.path().join("repo");
+            write(&repo, "run.sh", "echo $1\n");
+            git_add_all(&repo);
+            let output = run_with_stub(dir.path(), &repo, stub, &exclude);
+            assert!(output.status.success(), "{output:?}");
+            let args = String::from_utf8(output.stdout).unwrap();
+            assert_eq!(args.lines().collect::<Vec<_>>(), expected);
+        }
+
+        let jobs = Shellcheck {
+            exclude: vec!["SC2086".to_string()],
+        }
+        .jobs(&ProjectFacts::default());
+        assert_eq!(
+            jobs[0].steps[2],
+            Step::run("Run shellcheck", lint_command(&["SC2086".to_string()]))
+        );
+    }
+
     /// Run the lint step under `sh -e` in `repo` with a `shellcheck` stub
     /// (written to `scratch/bin`) first on the PATH
-    fn run_with_stub(scratch: &Path, repo: &Path, stub: &str) -> std::process::Output {
+    fn run_with_stub(
+        scratch: &Path,
+        repo: &Path,
+        stub: &str,
+        exclude: &[String],
+    ) -> std::process::Output {
         let bin = scratch.join("bin");
         fs::create_dir_all(&bin).unwrap();
         let path = bin.join("shellcheck");
         fs::write(&path, stub).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         Command::new("sh")
-            .args(["-e", "-c", LINT_COMMAND])
+            .args(["-e", "-c", lint_command(exclude).as_str()])
             .env(
                 "PATH",
                 format!(

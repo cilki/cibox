@@ -80,6 +80,8 @@ pub enum TextKnob {
     DockerPlatforms,
     /// aur-release's `packages`
     AurPackages,
+    /// shellcheck's `exclude`
+    ShellcheckExclude,
     /// android-build's `dir`
     AndroidDir,
     /// android-build's `apt_packages`
@@ -95,6 +97,7 @@ impl TextKnob {
             TextKnob::ImageName { .. } => "image_name",
             TextKnob::DockerPlatforms => "platforms",
             TextKnob::AurPackages => "packages",
+            TextKnob::ShellcheckExclude => "exclude",
             TextKnob::AndroidDir => "dir",
             TextKnob::AndroidAptPackages => "apt_packages",
             TextKnob::AndroidToolchain => "rust_toolchain",
@@ -115,6 +118,10 @@ impl TextKnob {
             TextKnob::AurPackages => {
                 "Comma-separated AUR package names, one release job each; the default is \
                  named after the git remote. Press Enter to edit."
+            }
+            TextKnob::ShellcheckExclude => {
+                "Comma-separated ShellCheck checks to ignore, e.g. \"SC2086, SC1091\"; adds to \
+                 the project's .shellcheckrc. Press Enter to edit."
             }
             TextKnob::AndroidDir => {
                 "Gradle project directory relative to the repository root; the default is \
@@ -309,6 +316,9 @@ impl EditorState {
                 joined(&self.config.aur_release.packages),
                 crate::rules::aur_packages(&self.facts, &self.config).join(", "),
             ),
+            TextKnob::ShellcheckExclude => {
+                from_override(joined(&self.config.shellcheck.exclude), String::new())
+            }
             TextKnob::AndroidDir => from_override(android.dir.clone(), self.default_android_dir()),
             TextKnob::AndroidAptPackages => {
                 from_override(joined(&android.apt_packages), String::new())
@@ -358,6 +368,11 @@ impl EditorState {
                 self.config.aur_release.packages = (!packages.is_empty())
                     .then_some(packages)
                     .filter(|packages| *packages != self.default_aur_packages());
+            }
+            // `2086` and `sc2086` become `SC2086`; anything else is dropped
+            TextKnob::ShellcheckExclude => {
+                let codes = comma_list(value, crate::config::shellcheck::coerce_code);
+                self.config.shellcheck.exclude = (!codes.is_empty()).then_some(codes);
             }
             // A path cannot be coerced into a different one that still
             // exists, so an invalid dir clears the override instead
@@ -426,6 +441,7 @@ impl EditorState {
 
         match rule_id {
             "aur-release" => vec![self.text_knob_row(TextKnob::AurPackages)],
+            "shellcheck" => vec![self.text_knob_row(TextKnob::ShellcheckExclude)],
             "android-build" => [
                 TextKnob::AndroidDir,
                 TextKnob::AndroidAptPackages,
@@ -1407,6 +1423,53 @@ mod tests {
         assert_eq!(state.config.aur_release.packages, None);
     }
 
+    #[test]
+    fn test_shellcheck_exclude_editing() {
+        let dir = rust_dir();
+        fs::write(dir.path().join("release.sh"), "echo $1\n").unwrap();
+        let mut state = state_for(dir.path());
+
+        assert!(rule_row(&state, "shellcheck").enabled);
+        state.cursor = rule_index(&state, "shellcheck");
+        state.expand_current();
+        let idx = rule_index(&state, "shellcheck");
+        assert!(matches!(
+            state.rows[idx + 1],
+            Row::TextKnob {
+                knob: TextKnob::ShellcheckExclude,
+                ..
+            }
+        ));
+
+        // Typed codes are normalized to SC####, junk is dropped, and
+        // duplicates collapse
+        state.cursor = idx + 1;
+        state.activate_current();
+        assert_eq!(state.editing(state.cursor), Some(""));
+        for c in "2086, sc1091, SC2086 --severity=error, SC2086".chars() {
+            state.input_push(c);
+        }
+        state.commit_input();
+        assert_eq!(
+            state.config.shellcheck.exclude,
+            Some(vec!["SC2086".to_string(), "SC1091".to_string()])
+        );
+        let ron_str = fs::read_to_string(dir.path().join("cibox.ron")).unwrap();
+        crate::config::parse_config(&ron_str).unwrap();
+        assert!(
+            generated(&state).contains("--exclude=SC2086,SC1091"),
+            "{}",
+            generated(&state)
+        );
+
+        // Clearing the row removes the override
+        state.cursor = rule_index(&state, "shellcheck") + 1;
+        state.activate_current();
+        clear_input(&mut state);
+        state.commit_input();
+        assert_eq!(state.config.shellcheck.exclude, None);
+    }
+
     fn android_dir() -> tempfile::TempDir {
         let dir = tempdir().unwrap();
         let gradle = dir.path().join("mobile/android");
@@ -1510,6 +1573,7 @@ mod tests {
             "docker-build",
             "docker-release",
             "aur-release",
+            "shellcheck",
             "android-build",
         ] {
             state.cursor = rule_index(&state, id);
@@ -1522,9 +1586,9 @@ mod tests {
             .filter(|(_, row)| matches!(row, Row::TextKnob { .. }))
             .map(|(index, _)| index)
             .collect();
-        // image_name twice (once per docker rule), platforms, packages, and
-        // the three android knobs
-        assert_eq!(text_knobs.len(), 7, "a text knob has no row to edit");
+        // image_name twice (once per docker rule), platforms, packages,
+        // exclude, and the three android knobs
+        assert_eq!(text_knobs.len(), 8, "a text knob has no row to edit");
 
         for index in text_knobs {
             state.cursor = index;
@@ -1553,6 +1617,7 @@ mod tests {
             "docker-build",
             "docker-release",
             "aur-release",
+            "shellcheck",
             "android-build",
         ] {
             state.cursor = rule_index(&state, id);
@@ -1567,7 +1632,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(rows.len(), 7, "a text knob has no row to edit");
+        assert_eq!(rows.len(), 8, "a text knob has no row to edit");
 
         for (index, knob) in rows {
             let typed = match knob {
@@ -1575,6 +1640,7 @@ mod tests {
                 TextKnob::ImageName { release: true } => "owner/release",
                 TextKnob::DockerPlatforms => "linux/riscv64",
                 TextKnob::AurPackages => "pkgx",
+                TextKnob::ShellcheckExclude => "2086",
                 TextKnob::AndroidDir => "other/dir",
                 TextKnob::AndroidAptPackages => "llvm",
                 TextKnob::AndroidToolchain => "nightly",
@@ -1603,6 +1669,10 @@ mod tests {
         assert_eq!(
             state.config.aur_release.packages,
             Some(vec!["pkgx".to_string()])
+        );
+        assert_eq!(
+            state.config.shellcheck.exclude,
+            Some(vec!["SC2086".to_string()])
         );
         let android = &state.config.android_build;
         assert_eq!(android.dir.as_deref(), Some("other/dir"));

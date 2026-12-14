@@ -190,6 +190,21 @@ pub fn aur_packages(facts: &ProjectFacts, config: &CiboxConfig) -> Vec<String> {
     vec![crate::config::aur::coerce_package_name(raw)]
 }
 
+/// The shellcheck checks to ignore: the configured codes, deduped in the
+/// order written. They end up in the lint command, so a code that isn't one
+/// is dropped rather than pasted in — `parse_config` has already rejected
+/// any the user wrote, so only a config built in memory gets that far.
+pub fn shellcheck_exclude(config: &CiboxConfig) -> Vec<String> {
+    let codes: Vec<String> = config
+        .shellcheck
+        .exclude
+        .iter()
+        .flatten()
+        .filter_map(|code| crate::config::shellcheck::coerce_code(code))
+        .collect();
+    clean_versions(Some(&codes))
+}
+
 /// Build every rule with its knobs resolved (facts-derived defaults overlaid
 /// with config overrides) and compute its enabled state.
 pub fn resolve(facts: &ProjectFacts, config: &CiboxConfig) -> Vec<ResolvedRule> {
@@ -245,7 +260,9 @@ pub fn resolve(facts: &ProjectFacts, config: &CiboxConfig) -> Vec<ResolvedRule> 
             sync_readme: config.docker_release.sync_readme.unwrap_or(false),
         }),
         Box::new(Gitleaks),
-        Box::new(Shellcheck),
+        Box::new(Shellcheck {
+            exclude: shellcheck_exclude(config),
+        }),
         Box::new(AurRelease {
             packages: aur_packages(facts, config),
         }),
