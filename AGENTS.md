@@ -65,7 +65,7 @@ To add a rule:
 
 Jobs run on official upstream images, and cibox builds no image of its own.
 A job whose tools have no official image (cmake, clang-format, zig,
-gitleaks, the JDK for `android-build`) runs on `buildpack-deps:stable`
+gitleaks, shellcheck, the JDK for `android-build`) runs on `buildpack-deps:stable`
 (`DEBIAN_IMAGE`: Debian stable with curl, git and a C/C++ toolchain) and
 installs them in a step of its own. It uses apt-get for Debian packages, and
 for anything else downloads a pinned upstream release and checks it against

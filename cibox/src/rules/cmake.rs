@@ -1,17 +1,9 @@
-use super::Rule;
+use super::{apt_install, Rule};
 use crate::detection::ProjectFacts;
 use crate::ir::{Job, Stage, Step};
 
 fn is_cmake(facts: &ProjectFacts) -> bool {
     facts.cmake.is_some()
-}
-
-/// DEBIAN_IMAGE has the compilers but neither cmake nor clang-format
-fn apt_install(package: &str) -> Step {
-    Step::run(
-        format!("Install {package}"),
-        format!("apt-get update && apt-get install -y --no-install-recommends {package}"),
-    )
 }
 
 /// Run the ctest suite

@@ -1,0 +1,237 @@
+use super::{apt_install, Rule};
+use crate::detection::ProjectFacts;
+use crate::ir::{Job, Stage, Step};
+
+/// Lint every tracked shell script: `.sh`/`.bash` files, and extensionless
+/// files whose first line is a sh/bash/dash/ksh shebang (`bin/tool`, git
+/// hooks). The scripts are found when the job runs rather than listed by
+/// detection, so a script added since the last `cibox update` is linted too.
+///
+/// NUL-delimited end to end, like cmake-fmt: names with spaces or non-ASCII
+/// characters reach shellcheck as the paths they are. The inner `sh -c`
+/// rebuilds its own argument list from the files that pass, so nothing is
+/// split or re-quoted on the way. Settings (disabled checks, the severity)
+/// come from the project's `.shellcheckrc`, which shellcheck reads itself.
+const LINT_COMMAND: &str = "git ls-files -z | xargs -0 -r sh -c '\
+for f; do shift; \
+case \"${f##*/}\" in \
+*.sh|*.bash) ;; \
+*.*) continue ;; \
+*) head -n 1 -- \"$f\" 2>/dev/null | grep -Eq \"^#!.*[/[:space:]](ba|da|k)?sh([[:space:]]|$)\" || continue ;; \
+esac; \
+set -- \"$@\" \"$f\"; \
+done; \
+[ \"$#\" -eq 0 ] || exec shellcheck -- \"$@\"' sh";
+
+/// Lint the project's shell scripts with shellcheck
+pub struct Shellcheck;
+
+impl Rule for Shellcheck {
+    fn id(&self) -> &'static str {
+        "shellcheck"
+    }
+
+    fn name(&self) -> &'static str {
+        "ShellCheck"
+    }
+
+    fn description(&self) -> &'static str {
+        "Lint shell scripts with shellcheck"
+    }
+
+    fn detect(&self, facts: &ProjectFacts) -> bool {
+        facts.shell.is_some()
+    }
+
+    fn jobs(&self, _facts: &ProjectFacts) -> Vec<Job> {
+        vec![Job::new(self.id(), self.name(), Stage::Lint)
+            .with_image(super::DEBIAN_IMAGE)
+            .with_timeout(10)
+            .with_steps(vec![
+                Step::checkout(),
+                apt_install("shellcheck"),
+                Step::run("Run shellcheck", LINT_COMMAND),
+            ])]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::process::Command;
+    use tempfile::tempdir;
+
+    fn write(root: &Path, rel: &str, contents: &str) {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+
+    #[test]
+    fn test_detected_from_a_script() {
+        assert!(!Shellcheck.detect(&ProjectFacts::default()));
+        let dir = tempdir().unwrap();
+        write(dir.path(), "scripts/release.sh", "echo hi\n");
+        assert!(Shellcheck.detect(&crate::detection::gather_facts(dir.path())));
+    }
+
+    #[test]
+    fn test_job_shape() {
+        let jobs = Shellcheck.jobs(&ProjectFacts::default());
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].id, "shellcheck");
+        assert_eq!(jobs[0].stage, Stage::Lint);
+        assert_eq!(jobs[0].image.as_deref(), Some(super::super::DEBIAN_IMAGE));
+        // DEBIAN_IMAGE has no shellcheck: it is installed before the lint
+        assert_eq!(jobs[0].steps[1], apt_install("shellcheck"));
+        assert_eq!(jobs[0].steps[2], Step::run("Run shellcheck", LINT_COMMAND));
+    }
+
+    /// Run the lint step in a repo of scripts and non-scripts, against a
+    /// shellcheck stub that fails on any path that doesn't exist and prints
+    /// the ones it was handed. Run under bash with pipefail, as GitHub and
+    /// GitLab do, and under plain `sh -e`, as container jobs on GitHub and
+    /// Gitea do.
+    #[test]
+    fn test_lint_step_hands_shellcheck_exactly_the_scripts() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let bin = dir.path().join("bin");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        let stub = bin.join("shellcheck");
+        fs::write(
+            &stub,
+            "#!/bin/sh\nfor f; do case \"$f\" in -*) ;; *) [ -f \"$f\" ] || exit 1; echo \"$f\";; esac; done\n",
+        )
+        .unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let scripts = [
+            ("install.sh", "echo hi\n"),
+            ("scripts/my release.bash", "echo hi\n"),
+            ("scripts/café.sh", "echo hi\n"),
+            ("bin/tool", "#!/usr/bin/env bash\necho hi\n"),
+            ("bin/crlf", "#!/bin/sh\r\necho hi\r\n"),
+            ("hooks/pre-commit", "#!/bin/dash -e\necho hi\n"),
+        ];
+        let others = [
+            ("bin/py", "#!/usr/bin/env python3\nprint()\n"),
+            ("bin/z", "#!/usr/bin/env zsh\necho hi\n"),
+            ("README", "Scripts start with #!/bin/sh\n"),
+            ("bin/shell-tool", "#!/usr/bin/env node\n"),
+            ("NOTES", "text\n#!/bin/sh\n"),
+            ("tool.py", "#!/bin/sh\n"),
+            (".envrc", "#!/bin/sh\n"),
+            ("src/main.rs", "fn main() {}\n"),
+        ];
+        for (name, contents) in scripts.iter().chain(&others) {
+            write(&repo, name, contents);
+        }
+        // Untracked scripts are not the project's
+        write(&repo, "scratch.sh", "echo hi\n");
+
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        for (name, _) in scripts.iter().chain(&others) {
+            git(&["add", "--", name]);
+        }
+
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let mut expected: Vec<String> = scripts.iter().map(|(n, _)| n.to_string()).collect();
+        expected.sort();
+        for shell in [&["bash", "-eo", "pipefail"][..], &["sh", "-e"][..]] {
+            let output = Command::new(shell[0])
+                .args(&shell[1..])
+                .args(["-c", LINT_COMMAND])
+                .env("PATH", &path)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{shell:?}: lint step failed: {output:?}"
+            );
+            let mut seen: Vec<String> = String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            seen.sort();
+            assert_eq!(seen, expected, "{shell:?}");
+        }
+    }
+
+    /// A repository with no scripts left (the rule was force-enabled, or the
+    /// last one was deleted) passes rather than running shellcheck on nothing
+    #[test]
+    fn test_lint_step_passes_without_scripts() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        write(&repo, "src/main.rs", "fn main() {}\n");
+        write(&repo, "bin/py", "#!/usr/bin/env python3\n");
+        git_add_all(&repo);
+        // shellcheck being called at all fails the step
+        let output = run_with_stub(dir.path(), &repo, "#!/bin/sh\nexit 1\n");
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    /// A script shellcheck finds fault with fails the job
+    #[test]
+    fn test_lint_step_fails_when_shellcheck_does() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        write(&repo, "run.sh", "echo $1\n");
+        git_add_all(&repo);
+        let output = run_with_stub(dir.path(), &repo, "#!/bin/sh\nexit 1\n");
+        assert!(!output.status.success(), "{output:?}");
+    }
+
+    fn git_add_all(repo: &Path) {
+        for args in [&["init", "-q"][..], &["add", "."][..]] {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(repo)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        }
+    }
+
+    /// Run the lint step under `sh -e` in `repo` with a `shellcheck` stub
+    /// (written to `scratch/bin`) first on the PATH
+    fn run_with_stub(scratch: &Path, repo: &Path, stub: &str) -> std::process::Output {
+        let bin = scratch.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let path = bin.join("shellcheck");
+        fs::write(&path, stub).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        Command::new("sh")
+            .args(["-e", "-c", LINT_COMMAND])
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    bin.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            )
+            .current_dir(repo)
+            .output()
+            .unwrap()
+    }
+}

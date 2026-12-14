@@ -12,6 +12,7 @@ mod go;
 mod node;
 mod python;
 mod rust;
+mod shell;
 mod zig;
 
 use crate::config::Platform;
@@ -25,6 +26,7 @@ pub use go::GoFacts;
 pub use node::{NodeFacts, NodePackageManager};
 pub use python::PythonFacts;
 pub use rust::RustFacts;
+pub use shell::ShellFacts;
 pub use zig::ZigFacts;
 
 /// Everything cibox knows about the project directory
@@ -38,6 +40,7 @@ pub struct ProjectFacts {
     pub cmake: Option<CmakeFacts>,
     pub docker: Option<DockerFacts>,
     pub android: Option<AndroidFacts>,
+    pub shell: Option<ShellFacts>,
     pub is_git_repo: bool,
     /// "owner/repo" parsed from the origin remote URL
     pub repo_slug: Option<String>,
@@ -101,6 +104,7 @@ pub fn gather_facts(path: &Path) -> ProjectFacts {
         cmake: cmake::gather(path),
         docker: docker::gather(path),
         android: android::gather(path),
+        shell: shell::gather(path),
         is_git_repo: git.is_repo,
         repo_slug: git.repo_slug,
         remote_host: git.remote_host,
@@ -150,6 +154,7 @@ mod tests {
         assert!(facts.cmake.is_none());
         assert!(facts.docker.is_none());
         assert!(facts.android.is_none());
+        assert!(facts.shell.is_none());
         assert!(!facts.is_git_repo);
         assert!(facts.existing_ci.is_empty());
         assert!(facts.managed_ci.is_empty());

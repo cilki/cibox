@@ -117,6 +117,11 @@ pub struct CiboxConfig {
     /// Scan the full git history for hardcoded secrets
     #[serde(skip_serializing_if = "is_default")]
     pub gitleaks: RuleToggle,
+    /// Lint shell scripts with shellcheck: tracked .sh/.bash files and
+    /// extensionless files with a sh/bash/dash/ksh shebang. Detected when the
+    /// repository has one; settings go in the project's .shellcheckrc.
+    #[serde(skip_serializing_if = "is_default")]
+    pub shellcheck: RuleToggle,
     /// Publish to the AUR on version tags (requires AUR_SSH_PRIVATE_KEY)
     #[serde(skip_serializing_if = "is_default")]
     pub aur_release: AurReleaseRule,
@@ -333,6 +338,7 @@ rule_overrides! {
         docker_build,
         docker_release,
         gitleaks,
+        shellcheck,
         aur_release,
         android_build,
     ],

@@ -270,6 +270,9 @@ pub fn handle_detect(dir: &str) -> Result<()> {
         println!("  {} Android ({})", "✓".green(), android.dir);
         println!("    cargo-ndk pre-build: {}", yes_no(android.rust_dir.is_some()));
     }
+    if let Some(shell) = &facts.shell {
+        println!("  {} Shell scripts ({})", "✓".green(), shell.first_script);
+    }
     println!("    git repository: {}", yes_no(facts.is_git_repo));
     if let Some(slug) = &facts.repo_slug {
         println!("    remote: {}", slug);

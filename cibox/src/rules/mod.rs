@@ -15,11 +15,12 @@ pub mod go;
 pub mod node;
 pub mod python;
 pub mod rust;
+pub mod shell;
 pub mod zig;
 
 use crate::config::CiboxConfig;
 use crate::detection::ProjectFacts;
-use crate::ir::{Job, MatrixEntry};
+use crate::ir::{Job, MatrixEntry, Step};
 
 pub use android::AndroidBuild;
 pub use aur::AurRelease;
@@ -33,12 +34,21 @@ pub use rust::{
     RustAudit, RustBuild, RustClippy, RustDoc, RustFmt, RustFeatureCombos, RustMinimalVersions,
     RustMsrv, RustRelease, RustTest,
 };
+pub use shell::Shellcheck;
 pub use zig::{ZigBuild, ZigFmt, ZigTest};
 
 /// Image for jobs whose tools have no official image of their own: Debian
 /// stable with curl, git and a C/C++ toolchain. Each job installs the rest
 /// itself, with apt-get or from a pinned upstream release.
 pub(crate) const DEBIAN_IMAGE: &str = "buildpack-deps:stable";
+
+/// Install a Debian package a job on DEBIAN_IMAGE needs
+pub(crate) fn apt_install(package: &str) -> Step {
+    Step::run(
+        format!("Install {package}"),
+        format!("apt-get update && apt-get install -y --no-install-recommends {package}"),
+    )
+}
 
 /// One opinionated unit of CI configuration
 pub trait Rule {
@@ -235,6 +245,7 @@ pub fn resolve(facts: &ProjectFacts, config: &CiboxConfig) -> Vec<ResolvedRule> 
             sync_readme: config.docker_release.sync_readme.unwrap_or(false),
         }),
         Box::new(Gitleaks),
+        Box::new(Shellcheck),
         Box::new(AurRelease {
             packages: aur_packages(facts, config),
         }),
