@@ -1,20 +1,12 @@
+use crate::config::Platform;
 use std::fs;
 use std::path::{Path, PathBuf};
-
-/// Forge hosting the origin remote
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RemoteHost {
-    GitHub,
-    GitLab,
-    Gitea,
-    Other,
-}
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct GitFacts {
     pub is_repo: bool,
     pub repo_slug: Option<String>,
-    pub remote_host: Option<RemoteHost>,
+    pub remote_host: Option<Platform>,
 }
 
 /// Read git facts straight from the repository's config — no git subprocess
@@ -28,13 +20,7 @@ pub(super) fn gather(path: &Path) -> GitFacts {
         .and_then(|dir| fs::read_to_string(dir.join("config")).ok())
         .and_then(|config| origin_url(&config));
 
-    let (remote_host, repo_slug) = match url {
-        Some(url) => {
-            let (host, slug) = parse_remote_url(&url);
-            (host, slug)
-        }
-        None => (None, None),
-    };
+    let (remote_host, repo_slug) = url.as_deref().map_or((None, None), parse_remote_url);
 
     GitFacts {
         is_repo: true,
@@ -146,7 +132,7 @@ fn unquote_value(value: &str) -> String {
 /// and AUR package names derived from it fall back to the local directory
 /// name without a word. A self-hosted forge reachable on a non-default SSH
 /// port is exactly the URL that happens to.
-fn parse_remote_url(url: &str) -> (Option<RemoteHost>, Option<String>) {
+fn parse_remote_url(url: &str) -> (Option<Platform>, Option<String>) {
     let split = match url.split_once("://") {
         // With a scheme the authority runs up to the first `/`
         Some((_, rest)) => rest.split_once('/'),
@@ -169,13 +155,13 @@ fn parse_remote_url(url: &str) -> (Option<RemoteHost>, Option<String>) {
     };
 
     let host_kind = if host.contains("github") {
-        RemoteHost::GitHub
+        Some(Platform::GitHub)
     } else if host.contains("gitlab") {
-        RemoteHost::GitLab
+        Some(Platform::GitLab)
     } else if host.contains("gitea") || host.contains("codeberg") {
-        RemoteHost::Gitea
+        Some(Platform::Gitea)
     } else {
-        RemoteHost::Other
+        None
     };
 
     // A repository needs a namespace above it, but not exactly one: GitLab
@@ -186,7 +172,7 @@ fn parse_remote_url(url: &str) -> (Option<RemoteHost>, Option<String>) {
     let slug = (components.len() >= 2 && components.iter().all(|c| !c.is_empty()))
         .then(|| slug.to_string());
 
-    (Some(host_kind), slug)
+    (host_kind, slug)
 }
 
 #[cfg(test)]
@@ -206,21 +192,21 @@ mod tests {
     #[test]
     fn test_ssh_remote() {
         let (host, slug) = parse_remote_url("git@github.com:fossable/cibox.git");
-        assert_eq!(host, Some(RemoteHost::GitHub));
+        assert_eq!(host, Some(Platform::GitHub));
         assert_eq!(slug.as_deref(), Some("fossable/cibox"));
     }
 
     #[test]
     fn test_https_remote() {
         let (host, slug) = parse_remote_url("https://gitlab.com/owner/repo");
-        assert_eq!(host, Some(RemoteHost::GitLab));
+        assert_eq!(host, Some(Platform::GitLab));
         assert_eq!(slug.as_deref(), Some("owner/repo"));
     }
 
     #[test]
     fn test_codeberg_maps_to_gitea() {
         let (host, _) = parse_remote_url("https://codeberg.org/owner/repo.git");
-        assert_eq!(host, Some(RemoteHost::Gitea));
+        assert_eq!(host, Some(Platform::Gitea));
     }
 
     /// A port is part of the authority, not of the path: a self-hosted forge
@@ -229,11 +215,11 @@ mod tests {
     #[test]
     fn test_ssh_url_with_an_explicit_port() {
         let (host, slug) = parse_remote_url("ssh://git@gitea.example.com:2222/acme/widget.git");
-        assert_eq!(host, Some(RemoteHost::Gitea));
+        assert_eq!(host, Some(Platform::Gitea));
         assert_eq!(slug.as_deref(), Some("acme/widget"));
 
         let (host, slug) = parse_remote_url("https://gitlab.example.com:8443/acme/widget");
-        assert_eq!(host, Some(RemoteHost::GitLab));
+        assert_eq!(host, Some(Platform::GitLab));
         assert_eq!(slug.as_deref(), Some("acme/widget"));
     }
 
@@ -244,7 +230,7 @@ mod tests {
     #[test]
     fn test_nested_namespaces_stay_in_the_slug() {
         let (host, slug) = parse_remote_url("git@gitlab.com:group/subgroup/project.git");
-        assert_eq!(host, Some(RemoteHost::GitLab));
+        assert_eq!(host, Some(Platform::GitLab));
         assert_eq!(slug.as_deref(), Some("group/subgroup/project"));
 
         let (_, slug) = parse_remote_url("https://gitlab.example.com/a/b/c/d.git");
@@ -268,11 +254,11 @@ mod tests {
     #[test]
     fn test_url_with_credentials() {
         let (host, slug) = parse_remote_url("https://oauth2:t0ken@gitlab.com/owner/repo.git");
-        assert_eq!(host, Some(RemoteHost::GitLab));
+        assert_eq!(host, Some(Platform::GitLab));
         assert_eq!(slug.as_deref(), Some("owner/repo"));
 
         let (host, slug) = parse_remote_url("ssh://git@github.com/owner/repo.git");
-        assert_eq!(host, Some(RemoteHost::GitHub));
+        assert_eq!(host, Some(Platform::GitHub));
         assert_eq!(slug.as_deref(), Some("owner/repo"));
     }
 
@@ -281,7 +267,7 @@ mod tests {
     #[test]
     fn test_scp_like_url_without_a_user() {
         let (host, slug) = parse_remote_url("github.com:fossable/cibox.git");
-        assert_eq!(host, Some(RemoteHost::GitHub));
+        assert_eq!(host, Some(Platform::GitHub));
         assert_eq!(slug.as_deref(), Some("fossable/cibox"));
     }
 
@@ -305,7 +291,7 @@ mod tests {
         .unwrap();
         let facts = gather(dir.path());
         assert!(facts.is_repo);
-        assert_eq!(facts.remote_host, Some(RemoteHost::GitHub));
+        assert_eq!(facts.remote_host, Some(Platform::GitHub));
         assert_eq!(facts.repo_slug.as_deref(), Some("fossable/cibox"));
     }
 
@@ -331,7 +317,7 @@ mod tests {
         );
         let (host, slug) =
             parse_remote_url(&origin_url(&origin("\"https://git.cilki.net/cilki/cibox\"")).unwrap());
-        assert_eq!(host, Some(RemoteHost::Other));
+        assert_eq!(host, None);
         assert_eq!(slug.as_deref(), Some("cilki/cibox"));
     }
 
@@ -395,7 +381,7 @@ mod tests {
 
         let facts = gather(&worktree);
         assert!(facts.is_repo);
-        assert_eq!(facts.remote_host, Some(RemoteHost::GitHub));
+        assert_eq!(facts.remote_host, Some(Platform::GitHub));
         assert_eq!(facts.repo_slug.as_deref(), Some("fossable/cibox"));
     }
 
@@ -419,7 +405,7 @@ mod tests {
 
         let facts = gather(&sub);
         assert!(facts.is_repo);
-        assert_eq!(facts.remote_host, Some(RemoteHost::GitLab));
+        assert_eq!(facts.remote_host, Some(Platform::GitLab));
         assert_eq!(facts.repo_slug.as_deref(), Some("owner/sub"));
     }
 

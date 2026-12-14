@@ -21,7 +21,6 @@ use std::path::{Path, PathBuf};
 pub use android::AndroidFacts;
 pub use cmake::CmakeFacts;
 pub use docker::DockerFacts;
-pub use git::RemoteHost;
 pub use go::GoFacts;
 pub use node::{NodeFacts, NodePackageManager};
 pub use python::PythonFacts;
@@ -44,7 +43,8 @@ pub struct ProjectFacts {
     pub is_git_repo: bool,
     /// "owner/repo" parsed from the origin remote URL
     pub repo_slug: Option<String>,
-    pub remote_host: Option<RemoteHost>,
+    /// The forge the origin remote's host names, `None` for one it doesn't
+    pub remote_host: Option<Platform>,
     /// Platforms with existing CI configuration in the repository
     pub existing_ci: Vec<Platform>,
     /// Platforms with at least one file cibox manages on disk (see

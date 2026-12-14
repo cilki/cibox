@@ -1,5 +1,5 @@
 use crate::config::Platform;
-use crate::detection::{ProjectFacts, RemoteHost};
+use crate::detection::ProjectFacts;
 
 /// Pick a target platform when cibox.ron doesn't name one: existing CI
 /// configuration wins, then the git remote host, then GitHub.
@@ -7,12 +7,7 @@ pub fn infer_platform(facts: &ProjectFacts) -> Platform {
     if let Some(&platform) = facts.existing_ci.first() {
         return platform;
     }
-    match facts.remote_host {
-        Some(RemoteHost::GitHub) => Platform::GitHub,
-        Some(RemoteHost::GitLab) => Platform::GitLab,
-        Some(RemoteHost::Gitea) => Platform::Gitea,
-        _ => Platform::GitHub,
-    }
+    facts.remote_host.unwrap_or(Platform::GitHub)
 }
 
 /// Why `cibox update` targets the platforms it does
@@ -108,7 +103,7 @@ mod tests {
     #[test]
     fn test_no_flags_and_no_pipeline_infers_one_platform() {
         let facts = ProjectFacts {
-            remote_host: Some(RemoteHost::Gitea),
+            remote_host: Some(Platform::Gitea),
             ..ProjectFacts::default()
         };
         assert_eq!(
@@ -125,7 +120,7 @@ mod tests {
     #[test]
     fn test_remote_host_wins_without_existing_ci() {
         let facts = ProjectFacts {
-            remote_host: Some(RemoteHost::GitLab),
+            remote_host: Some(Platform::GitLab),
             ..ProjectFacts::default()
         };
         assert_eq!(infer_platform(&facts), Platform::GitLab);
@@ -135,7 +130,7 @@ mod tests {
     fn test_existing_ci_wins_over_remote() {
         let facts = ProjectFacts {
             existing_ci: vec![Platform::CircleCI],
-            remote_host: Some(RemoteHost::GitLab),
+            remote_host: Some(Platform::GitLab),
             ..ProjectFacts::default()
         };
         assert_eq!(infer_platform(&facts), Platform::CircleCI);
