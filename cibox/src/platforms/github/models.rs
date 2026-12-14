@@ -14,7 +14,20 @@ pub struct GitHubWorkflow {
     /// organizations is write-all, so there is no version of this cibox may
     /// leave out.
     pub permissions: BTreeMap<String, String>,
+    /// Which runs of this workflow supersede each other. Only `ci.yml` has
+    /// one: a release run publishes, and must never be cancelled halfway.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrency: Option<GitHubConcurrency>,
     pub jobs: BTreeMap<String, GitHubJob>,
+}
+
+/// A workflow-level `concurrency:` block. A run entering a group cancels the
+/// run already in it when `cancel-in-progress` is set.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GitHubConcurrency {
+    pub group: String,
+    #[serde(rename = "cancel-in-progress")]
+    pub cancel_in_progress: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

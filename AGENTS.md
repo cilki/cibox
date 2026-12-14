@@ -178,6 +178,71 @@ to themselves. A file that would be left with no jobs at all is reported and
 left untouched, since every platform rejects an empty pipeline — the user
 deletes it themselves.
 
+### Superseded runs
+
+A run for a commit that a newer push has already replaced reports on something
+nobody will merge, so the generated pipelines let the newer run cancel it. Two
+kinds of run are never cancelled. Runs on the default branch aren't, so every
+commit there keeps a result of its own. Release runs aren't, because a
+half-finished `cargo publish` or `docker push` is worse than a slow one.
+
+On GitHub and Gitea, `ci.yml` carries a workflow-level `concurrency` block and
+`release.yml` has none:
+
+```yaml
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+```
+
+The runs of one pull request share a group, so a push to the pull request
+cancels the run before it. Any other run has no pull request number and falls
+through to its own run id, a group nothing else is ever in. Grouping on
+`github.ref` and switching `cancel-in-progress` off for pushes would not keep
+the default branch's runs: a group holds one running and one pending run, so a
+third push evicts the second one's. Gitea reads the key from 1.26 on. Older
+versions ignore it and cancel superseded push and pull request runs by
+themselves, on every branch. So does 1.26.0 in effect: it evaluates the group
+before the run has an id, which puts every push in one group (fixed in 1.26.1).
+
+On GitLab, every job except the release jobs is `interruptible: true`, and the
+pipeline gets a `workflow:` block:
+
+```yaml
+workflow:
+  auto_cancel:
+    on_new_commit: interruptible
+  rules:
+  - if: $CI_COMMIT_TAG || $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    auto_cancel:
+      on_new_commit: none
+  - when: always
+```
+
+GitLab's "Auto-cancel redundant pipelines" project setting is on by default, but
+it leaves a pipeline alone once a job that isn't marked interruptible has
+started, and by default no job is marked.
+`on_new_commit: interruptible` cancels exactly the marked jobs, so a job the
+user added keeps running, and doesn't stop cibox's jobs from being cancelled
+either. The first rule exempts tag pipelines and the default branch. The second
+keeps `workflow:rules` from dropping every other pipeline, since a pipeline
+that matches no rule isn't created. `workflow:auto_cancel` needs GitLab 16.9 or
+later (16.8 with the `ci_workflow_auto_cancel_on_new_commit` feature flag).
+
+`cibox update` scaffolds `concurrency` and `workflow` only into a file that has
+no such key, like `permissions`, and never into a file it is pruning its last
+job from. A user turns the cancelling off by editing the block, not by deleting
+it: `cancel-in-progress: false` on GitHub and Gitea, `on_new_commit: none` on
+GitLab. A GitLab pipeline that already has a `workflow:` of its own keeps it
+untouched, because cibox can't add its rules to the user's without changing
+which pipelines they create. There the jobs are still marked interruptible, and
+GitLab's default applies: a newer commit cancels the pipeline on any branch,
+unless a job that isn't interruptible has started.
+
+CircleCI has nothing to generate. "Auto-cancel redundant workflows" is a project
+setting (Project Settings > Advanced), not something `.circleci/config.yml` can
+say.
+
 ### Token permissions
 
 GitHub and Gitea workflows are generated with `permissions: contents: read`, so

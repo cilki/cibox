@@ -1,6 +1,7 @@
 use crate::ir::{Job, Stage, Step};
 use crate::platforms::gitlab::models::{
-    GitLabArtifacts, GitLabCI, GitLabCache, GitLabJob, GitLabMatrixCell, GitLabParallel, GitLabRule,
+    GitLabArtifacts, GitLabAutoCancel, GitLabCI, GitLabCache, GitLabJob, GitLabMatrixCell,
+    GitLabParallel, GitLabRule, GitLabWorkflow, GitLabWorkflowRule,
 };
 use std::collections::BTreeMap;
 
@@ -17,6 +18,45 @@ const TAG_CONDITION: &str = "$CI_COMMIT_TAG =~ /^v/";
 const DIND_SERVICE: &str = "docker:dind";
 const DIND_CERT_DIR: &str = "/certs";
 
+/// Pipelines a newer commit never cancels: a tag pipeline, because it
+/// publishes, and the default branch's, so that every commit there keeps a
+/// result of its own
+const KEEP_CONDITION: &str = "$CI_COMMIT_TAG || $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH";
+
+/// Lets a newer commit on a branch cancel the pipeline of the one it
+/// replaces, which reports on a commit nobody will merge.
+///
+/// GitLab's "Auto-cancel redundant pipelines" project setting is on by
+/// default, but on its own it cancels almost nothing: it leaves a pipeline
+/// alone once a job that isn't `interruptible` has started, and no job is
+/// unless it says so. The jobs say so themselves (see [`lower_job`]); this
+/// block switches to cancelling exactly those jobs, so that a job of the
+/// user's own which has started neither stops the cancelling nor is
+/// cancelled, and exempts the pipelines of [`KEEP_CONDITION`].
+///
+/// The closing `when: always` is what `workflow:rules` needs to keep creating
+/// every other pipeline: without a matching rule there is no pipeline at all.
+fn supersede_branch_pipelines() -> GitLabWorkflow {
+    let on_new_commit = |mode: &str| GitLabAutoCancel {
+        on_new_commit: mode.to_string(),
+    };
+    GitLabWorkflow {
+        auto_cancel: on_new_commit("interruptible"),
+        rules: vec![
+            GitLabWorkflowRule {
+                if_expr: Some(KEEP_CONDITION.to_string()),
+                auto_cancel: Some(on_new_commit("none")),
+                when: None,
+            },
+            GitLabWorkflowRule {
+                if_expr: None,
+                auto_cancel: None,
+                when: Some("always".to_string()),
+            },
+        ],
+    }
+}
+
 pub fn lower_gitlab(jobs: &[Job]) -> GitLabCI {
     let mut lowered = BTreeMap::new();
     let mut stages: Vec<Stage> = Vec::new();
@@ -32,6 +72,11 @@ pub fn lower_gitlab(jobs: &[Job]) -> GitLabCI {
     GitLabCI {
         stages: (!stages.is_empty())
             .then(|| stages.iter().map(|s| s.as_str().to_string()).collect()),
+        // Nothing to cancel in a pipeline of publishing jobs only
+        workflow: jobs
+            .iter()
+            .any(|job| !job.tags_only)
+            .then(supersede_branch_pipelines),
         jobs: lowered,
     }
 }
@@ -100,6 +145,11 @@ fn lower_job(job: &Job) -> GitLabJob {
             }]
         }),
         timeout: job.timeout_minutes.map(|minutes| format!("{minutes}m")),
+        // Everything but a release job is a check, and a check on a commit
+        // that has been replaced is safe to stop. A half-finished `cargo
+        // publish` or `docker push` is not, so release jobs keep GitLab's
+        // default and run to the end.
+        interruptible: (!job.tags_only).then_some(true),
         parallel: job.matrix.as_ref().map(|entries| GitLabParallel {
             matrix: entries
                 .iter()
@@ -213,6 +263,71 @@ mod tests {
         );
         // Everything else keeps GitLab's default "run in every pipeline"
         assert_eq!(config.jobs["rust-test"].rules, None);
+    }
+
+    #[test]
+    fn test_checks_are_interruptible_and_release_jobs_are_not() {
+        let config = lower_gitlab(&[
+            Job::new("rust-release", "Cargo publish", Stage::Deploy).tags_only(),
+            Job::new("rust-test", "Cargo test", Stage::Test),
+            Job::new("docker-build", "Docker build", Stage::Build).with_docker(),
+        ]);
+        assert_eq!(config.jobs["rust-test"].interruptible, Some(true));
+        assert_eq!(config.jobs["docker-build"].interruptible, Some(true));
+        // GitLab's default is false: a publish that has started runs to the end
+        assert_eq!(config.jobs["rust-release"].interruptible, None);
+        let yaml = serde_yaml::to_string(&config).unwrap();
+        assert_eq!(yaml.matches("interruptible: true").count(), 2, "{yaml}");
+        assert!(!yaml.contains("interruptible: false"), "{yaml}");
+    }
+
+    #[test]
+    fn test_workflow_cancels_superseded_branch_pipelines_only() {
+        let config = lower_gitlab(&[
+            Job::new("rust-release", "Cargo publish", Stage::Deploy).tags_only(),
+            Job::new("rust-test", "Cargo test", Stage::Test),
+        ]);
+        let yaml = serde_yaml::to_string(&config).unwrap();
+        let doc: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
+        let workflow = &doc["workflow"];
+        // The default `conservative` mode gives up once any job that isn't
+        // interruptible has started, which a job of the user's own would be
+        assert_eq!(
+            workflow["auto_cancel"]["on_new_commit"].as_str(),
+            Some("interruptible")
+        );
+        let rules = workflow["rules"].as_sequence().unwrap();
+        assert_eq!(rules.len(), 2, "{yaml}");
+        // Tag pipelines publish, and every default-branch commit keeps its
+        // own result
+        assert_eq!(
+            rules[0]["if"].as_str(),
+            Some("$CI_COMMIT_TAG || $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH")
+        );
+        assert_eq!(
+            rules[0]["auto_cancel"]["on_new_commit"].as_str(),
+            Some("none")
+        );
+        // The exemption must not stop the pipeline from being created
+        assert!(rules[0].get("when").is_none(), "{yaml}");
+        // Without a catch-all, `workflow:rules` would create no pipeline for
+        // any other branch
+        assert_eq!(
+            rules[1],
+            serde_yaml::from_str::<serde_yaml::Value>("when: always").unwrap()
+        );
+        // `workflow` is configuration: it must not read back as a job
+        assert!(!config.jobs.contains_key("workflow"));
+        let back: GitLabCI = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(back, config);
+    }
+
+    #[test]
+    fn test_no_workflow_for_a_pipeline_with_nothing_to_cancel() {
+        let config =
+            lower_gitlab(&[Job::new("rust-release", "Cargo publish", Stage::Deploy).tags_only()]);
+        assert_eq!(config.workflow, None);
+        assert_eq!(lower_gitlab(&[]).workflow, None);
     }
 
     #[test]

@@ -1,8 +1,9 @@
 use crate::config::Platform;
 use crate::ir::{Job, RunnerOs, Step};
 use crate::platforms::github::models::{
-    GitHubContainer, GitHubDefaults, GitHubJob, GitHubMatrix, GitHubMatrixInclude,
-    GitHubRunDefaults, GitHubStep, GitHubStrategy, GitHubTriggerConfig, GitHubWorkflow,
+    GitHubConcurrency, GitHubContainer, GitHubDefaults, GitHubJob, GitHubMatrix,
+    GitHubMatrixInclude, GitHubRunDefaults, GitHubStep, GitHubStrategy, GitHubTriggerConfig,
+    GitHubWorkflow,
 };
 use std::collections::BTreeMap;
 
@@ -169,7 +170,33 @@ pub fn lower_github_gated(
         // repository default, which on older repos and organizations is
         // write-all — handing every `run:` step push access.
         permissions: base_permissions(),
+        // A file with none of cibox's jobs left in it is the user's again,
+        // and gets nothing new from cibox
+        concurrency: (kind == WorkflowKind::Ci && !jobs.is_empty()).then(supersede_pull_requests),
         jobs: lowered,
+    }
+}
+
+/// The group a `ci.yml` run joins, written so that only pull request runs
+/// ever share one.
+///
+/// Every job in `ci.yml` is a check, so a run for a pull request commit that
+/// a newer push has replaced reports on something nobody will merge: the
+/// newer run cancels it. `github.event.pull_request.number` exists only on
+/// pull request events, so on anything else (a push to the default branch, a
+/// trigger the user added) the group falls through to the run's own id,
+/// which no other run has. Those runs are never cancelled and never queue
+/// behind each other, and every commit on the default branch keeps a result
+/// of its own.
+///
+/// Grouping on `github.ref` with `cancel-in-progress` switched off for
+/// pushes would not do that: a group holds one running and one pending run,
+/// so a third push would still evict the second one's pending run.
+fn supersede_pull_requests() -> GitHubConcurrency {
+    GitHubConcurrency {
+        group: "${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}"
+            .to_string(),
+        cancel_in_progress: true,
     }
 }
 
@@ -563,6 +590,56 @@ mod tests {
             step.with.as_ref().unwrap()["fetch-depth"],
             serde_yaml::Value::Number(0.into())
         );
+    }
+
+    /// What `ci.yml` says about superseded runs, as GitHub would read it
+    fn concurrency_of(jobs: &[Job], kind: WorkflowKind, platform: Platform) -> serde_yaml::Value {
+        let yaml = serde_yaml::to_string(&lower_github(jobs, kind, platform)).unwrap();
+        let doc: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
+        doc.get("concurrency")
+            .cloned()
+            .unwrap_or(serde_yaml::Value::Null)
+    }
+
+    #[test]
+    fn test_ci_cancels_superseded_pull_request_runs_only() {
+        let jobs = [Job::new("rust-test", "Cargo test", Stage::Test)];
+        // Gitea reads the same key, so it gets the same block
+        for platform in [Platform::GitHub, Platform::Gitea] {
+            let concurrency = concurrency_of(&jobs, WorkflowKind::Ci, platform);
+            assert_eq!(
+                concurrency["cancel-in-progress"],
+                serde_yaml::Value::Bool(true)
+            );
+            let group = concurrency["group"].as_str().unwrap();
+            // One group per pull request, so a push to it replaces its run...
+            assert!(
+                group.contains("github.event.pull_request.number"),
+                "{group}"
+            );
+            // ...and a group of its own for every other run: grouped by ref,
+            // pushes to the default branch would cancel or queue each other
+            assert!(
+                group.ends_with("|| github.run_id }}"),
+                "a run that is not a pull request's has to be alone in its group: {group}"
+            );
+            assert!(!group.contains("github.ref"), "{group}");
+            // Two workflows in one repository must not share groups
+            assert!(group.starts_with("${{ github.workflow }}-"), "{group}");
+        }
+    }
+
+    #[test]
+    fn test_release_runs_are_never_cancelled() {
+        let jobs = [Job::new("rust-release", "Cargo publish", Stage::Deploy).tags_only()];
+        for platform in [Platform::GitHub, Platform::Gitea] {
+            // A cancelled `cargo publish` or `docker push` is worse than a
+            // slow one, so release.yml joins no group at all
+            assert_eq!(
+                concurrency_of(&jobs, WorkflowKind::Release, platform),
+                serde_yaml::Value::Null
+            );
+        }
     }
 
     #[test]

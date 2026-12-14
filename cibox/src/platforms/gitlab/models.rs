@@ -5,8 +5,38 @@ use std::collections::BTreeMap;
 pub struct GitLabCI {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stages: Option<Vec<String>>,
+    /// Pipeline-wide settings; cibox only uses it to say which pipelines a
+    /// newer commit may cancel
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<GitLabWorkflow>,
     #[serde(flatten)]
     pub jobs: BTreeMap<String, GitLabJob>,
+}
+
+/// The top-level `workflow:` block
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GitLabWorkflow {
+    pub auto_cancel: GitLabAutoCancel,
+    pub rules: Vec<GitLabWorkflowRule>,
+}
+
+/// What "Auto-cancel redundant pipelines" does when a newer commit arrives
+/// on the ref a pipeline is running for
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GitLabAutoCancel {
+    pub on_new_commit: String,
+}
+
+/// One `workflow:rules` entry. The first one that matches decides whether
+/// the pipeline is created, and may replace the workflow's `auto_cancel`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GitLabWorkflowRule {
+    #[serde(rename = "if", default, skip_serializing_if = "Option::is_none")]
+    pub if_expr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_cancel: Option<GitLabAutoCancel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -35,6 +65,11 @@ pub struct GitLabJob {
     pub rules: Option<Vec<GitLabRule>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout: Option<String>,
+    /// Whether a newer commit on the same ref may cancel the job once it has
+    /// started. GitLab's default is `false`, which is what a publishing job
+    /// keeps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interruptible: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parallel: Option<GitLabParallel>,
 }

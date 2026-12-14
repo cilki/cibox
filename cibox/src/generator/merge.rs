@@ -75,6 +75,17 @@ impl Changes {
         self.0 = true;
     }
 
+    fn insert_after(
+        &mut self,
+        map: &Mapping,
+        after_key: impl AsYaml,
+        key: impl AsYaml,
+        value: impl AsYaml,
+    ) {
+        map.insert_after(after_key, key, value);
+        self.0 = true;
+    }
+
     fn insert_item(&mut self, seq: &yaml_edit::Sequence, index: usize, value: impl AsYaml) {
         seq.insert(index, value);
         self.0 = true;
@@ -913,11 +924,13 @@ fn merge_github(
     let phase = text_phase(&region, existing, &split.blocks, &plan, &mut counts)?;
 
     // Only `jobs` is managed; user-tuned triggers/env/permissions are kept.
-    // Scaffold `name`/`on`/`permissions` solely when the workflow lacks them.
+    // Scaffold `name`/`on`/`permissions`/`concurrency` solely when the
+    // workflow lacks them, so a `concurrency` the user rewrote — or switched
+    // off with `cancel-in-progress: false` — is theirs to keep.
     // The text phase never writes a document key, so what is missing from
     // this parse is missing from its output too.
     let current_map = parse.values()?;
-    let scaffold: Vec<(&str, &Value)> = ["name", "on", "permissions"]
+    let scaffold: Vec<(&str, &Value)> = ["name", "on", "permissions", "concurrency"]
         .into_iter()
         .filter(|key| get(current_map, key).is_none())
         .filter_map(|key| canonical.get(key).map(|value| (key, value)))
@@ -1155,7 +1168,26 @@ fn merge_gitlab(
         .as_ref()
         .is_some_and(|keys| keys.iter().all(|key| hoisted.contains(key)));
 
-    let root_work = !matches!(stages, StagesEdit::Leave) || !drop_vars.is_empty() || drop_vars_key;
+    // `workflow` is scaffolded like the GitHub preamble: written when the
+    // pipeline has none, never edited once it does. A user's own block is
+    // usually `rules:` deciding which pipelines exist at all, and there is no
+    // adding the auto-cancel rules to those without changing what they match.
+    let workflow =
+        get(canonical_map, "workflow").filter(|_| get(current_map, "workflow").is_none());
+    // It goes under the last of the settings the file opens with — after
+    // that key rather than before the next, so a comment above whatever
+    // follows stays with it. A file that opens with a job gets it appended,
+    // which is also where a missing `stages:` goes.
+    let preamble = current_map
+        .keys()
+        .map_while(Value::as_str)
+        .take_while(|key| GITLAB_RESERVED.contains(key))
+        .last();
+
+    let root_work = !matches!(stages, StagesEdit::Leave)
+        || !drop_vars.is_empty()
+        || drop_vars_key
+        || workflow.is_some();
     let mut content = phase.finish(
         existing,
         parse,
@@ -1163,6 +1195,13 @@ fn merge_gitlab(
         &plan,
         root_work,
         |root, changes| {
+            if let Some(workflow) = workflow {
+                let (_doc, node) = fragment("workflow", workflow)?;
+                match preamble {
+                    Some(key) => changes.insert_after(root, key, "workflow", node),
+                    None => changes.set(root, "workflow", node),
+                }
+            }
             match stages {
                 StagesEdit::Leave => {}
                 StagesEdit::Remove => changes.remove(root, "stages"),
@@ -3226,6 +3265,265 @@ workflows:
         }
         assert!(matches!(
             merge_file(Platform::CircleCI, &file, &filter, &content).unwrap(),
+            MergeOutcome::Unchanged
+        ));
+    }
+
+    /// The `concurrency:` block of a canonical `ci.yml`, key line included
+    fn github_concurrency_block(canonical: &str) -> &str {
+        let start = canonical
+            .find("concurrency:\n")
+            .expect("ci.yml has a concurrency block");
+        let end = start + canonical[start..].find("jobs:\n").unwrap();
+        &canonical[start..end]
+    }
+
+    /// A workflow written before cibox cancelled superseded runs gets the
+    /// block on its next update, and ends up exactly what cibox writes today
+    #[test]
+    fn test_github_scaffolds_concurrency_into_ci_only() {
+        let facts = full_facts();
+        let resolved = resolve(&facts, &CiboxConfig::default());
+        let filter = no_selection(&resolved);
+        for platform in [Platform::GitHub, Platform::Gitea] {
+            let ci = planned_file(platform, &resolved, 0);
+            let canonical = render_file(platform, &ci).unwrap();
+            let existing = canonical.replace(github_concurrency_block(&canonical), "");
+            assert!(!existing.contains("concurrency"), "fixture rot: {existing}");
+
+            let (content, counts) = merged(merge_file(platform, &ci, &filter, &existing).unwrap());
+            assert_eq!(content, canonical);
+            assert_eq!((counts.conformed, counts.added, counts.removed), (0, 0, 0));
+
+            // release.yml publishes: it has no block, and an update adds none
+            let release = planned_file(platform, &resolved, 1);
+            let canonical = render_file(platform, &release).unwrap();
+            assert!(!canonical.contains("concurrency"), "{canonical}");
+            assert!(matches!(
+                merge_file(platform, &release, &filter, &canonical).unwrap(),
+                MergeOutcome::Unchanged
+            ));
+        }
+    }
+
+    /// `concurrency` is scaffolded, not managed: switching the cancelling
+    /// off, or regrouping it, is the user's call and has to stick
+    #[test]
+    fn test_github_never_overrides_the_users_concurrency() {
+        let facts = full_facts();
+        let resolved = resolve(&facts, &CiboxConfig::default());
+        let file = planned_file(Platform::GitHub, &resolved, 0);
+        let filter = no_selection(&resolved);
+
+        let canonical = render_file(Platform::GitHub, &file).unwrap();
+        let theirs =
+            "# every run counts\nconcurrency:\n  group: mine\n  cancel-in-progress: false\n";
+        let existing = canonical.replace(github_concurrency_block(&canonical), theirs);
+        assert!(existing.contains(theirs), "fixture rot: {existing}");
+
+        assert!(matches!(
+            merge_file(Platform::GitHub, &file, &filter, &existing).unwrap(),
+            MergeOutcome::Unchanged
+        ));
+    }
+
+    /// With every rule off, update prunes cibox's jobs and hands the
+    /// pipeline back. It must not leave a parting gift in what is now the
+    /// user's file.
+    #[test]
+    fn test_no_cancelling_is_scaffolded_into_a_pipeline_cibox_is_leaving() {
+        let dir = tempdir().unwrap();
+        let facts = crate::detection::gather_facts(dir.path());
+        let resolved = resolve(&facts, &CiboxConfig::default());
+        let filter = no_selection(&resolved);
+
+        let github = "name: CI\non: [push]\npermissions:\n  contents: read\njobs:\n  mine:\n    \
+                      runs-on: ubuntu-latest\n    steps:\n      - run: echo mine\n  rust-test:\n    \
+                      runs-on: ubuntu-latest\n    steps:\n      - run: echo stale\n";
+        let file = plan(&facts, &resolved, Platform::GitHub)
+            .unwrap()
+            .swap_remove(0);
+        assert!(file.jobs.is_empty(), "fixture rot");
+        let (content, counts) =
+            merged(merge_file(Platform::GitHub, &file, &filter, github).unwrap());
+        assert_eq!(counts.removed, 1, "{content}");
+        assert!(!content.contains("concurrency"), "{content}");
+
+        let gitlab = "stages: [test, custom]\nmine:\n  stage: custom\n  script: [echo mine]\n\
+                      rust-test:\n  stage: test\n  script: [echo stale]\n";
+        let file = plan(&facts, &resolved, Platform::GitLab)
+            .unwrap()
+            .swap_remove(0);
+        let (content, counts) =
+            merged(merge_file(Platform::GitLab, &file, &filter, gitlab).unwrap());
+        assert_eq!(counts.removed, 1, "{content}");
+        assert!(!content.contains("workflow"), "{content}");
+        assert!(!content.contains("interruptible"), "{content}");
+    }
+
+    /// The canonical `.gitlab-ci.yml` as cibox wrote it before it cancelled
+    /// superseded pipelines: no `workflow:`, no `interruptible`
+    fn gitlab_before_cancelling(canonical: &str) -> String {
+        let start = canonical
+            .find("workflow:\n")
+            .expect("pipeline has a workflow block");
+        let end = start
+            + canonical[start..]
+                .find("\n  - when: always\n")
+                .expect("workflow ends with the catch-all rule")
+            + "\n  - when: always\n".len();
+        let old = format!("{}{}", &canonical[..start], &canonical[end..])
+            .replace("  interruptible: true\n", "");
+        assert!(!old.contains("auto_cancel"), "fixture rot: {old}");
+        old
+    }
+
+    #[test]
+    fn test_gitlab_update_starts_cancelling_superseded_pipelines() {
+        let facts = full_facts();
+        let resolved = resolve(&facts, &CiboxConfig::default());
+        let file = planned_file(Platform::GitLab, &resolved, 0);
+        let filter = no_selection(&resolved);
+
+        let canonical = render_file(Platform::GitLab, &file).unwrap();
+        let existing = gitlab_before_cancelling(&canonical);
+
+        let (content, counts) =
+            merged(merge_file(Platform::GitLab, &file, &filter, &existing).unwrap());
+        // The same pipeline a fresh run writes, block placement included
+        assert_eq!(content, canonical);
+        // Only the release jobs had nothing to gain
+        let checks = file.jobs.iter().filter(|j| !j.tags_only).count();
+        assert!(checks > 0 && checks < file.jobs.len(), "fixture rot");
+        assert_eq!(counts.conformed, checks);
+    }
+
+    /// Every job is current and only the `workflow:` block is missing — the
+    /// user deleted it, say. It is scaffolded like the GitHub preamble, so it
+    /// comes back, and is the merge's only edit.
+    #[test]
+    fn test_gitlab_workflow_is_the_only_change_needed() {
+        let facts = full_facts();
+        let resolved = resolve(&facts, &CiboxConfig::default());
+        let file = planned_file(Platform::GitLab, &resolved, 0);
+        let filter = no_selection(&resolved);
+
+        let canonical = render_file(Platform::GitLab, &file).unwrap();
+        let start = canonical.find("workflow:\n").unwrap();
+        let end = canonical.find("\n  - when: always\n").unwrap() + "\n  - when: always\n".len();
+        let existing = format!("{}{}", &canonical[..start], &canonical[end..]);
+        assert!(!existing.contains("auto_cancel"), "fixture rot: {existing}");
+
+        let (content, counts) =
+            merged(merge_file(Platform::GitLab, &file, &filter, &existing).unwrap());
+        assert_eq!((counts.conformed, counts.added, counts.removed), (0, 0, 0));
+        assert_eq!(content, canonical);
+    }
+
+    /// A `workflow:` of the user's own decides which pipelines exist at all.
+    /// cibox's auto-cancel rules can't be folded into those, so the block is
+    /// left exactly as written; the jobs still become interruptible.
+    #[test]
+    fn test_gitlab_never_touches_the_users_workflow() {
+        let facts = full_facts();
+        let resolved = resolve(&facts, &CiboxConfig::default());
+        let file = planned_file(Platform::GitLab, &resolved, 0);
+        let filter = no_selection(&resolved);
+
+        let theirs =
+            "workflow:\n  rules:\n    - if: $CI_PIPELINE_SOURCE == \"merge_request_event\"\n    \
+                      - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH\n";
+        let existing =
+            format!("{theirs}stages: [test]\nrust-test:\n  stage: test\n  script: [echo stale]\n");
+
+        let (content, _) = merged(merge_file(Platform::GitLab, &file, &filter, &existing).unwrap());
+        assert!(content.contains(theirs), "{content}");
+        assert_eq!(content.matches("workflow:").count(), 1, "{content}");
+        assert!(!content.contains("auto_cancel"), "{content}");
+        let doc: Value = serde_yaml::from_str(&content).unwrap();
+        assert_eq!(doc["rust-test"]["interruptible"], Value::Bool(true));
+        assert!(matches!(
+            merge_file(Platform::GitLab, &file, &filter, &content).unwrap(),
+            MergeOutcome::Unchanged
+        ));
+    }
+
+    /// The scaffolded block joins the settings the file opens with, and the
+    /// comments around them stay on the keys they were written for
+    #[test]
+    fn test_gitlab_workflow_lands_under_the_settings_without_moving_comments() {
+        let facts = full_facts();
+        let resolved = resolve(&facts, &CiboxConfig::default());
+        let file = planned_file(Platform::GitLab, &resolved, 0);
+        let filter = no_selection(&resolved);
+
+        let existing = r#"# Pipeline of the app
+
+include:
+  - local: extra.yml
+
+# what runs when
+stages: [test, custom]
+
+variables:
+  MINE: "1"
+
+# deploys the docs
+my-job:
+  stage: custom
+  script: [echo mine]
+"#;
+        let (content, _) = merged(merge_file(Platform::GitLab, &file, &filter, existing).unwrap());
+        let at = |needle: &str| {
+            content
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle:?} missing from {content}"))
+        };
+        assert!(at("  MINE: \"1\"\n") < at("workflow:\n"), "{content}");
+        assert!(at("workflow:\n") < at("my-job:\n"), "{content}");
+        for kept in [
+            "# what runs when\nstages: [",
+            "# deploys the docs\nmy-job:\n",
+            "\n\ninclude:\n",
+        ] {
+            assert!(content.contains(kept), "{kept:?} missing from {content}");
+        }
+        assert!(matches!(
+            merge_file(Platform::GitLab, &file, &filter, &content).unwrap(),
+            MergeOutcome::Unchanged
+        ));
+    }
+
+    /// A pipeline that opens with a job has no settings to put the block
+    /// under. It is appended, which leaves the job's comment on the job.
+    #[test]
+    fn test_gitlab_workflow_is_appended_to_a_pipeline_that_opens_with_a_job() {
+        let facts = full_facts();
+        let resolved = resolve(&facts, &CiboxConfig::default());
+        let file = planned_file(Platform::GitLab, &resolved, 0);
+        let filter = no_selection(&resolved);
+
+        // go-test is cibox's but not this project's: the first key is pruned
+        let existing = "go-test:\n  script: [echo stale]\n# deploys the docs\nmy-job:\n  script: [echo mine]\n";
+        let (content, counts) =
+            merged(merge_file(Platform::GitLab, &file, &filter, existing).unwrap());
+        assert_eq!(counts.removed, 1, "{content}");
+        assert!(
+            content.contains("# deploys the docs\nmy-job:\n"),
+            "{content}"
+        );
+        let doc: Value = serde_yaml::from_str(&content).unwrap();
+        assert_eq!(
+            doc["workflow"]["auto_cancel"]["on_new_commit"].as_str(),
+            Some("interruptible"),
+            "{content}"
+        );
+        assert!(
+            content.find("my-job:").unwrap() < content.find("workflow:").unwrap(),
+            "{content}"
+        );
+        assert!(matches!(
+            merge_file(Platform::GitLab, &file, &filter, &content).unwrap(),
             MergeOutcome::Unchanged
         ));
     }
