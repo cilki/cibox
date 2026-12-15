@@ -37,7 +37,7 @@ pub enum MergeOutcome {
     /// The existing file already matches byte for byte; don't rewrite it
     Unchanged,
     /// Merging would strip every active job from the file, which the
-    /// platform rejects as invalid; leave the file untouched
+    /// platform rejects as invalid; `cibox update` deletes the file instead
     WouldEmpty,
     Merged { content: String, counts: Counts },
 }

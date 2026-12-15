@@ -74,7 +74,8 @@ const GUTTER_BLANK: &str = " ";
 impl PreviewDiff {
     /// The diff of everything `updates` would write against what is on disk.
     /// Files update would create are shown whole, as added lines — in a
-    /// repository without CI config, that is the whole pipeline. Empty, so
+    /// repository without CI config, that is the whole pipeline. Files update
+    /// would delete are shown whole as removed lines. Empty, so
     /// the panel is hidden, only when update would change nothing.
     ///
     /// `owner` names the rule each job key belongs to, so every line can
@@ -82,8 +83,10 @@ impl PreviewDiff {
     pub fn from_updates(updates: &[FileUpdate], owner: &JobOwner) -> Self {
         let mut preview = Self::default();
         for update in updates {
-            if let FileChange::Write { content, .. } = &update.change {
-                preview.push_file(update, content, owner);
+            match &update.change {
+                FileChange::Write { content, .. } => preview.push_file(update, content, owner),
+                FileChange::Delete => preview.push_file(update, "", owner),
+                FileChange::Unchanged => {}
             }
         }
         preview
@@ -122,10 +125,10 @@ impl PreviewDiff {
         if !self.lines.is_empty() {
             self.push(String::new(), DiffType::Unchanged, None);
         }
-        let new_file = if update.existing.is_none() {
-            " (new)"
-        } else {
-            ""
+        let new_file = match update.change {
+            _ if update.existing.is_none() => " (new)",
+            FileChange::Delete => " (deleted)",
+            _ => "",
         };
         self.push(
             format!("# ==> {}{new_file} <==", update.path.display()),
@@ -992,6 +995,31 @@ mod tests {
         );
         // ci.yml is already up to date
         assert!(!text.contains(CI_YML), "{text}");
+    }
+
+    /// A file update would delete, because its last job is going, is shown
+    /// whole, as removed lines
+    #[test]
+    fn test_file_left_without_jobs_is_shown_as_deleted() {
+        let (_dir, mut state) = expanded_state();
+        write_pipeline(&mut state);
+        toggle_rule(&mut state, "rust-release");
+        toggle_rule(&mut state, "docker-release");
+
+        let text = preview_text(&state);
+        let lines = &state.preview.lines;
+        assert_eq!(
+            lines[0],
+            (format!("# ==> {RELEASE_YML} (deleted) <=="), DiffType::File),
+            "{text}"
+        );
+        assert_eq!(lines[1].1, DiffType::Hunk, "{text}");
+        let release = std::fs::read_to_string(state.working_dir.join(RELEASE_YML)).unwrap();
+        assert_eq!(lines.len() - 2, release.lines().count(), "{text}");
+        assert!(
+            lines[2..].iter().all(|(_, kind)| *kind == DiffType::Removed),
+            "{text}"
+        );
     }
 
     /// Disabling a rule previews the removal of its job and nothing else

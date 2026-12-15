@@ -134,10 +134,12 @@ pub fn handle_update(
                 println!("  {} {} unchanged", "○".dimmed(), path_label);
                 continue;
             }
-            FileChange::WouldEmpty => {
+            FileChange::Delete => {
+                std::fs::remove_file(&output_path)
+                    .with_context(|| format!("Failed to remove file: {}", output_path.display()))?;
                 println!(
-                    "  {} {} would be left without jobs — remove it yourself if unwanted",
-                    "!".yellow().bold(),
+                    "  {} {} removed (no jobs left)",
+                    "✗".red().bold(),
                     path_label
                 );
                 continue;

@@ -212,9 +212,10 @@ pub struct FileUpdate {
 pub enum FileChange {
     /// Already matches byte for byte; left alone
     Unchanged,
-    /// Merging would strip every active job; left alone (see
-    /// [`MergeOutcome::WouldEmpty`])
-    WouldEmpty,
+    /// Merging would strip every job (see [`MergeOutcome::WouldEmpty`]).
+    /// Every platform rejects a pipeline with no jobs, and nothing in the
+    /// file would run anyway, so the file is deleted.
+    Delete,
     /// Written with `content`. `counts` is `Some` for a merge into an
     /// existing file, `None` when the file gets the full canonical output
     /// (missing, empty, or `--force`).
@@ -247,7 +248,7 @@ pub fn pending_update(
             Some(text) if !force && !text.trim().is_empty() => {
                 match merge_file(platform, file, filter, text)? {
                     MergeOutcome::Unchanged => FileChange::Unchanged,
-                    MergeOutcome::WouldEmpty => FileChange::WouldEmpty,
+                    MergeOutcome::WouldEmpty => FileChange::Delete,
                     MergeOutcome::Merged { content, counts } => FileChange::Write {
                         content,
                         counts: Some(counts),
@@ -345,7 +346,7 @@ pub(crate) fn update_files(
             .into_iter()
             .filter_map(|update| match update.change {
                 FileChange::Write { content, .. } => Some((update.path, content)),
-                FileChange::Unchanged | FileChange::WouldEmpty => None,
+                FileChange::Unchanged | FileChange::Delete => None,
             })
             .collect(),
     )

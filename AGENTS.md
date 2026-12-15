@@ -44,8 +44,8 @@ auto-enabled by detection and individually overridable in `cibox.ron`.
 - The editor TUI (`cibox/src/editor/`) only ever writes `cibox.ron`. Its
   preview pane diffs `generator::pending_update` against the files on disk.
   That is the same decision `cibox update` makes, so the preview can't
-  drift from the command. Files update would create show as all-added; the
-  pane is hidden only when nothing would change. Every preview line records
+  drift from the command. Files update would create show as all-added, and
+  files it would delete as all-removed; the pane is hidden only when nothing would change. Every preview line records
   the rule whose job it belongs to (via `Rule::owns_job_id`), so the pane
   scrolls to the selected rule's changed job and marks its lines in the
   gutter.
@@ -174,9 +174,11 @@ $ cibox update --rule rust-test --rule rust-fmt
 
 Turning every rule off (or deleting whatever the last rule detected on) prunes
 all of cibox's jobs, so `cibox update` is also how a user hands a pipeline back
-to themselves. A file that would be left with no jobs at all is reported and
-left untouched, since every platform rejects an empty pipeline — the user
-deletes it themselves.
+to themselves. A file that would be left with no jobs at all is deleted, since
+every platform rejects an empty pipeline. A job the user keeps in the file
+(their own, or a managed one they commented out) keeps the file, and so does a
+GitLab `include:` or a CircleCI workflow entry cibox doesn't manage (an orb's
+job), since those can supply jobs the file doesn't list.
 
 ### Superseded runs
 

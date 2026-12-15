@@ -329,6 +329,38 @@ fn test_disabling_every_rule_prunes_instead_of_erroring() {
     assert!(jobs.contains_key("my-job"), "{jobs:?}");
 }
 
+/// A file that pruning would leave with no jobs is deleted rather than written
+/// as a pipeline every platform rejects, on every platform alike.
+#[test]
+fn test_pruning_the_last_job_deletes_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("Dockerfile"), "FROM alpine\n").unwrap();
+    fs::create_dir_all(dir.path().join(".git")).unwrap();
+    let files = [
+        CI_YML,
+        ".gitea/workflows/ci.yml",
+        GITLAB_YML,
+        ".circleci/config.yml",
+    ];
+
+    bare_update(dir.path())
+        .args(["--github", "--gitea", "--gitlab", "--circleci"])
+        .assert()
+        .success();
+    for file in files {
+        assert!(dir.path().join(file).is_file(), "{file} written");
+    }
+
+    fs::remove_file(dir.path().join("Dockerfile")).unwrap();
+    bare_update(dir.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("removed (no jobs left)"));
+    for file in files {
+        assert!(!dir.path().join(file).exists(), "{file} deleted");
+    }
+}
+
 /// Removing what a rule detected on (here the Dockerfile) must take the rule's
 /// jobs with it, not leave a pipeline that builds an image that is gone.
 #[test]
