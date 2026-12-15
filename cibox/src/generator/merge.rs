@@ -953,16 +953,30 @@ fn merge_github(
     if content == existing {
         return Ok(MergeOutcome::Unchanged);
     }
-    let live_jobs = region
-        .keys
-        .iter()
-        .filter(|k| !filter.managed(k) || get(&canonical_jobs, k).is_some())
-        .count()
-        + split.adds.len();
-    if live_jobs == 0 && counts.disabled == 0 {
+    if strips_every_job(&region, filter, &canonical_jobs, &split.adds, &counts) {
         return Ok(MergeOutcome::WouldEmpty);
     }
     Ok(MergeOutcome::Merged { content, counts })
+}
+
+/// Whether the merge leaves the file with no job at all, which every
+/// platform rejects as an invalid pipeline: no job the user keeps, no
+/// managed job that stays generated or gets re-added, and no commented-out
+/// one being kept up to date for the user to uncomment.
+fn strips_every_job(
+    region: &JobsRegion,
+    filter: &JobFilter,
+    canonical_jobs: &serde_yaml::Mapping,
+    adds: &[String],
+    counts: &Counts,
+) -> bool {
+    let live_jobs = region
+        .keys
+        .iter()
+        .filter(|k| !filter.managed(k) || get(canonical_jobs, k).is_some())
+        .count()
+        + adds.len();
+    live_jobs == 0 && counts.disabled == 0
 }
 
 /// Top-level `.gitlab-ci.yml` keys that are configuration, not jobs.
@@ -1237,6 +1251,13 @@ fn merge_gitlab(
 
     if content == existing {
         return Ok(MergeOutcome::Unchanged);
+    }
+    // GitLab refuses a pipeline without a visible job ("jobs config should
+    // contain at least one visible job"), but an `include:`d file may well
+    // bring jobs this document doesn't show
+    if get(current_map, "include").is_none()
+        && strips_every_job(&region, filter, canonical_map, &split.adds, &counts) {
+        return Ok(MergeOutcome::WouldEmpty);
     }
     Ok(MergeOutcome::Merged { content, counts })
 }
@@ -1599,6 +1620,22 @@ fn merge_circleci(
 
     if content == existing {
         return Ok(MergeOutcome::Unchanged);
+    }
+    // CircleCI refuses a config whose workflows run nothing, but a workflow
+    // can run an orb's jobs, which have no entry under `jobs:` — any
+    // invocation cibox doesn't manage keeps the pipeline alive
+    let invokes_foreign_jobs = match get(original, "workflows") {
+        Some(Value::Mapping(workflows)) => workflows
+            .values()
+            .filter_map(|w| w.get("jobs").and_then(Value::as_sequence))
+            .flatten()
+            .any(|entry| entry_id(entry).is_some_and(|id| !filter.managed(&id))),
+        _ => false,
+    };
+    if !invokes_foreign_jobs
+        && strips_every_job(&region, filter, &canonical_jobs, &split.adds, &counts)
+    {
+        return Ok(MergeOutcome::WouldEmpty);
     }
     Ok(MergeOutcome::Merged { content, counts })
 }
@@ -1971,6 +2008,65 @@ jobs:
             merge_file(Platform::GitHub, &file, &filter, existing).unwrap(),
             MergeOutcome::WouldEmpty
         ));
+    }
+
+    /// The same as [`test_github_strip_to_empty_leaves_file_alone`] for
+    /// GitLab: pruning the last job would leave a pipeline of settings only
+    /// (`workflow:`, `stages:`), which GitLab rejects. A hidden template is
+    /// not a job, and doesn't save it.
+    #[test]
+    fn test_gitlab_strip_to_empty_leaves_file_alone() {
+        let facts = ProjectFacts::default();
+        let resolved = resolve(&facts, &CiboxConfig::default());
+        let file = plan(&facts, &resolved, Platform::GitLab).unwrap().swap_remove(0);
+        let filter = no_selection(&resolved);
+
+        let existing = "stages: [lint]\n.template:\n  tags: [docker]\n\
+                        rust-fmt:\n  stage: lint\n  script: [cargo fmt --check]\n";
+        assert!(matches!(
+            merge_file(Platform::GitLab, &file, &filter, existing).unwrap(),
+            MergeOutcome::WouldEmpty
+        ));
+
+        // A job of the user's own keeps the pipeline valid, so the managed
+        // one is pruned as usual
+        let with_own = format!("{existing}mine:\n  stage: lint\n  script: [echo mine]\n");
+        let (content, counts) =
+            merged(merge_file(Platform::GitLab, &file, &filter, &with_own).unwrap());
+        assert!(!content.contains("rust-fmt"), "{content}");
+        assert!(content.contains("echo mine"), "{content}");
+        assert_eq!((counts.removed, counts.preserved), (1, 1));
+
+        // So does an `include:`, which may bring jobs this file doesn't show
+        let with_include = format!("include: ci/jobs.yml\n{existing}");
+        let (content, _) =
+            merged(merge_file(Platform::GitLab, &file, &filter, &with_include).unwrap());
+        assert!(!content.contains("rust-fmt"), "{content}");
+    }
+
+    /// The same for CircleCI, where pruning the last job would leave
+    /// `jobs: {}` and a workflow running nothing. A workflow that also runs
+    /// an orb's job still has something to run.
+    #[test]
+    fn test_circleci_strip_to_empty_leaves_file_alone() {
+        let facts = ProjectFacts::default();
+        let resolved = resolve(&facts, &CiboxConfig::default());
+        let file = plan(&facts, &resolved, Platform::CircleCI).unwrap().swap_remove(0);
+        let filter = no_selection(&resolved);
+
+        let existing = "version: 2.1\njobs:\n  rust-fmt:\n    docker:\n    - image: rust\n    \
+                        steps: [checkout]\nworkflows:\n  main:\n    jobs:\n    - rust-fmt\n";
+        assert!(matches!(
+            merge_file(Platform::CircleCI, &file, &filter, existing).unwrap(),
+            MergeOutcome::WouldEmpty
+        ));
+
+        let with_orb = format!("orbs:\n  node: circleci/node@5\n{existing}    - node/test\n");
+        let (content, counts) =
+            merged(merge_file(Platform::CircleCI, &file, &filter, &with_orb).unwrap());
+        assert!(!content.contains("rust-fmt"), "{content}");
+        assert!(content.contains("node/test"), "{content}");
+        assert_eq!(counts.removed, 1);
     }
 
     #[test]
