@@ -195,6 +195,10 @@ pub struct EditorState {
     // Rule checklist
     pub rows: Vec<Row>,
     pub cursor: usize,
+    /// Rows the checklist is scrolled down by: the index of the first row
+    /// the panel drew. The cursor is what moves it (see
+    /// [`Self::rules_window`]), so it has no keys of its own.
+    pub rules_scroll: usize,
     /// Ids of rules whose config options are shown
     pub expanded: HashSet<&'static str>,
     /// Text being typed into a knob row, if an edit is in progress.
@@ -249,6 +253,7 @@ impl EditorState {
             platforms: Vec::new(),
             rows: Vec::new(),
             cursor: 0,
+            rules_scroll: 0,
             expanded: HashSet::new(),
             input: None,
             focus: Focus::Rules,
@@ -580,6 +585,32 @@ impl EditorState {
         let last = self.rows.len().saturating_sub(1);
         self.cursor = self.cursor.saturating_add_signed(delta).min(last);
         self.follow_cursor();
+    }
+
+    /// The first row a rules panel with room for `height` rows draws: where
+    /// the list was already scrolled to, moved only as far as it takes to
+    /// bring the cursor's row into view.
+    ///
+    /// The cursor is not confined to the rows that fit. Without a window
+    /// that follows it, a terminal of the usual 24 rows drew the first 18 of
+    /// the 34 rules and nothing else, whatever the cursor was on: every rule
+    /// from `node-test` down could be toggled, and its options edited, without
+    /// either ever being shown.
+    pub fn rules_window(&self, height: usize) -> usize {
+        // No further up than puts the cursor on the window's last row...
+        let lowest = (self.cursor + 1).saturating_sub(height);
+        // ...and no further down than puts it on the first, or than the end
+        // of the list: when rows go away under it (a rule collapsed near the
+        // end) the window comes back up instead of drawing blank lines
+        let highest = self.cursor.min(self.rows.len().saturating_sub(height));
+        self.rules_scroll.max(lowest).min(highest)
+    }
+
+    /// Record how many rows the rules panel had room for as drawn, by
+    /// keeping the offset that frame scrolled to: the next frame starts from
+    /// where this one left the list, not from the top
+    pub fn set_rules_viewport(&mut self, height: u16) {
+        self.rules_scroll = self.rules_window(usize::from(height));
     }
 
     /// Record the inner size of the preview panel as drawn. A new size
@@ -975,6 +1006,62 @@ mod tests {
         assert!(state.has_ron_file);
         let ron_str = fs::read_to_string(missing.join("cibox.ron")).unwrap();
         assert!(ron_str.contains("rust_fmt"), "{ron_str}");
+    }
+
+    /// The checklist is longer than the panel that draws it, so the window
+    /// onto it follows the cursor, and moves no further than that takes
+    #[test]
+    fn test_rules_window_follows_the_cursor() {
+        let dir = rust_dir();
+        let mut state = state_for(dir.path());
+        let last = state.rows.len() - 1;
+        assert!(last > 18, "the list has to outgrow the panel below");
+        // A key, then what the event loop does once the frame is drawn, in
+        // a panel with room for 18 rows
+        let scroll_after = |state: &mut EditorState, delta: isize| {
+            state.move_cursor(delta);
+            state.set_rules_viewport(18);
+            state.rules_scroll
+        };
+
+        // Nothing scrolls within the first screenful...
+        assert_eq!(scroll_after(&mut state, 17), 0);
+        // ...and one row past it brings in just that row
+        assert_eq!(scroll_after(&mut state, 1), 1);
+        // Back up inside the window, the list stays where it is
+        assert_eq!(scroll_after(&mut state, -10), 1);
+        // Off its top, the cursor's row becomes the first one drawn
+        assert_eq!(scroll_after(&mut state, -8), 0);
+        // The last row is drawn at the bottom of the panel, not the top
+        assert_eq!(scroll_after(&mut state, last as isize), last + 1 - 18);
+    }
+
+    /// Rows that go away under a scrolled list pull the window back up, so
+    /// the panel is not left half empty with rules hidden above it
+    #[test]
+    fn test_rules_window_ends_with_the_list() {
+        let dir = rust_dir();
+        let mut state = state_for(dir.path());
+        // The last rule, with its three options showing and the cursor on
+        // the last of them
+        state.cursor = rule_index(&state, "android-build");
+        state.expand_current();
+        let rows = state.rows.len();
+        state.move_cursor(3);
+        assert_eq!(state.cursor, rows - 1);
+        state.set_rules_viewport(10);
+        assert_eq!(state.rules_scroll, rows - 10);
+
+        state.collapse_current();
+        assert_eq!(state.rows.len(), rows - 3);
+        state.set_rules_viewport(10);
+        assert_eq!(state.rules_scroll, rows - 3 - 10);
+
+        // A terminal too short to give the panel any rows draws none...
+        state.set_rules_viewport(0);
+        // ...and one with room for the whole list starts at its top
+        state.set_rules_viewport(u16::MAX);
+        assert_eq!(state.rules_scroll, 0);
     }
 
     #[test]
