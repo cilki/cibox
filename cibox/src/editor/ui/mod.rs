@@ -608,12 +608,25 @@ fn highlight_line(line: &str, bg: Option<Color>) -> Line<'static> {
         spans.push(span(" ".repeat(indent), None));
     }
 
-    if let Some((key, rest)) = body.split_once(':') {
+    // A colon ends a key only before a space or the end of the line, as in
+    // YAML itself. Any other is part of a scalar (`rust:latest`,
+    // `https://...`, `${VAR:-}`), and taking it for the key's drew a space
+    // after it that the file doesn't have: `- docker:dind` as
+    // `- docker: dind`, a URL as `https: //...`.
+    let key_end = body
+        .match_indices(':')
+        .map(|(at, _)| at)
+        .find(|at| matches!(body[at + 1..].chars().next(), None | Some(' ')));
+
+    if let Some(at) = key_end {
+        let (key, rest) = (&body[..at], &body[at + 1..]);
         spans.push(span(key.to_string(), Some(Color::Cyan)));
         spans.push(span(":".to_string(), None));
         let value = rest.trim_start();
         if !value.is_empty() {
-            spans.push(span(" ".to_string(), None));
+            // The gap as written, so the line reads as the file does
+            let gap = &rest[..rest.len() - value.len()];
+            spans.push(span(gap.to_string(), None));
             spans.push(span(value.to_string(), value_color(value)));
         }
     } else if let Some(rest) = body.strip_prefix("- ") {
@@ -1207,6 +1220,44 @@ mod tests {
                 (":".to_string(), None, None),
                 (" ".to_string(), None, None),
                 ("30".to_string(), Some(Color::Yellow), None),
+            ]
+        );
+    }
+
+    /// The preview is what `cibox update` would write, so highlighting may
+    /// color a line but never change its text: only a colon that ends a key
+    /// is split on, and nothing is added after one that doesn't
+    #[test]
+    fn test_highlighting_keeps_every_line_as_written() {
+        let yaml = "docker-release:\n  image: docker:latest\n  services:\n  - docker:dind\n  \
+                    script:\n  - curl -fsSL https://example.com/x.tar.gz | tar xz\n  \
+                    - if [ -n \"${DOCKER_USERNAME:-}\" ]; then docker login; fi\n  \
+                    - docker build -t team/widget:latest .\n  timeout:   60m\n";
+        let drawn: Vec<String> = highlight_yaml(yaml)
+            .iter()
+            .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert_eq!(drawn, yaml.lines().collect::<Vec<_>>());
+
+        // A scalar holding a colon is a list item, not a key and a value
+        let lines = highlight_yaml("  - docker:dind\n  image: docker:latest\n");
+        assert_eq!(
+            spans(&lines[0]),
+            vec![
+                ("  ".to_string(), None, None),
+                ("- ".to_string(), Some(Color::Yellow), None),
+                ("docker:dind".to_string(), None, None),
+            ]
+        );
+        // ...and the key still ends at the first colon that can end one
+        assert_eq!(
+            spans(&lines[1]),
+            vec![
+                ("  ".to_string(), None, None),
+                ("image".to_string(), Some(Color::Cyan), None),
+                (":".to_string(), None, None),
+                (" ".to_string(), None, None),
+                ("docker:latest".to_string(), None, None),
             ]
         );
     }
