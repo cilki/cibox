@@ -1,10 +1,13 @@
 use crate::editor::state::{EditorState, Focus, Row, RuleRow};
 use crate::generator::{FileChange, FileUpdate};
 use ratatui::{
-    layout::{Constraint, Direction, Layout, Rect},
+    layout::{Constraint, Direction, Layout, Margin, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap},
+    widgets::{
+        Block, Borders, Clear, List, ListItem, Paragraph, Scrollbar, ScrollbarOrientation,
+        ScrollbarState, Wrap,
+    },
     Frame,
 };
 use ratatui_image::{protocol::StatefulProtocol, StatefulImage};
@@ -322,16 +325,24 @@ fn header_key(body: &str) -> Option<&str> {
     (!key.is_empty()).then_some(key)
 }
 
-/// Draw the editor. `help_image` is the emblem shown in the help dialog,
-/// already encoded for the terminal; `None` draws the dialog text-only.
-///
-/// Returns the inner area of the preview panel, `None` when it is hidden,
-/// which is what preview scrolling is measured against.
+/// The sizes the two scrolling panels were drawn at, which is what their
+/// scroll offsets are measured against
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Viewports {
+    /// Rows of the rules panel that hold a rule or one of its options
+    pub rules: u16,
+    /// Inner (width, height) of the preview panel, zero while it is hidden
+    pub preview: (u16, u16),
+}
+
+/// Draw the editor, returning the sizes its panels got. `help_image` is the
+/// emblem shown in the help dialog, already encoded for the terminal; `None`
+/// draws the dialog text-only.
 pub fn render_ui(
     f: &mut Frame,
     state: &EditorState,
     help_image: Option<&mut StatefulProtocol>,
-) -> Option<Rect> {
+) -> Viewports {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -344,16 +355,22 @@ pub fn render_ui(
 
     // Rules on the left, and the pending update on the right when there is
     // one; otherwise the rules take the whole width
-    let preview_area = if state.preview_shown() {
+    let viewports = if state.preview_shown() {
         let main_chunks = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
             .split(chunks[1]);
-        render_rules_panel(f, main_chunks[0], state);
-        Some(render_preview_panel(f, main_chunks[1], state))
+        let rules = render_rules_panel(f, main_chunks[0], state);
+        let preview = render_preview_panel(f, main_chunks[1], state);
+        Viewports {
+            rules,
+            preview: (preview.width, preview.height),
+        }
     } else {
-        render_rules_panel(f, chunks[1], state);
-        None
+        Viewports {
+            rules: render_rules_panel(f, chunks[1], state),
+            preview: (0, 0),
+        }
     };
 
     // Keybindings overlay, above everything else
@@ -361,7 +378,7 @@ pub fn render_ui(
         render_help_dialog(f, help_image);
     }
 
-    preview_area
+    viewports
 }
 
 /// The border style of a panel: highlighted in `color` while it has focus
@@ -395,10 +412,24 @@ fn render_info_bar(f: &mut Frame, area: Rect, state: &EditorState) {
     f.render_widget(paragraph, area);
 }
 
-fn render_rules_panel(f: &mut Frame, area: Rect, state: &EditorState) {
+/// Draw the checklist, returning how many of its rows the panel has room for.
+///
+/// There are more rules than a terminal of the usual 24 rows has lines, and
+/// expanding one adds its options to the list, so the panel shows a window
+/// onto the rows: the one [`EditorState::rules_window`] picks to keep the
+/// cursor in view.
+fn render_rules_panel(f: &mut Frame, area: Rect, state: &EditorState) -> u16 {
+    let border_style = panel_border(state.focus == Focus::Rules, Color::Green);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(border_style);
+    let height = block.inner(area).height;
+    let first = state.rules_window(usize::from(height));
+
     let mut items: Vec<ListItem> = Vec::new();
 
-    for (i, row) in state.rows.iter().enumerate() {
+    let window = state.rows.iter().enumerate().skip(first);
+    for (i, row) in window.take(usize::from(height)) {
         let is_selected = i == state.cursor;
 
         let line = match (row, state.editing(i)) {
@@ -484,14 +515,29 @@ fn render_rules_panel(f: &mut Frame, area: Rect, state: &EditorState) {
         Line::from(" Rules (* = overridden in cibox.ron) ")
     };
 
-    let list = List::new(items).block(
-        Block::default()
-            .title(title)
-            .borders(Borders::ALL)
-            .border_style(panel_border(state.focus == Focus::Rules, Color::Green)),
-    );
+    f.render_widget(List::new(items).block(block.title(title)), area);
 
-    f.render_widget(list, area);
+    // Rows outside the window are only reached by moving the cursor, and
+    // nothing else on screen says they exist
+    let hidden = state.rows.len().saturating_sub(usize::from(height));
+    if hidden > 0 {
+        // One scroll position per offset the window can sit at, so the thumb
+        // touches the end of the track exactly when the last row is in view
+        let mut position = ScrollbarState::new(hidden + 1)
+            .position(first)
+            .viewport_content_length(usize::from(height));
+        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None)
+            // The panel's own border is the track
+            .track_symbol(None)
+            .thumb_style(border_style);
+        // Over the right border, between its corners
+        let track = area.inner(Margin::new(0, 1));
+        f.render_stateful_widget(scrollbar, track, &mut position);
+    }
+
+    height
 }
 
 /// The dim label a knob row draws before its value, which doubles as the
@@ -769,7 +815,9 @@ mod tests {
         let backend = ratatui::backend::TestBackend::new(width, height);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
         terminal
-            .draw(|f| render_rules_panel(f, Rect::new(0, 0, width, height), state))
+            .draw(|f| {
+                render_rules_panel(f, Rect::new(0, 0, width, height), state);
+            })
             .unwrap();
         let buffer = terminal.backend().buffer().clone();
         (0..height)
@@ -833,17 +881,94 @@ mod tests {
     /// The whole editor drawn at `width` x `height`, without an emblem, one
     /// String per terminal line
     fn rendered_screen(state: &EditorState, width: u16, height: u16) -> Vec<String> {
+        draw(state, width, height).0
+    }
+
+    /// [`rendered_screen`], and the sizes the panels were drawn at
+    fn draw(state: &EditorState, width: u16, height: u16) -> (Vec<String>, Viewports) {
         let backend = ratatui::backend::TestBackend::new(width, height);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        let mut viewports = Viewports::default();
         terminal
-            .draw(|f| {
-                render_ui(f, state, None);
-            })
+            .draw(|f| viewports = render_ui(f, state, None))
             .unwrap();
         let buffer = terminal.backend().buffer().clone();
-        (0..height)
+        let screen = (0..height)
             .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
-            .collect()
+            .collect();
+        (screen, viewports)
+    }
+
+    /// One frame the way the event loop draws it: rendered, then the sizes
+    /// the panels got handed back to the state for the next one
+    fn frame(state: &mut EditorState, width: u16, height: u16) -> Vec<String> {
+        let (screen, viewports) = draw(state, width, height);
+        state.set_rules_viewport(viewports.rules);
+        state.set_preview_viewport(viewports.preview);
+        screen
+    }
+
+    /// The text the row at `index` is drawn with, short of its value
+    fn row_label(state: &EditorState, index: usize) -> String {
+        match &state.rows[index] {
+            Row::Rule(rule) => format!("{}  {}", rule.id, rule.name),
+            Row::Checkbox { knob, .. } => knob.label().to_string(),
+            Row::Version { index: None, .. } => "add version…".to_string(),
+            row => knob_prefix(row),
+        }
+    }
+
+    /// A terminal of the usual 24 rows has room for 18 of the 34 rules, so
+    /// the list has to scroll: whichever row the cursor is on is drawn
+    #[test]
+    fn test_rules_scroll_to_keep_the_cursor_row_drawn() {
+        let (_dir, mut state) = expanded_state();
+        // Nothing pending, so the rules have the whole width to be read in
+        write_pipeline(&mut state);
+        let last = state.rows.len() - 1;
+        assert!(last > 24, "more rows than the terminal has lines");
+
+        // Down to the last row, then back up to the first
+        for index in (0..=last).chain((0..last).rev()) {
+            move_to(&mut state, index);
+            let screen = frame(&mut state, 80, 24).join("\n");
+            let label = row_label(&state, index);
+            assert!(
+                screen.contains(&label),
+                "row {index} ({label:?}) is under the cursor but not drawn:\n{screen}"
+            );
+        }
+    }
+
+    /// Rows that don't fit are only reached by moving the cursor, so the
+    /// panel's right border says they are there, and where the window is
+    #[test]
+    fn test_rules_scrollbar_shows_where_the_window_is() {
+        let (_dir, mut state) = expanded_state();
+        write_pipeline(&mut state);
+        // Which of the panel's rows carry the thumb on the right border
+        let thumb = |state: &mut EditorState, height: u16| -> Vec<bool> {
+            let screen = frame(state, 80, height);
+            // Below the information bar and the panel's top border, above
+            // its bottom one
+            screen[5..usize::from(height) - 1]
+                .iter()
+                .map(|line| line.ends_with('█'))
+                .collect()
+        };
+
+        move_to(&mut state, 0);
+        let top = thumb(&mut state, 24);
+        assert!(top[0] && !top[top.len() - 1], "{top:?}");
+
+        let last = state.rows.len() - 1;
+        move_to(&mut state, last);
+        let bottom = thumb(&mut state, 24);
+        assert!(!bottom[0] && bottom[bottom.len() - 1], "{bottom:?}");
+
+        // With room for every row there is nothing to scroll to
+        let height = state.rows.len() as u16 + 6;
+        assert!(thumb(&mut state, height).iter().all(|on| !on));
     }
 
     /// The keybindings live in the '?' dialog, not along the bottom

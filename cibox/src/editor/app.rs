@@ -1,7 +1,7 @@
 use crate::detection::ProjectFacts;
 use crate::editor::events::handle_key_event;
 use crate::editor::state::EditorState;
-use crate::editor::ui::render_ui;
+use crate::editor::ui::{render_ui, Viewports};
 use crate::error::Result;
 use crossterm::{
     event::{self, Event},
@@ -60,14 +60,13 @@ impl EditorApp {
         B::Error: Send + Sync + 'static,
     {
         loop {
-            // Render, recording the preview's size for scrolling
-            let mut preview_area = None;
+            // Render, recording the panels' sizes for scrolling
+            let mut viewports = Viewports::default();
             terminal.draw(|f| {
-                preview_area = render_ui(f, &self.state, self.help_image.as_mut());
+                viewports = render_ui(f, &self.state, self.help_image.as_mut());
             })?;
-            self.state.set_preview_viewport(
-                preview_area.map_or((0, 0), |area| (area.width, area.height)),
-            );
+            self.state.set_rules_viewport(viewports.rules);
+            self.state.set_preview_viewport(viewports.preview);
 
             // Handle events
             if event::poll(Duration::from_millis(100))? {
