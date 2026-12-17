@@ -418,11 +418,13 @@ impl Rule for RustBuild {
     fn detect(&self, facts: &ProjectFacts) -> bool {
         // A pure library has no binaries worth uploading, and rust-test
         // already proves it compiles. A library with binary targets beside
-        // it is not pure: those executables are the project's product
-        facts
-            .rust
-            .as_ref()
-            .is_some_and(|r| !r.is_library || r.has_binaries)
+        // it is not pure: those executables are the project's product. A
+        // virtual workspace has no package of its own, so its members'
+        // binaries are all there is to upload
+        facts.rust.as_ref().is_some_and(|r| {
+            let is_virtual = r.package_name.is_none();
+            r.has_binaries || !r.is_library && !is_virtual
+        })
     }
 
     fn jobs(&self, _facts: &ProjectFacts) -> Vec<Job> {
@@ -591,6 +593,31 @@ mod tests {
         assert!(RustBuild.detect(&library_facts(
             "[package]\nname = \"a\"\nversion = \"0.1.0\"\n\n[[bin]]\nname = \"a\"\npath = \"bin/a.rs\"\n"
         )));
+    }
+
+    #[test]
+    fn test_build_detects_virtual_workspace_with_binary_members_only() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n",
+        )
+        .unwrap();
+        for member in ["core", "cli"] {
+            let src = dir.path().join("crates").join(member).join("src");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.parent().unwrap().join("Cargo.toml"),
+                format!("[package]\nname = \"{member}\"\nversion = \"0.1.0\"\n"),
+            )
+            .unwrap();
+            fs::write(src.join("lib.rs"), "").unwrap();
+        }
+        // Libraries only: the release build would upload nothing
+        assert!(!RustBuild.detect(&crate::detection::gather_facts(dir.path())));
+
+        fs::write(dir.path().join("crates/cli/src/main.rs"), "fn main() {}").unwrap();
+        assert!(RustBuild.detect(&crate::detection::gather_facts(dir.path())));
     }
 
     #[test]
