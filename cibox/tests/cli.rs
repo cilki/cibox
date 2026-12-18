@@ -115,6 +115,80 @@ fn test_closed_stdout_ends_the_process_without_a_panic() {
     );
 }
 
+/// The LSP spec has the server process exit on the `exit` notification, and
+/// editors wait for it to: `cibox lsp` used to stay parked on stdin until the
+/// client closed the pipe, so a client that waits for the process stalled on
+/// shutdown or killed the server after its own timeout. It has to exit while
+/// stdin is still open.
+#[test]
+fn test_lsp_exits_on_the_exit_notification() {
+    use std::io::{Read, Write};
+    use std::time::{Duration, Instant};
+
+    let dir = project();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cibox"))
+        .current_dir(dir.path())
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut send = |body: &str| {
+        write!(stdin, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        stdin.flush().unwrap();
+    };
+
+    // Read the replies on a thread of their own, so a server that never
+    // answers fails the test below instead of hanging it
+    let (replies_tx, replies) = std::sync::mpsc::channel();
+    let mut stdout = child.stdout.take().unwrap();
+    std::thread::spawn(move || {
+        let mut chunk = [0; 4096];
+        while let Ok(read @ 1..) = stdout.read(&mut chunk) {
+            if replies_tx.send(chunk[..read].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut seen = String::new();
+    let mut wait_for = |needle: &str| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !seen.contains(needle) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match replies.recv_timeout(left) {
+                Ok(chunk) => seen.push_str(&String::from_utf8_lossy(&chunk)),
+                Err(_) => panic!("no {needle} from the server; got: {seen}"),
+            }
+        }
+    };
+
+    send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#);
+    wait_for(r#""id":1"#);
+    send(r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#);
+    send(r#"{"jsonrpc":"2.0","id":2,"method":"shutdown"}"#);
+    wait_for(r#""id":2"#);
+    send(r#"{"jsonrpc":"2.0","method":"exit"}"#);
+
+    // `stdin` stays open throughout: closing it would end the server
+    // whether or not it acted on `exit`
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > deadline {
+            child.kill().unwrap();
+            panic!("cibox lsp was still running 10s after the exit notification");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    // Exit after a shutdown request is the orderly way out: status 0
+    assert!(status.success(), "{status:?}");
+    drop(stdin);
+}
+
 /// No cibox.ron is needed until the user wants to override something, and
 /// `update` already runs on the detected defaults without one. `validate`
 /// used to fail there with "Failed to read config file: cibox.ron", which

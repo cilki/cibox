@@ -16,7 +16,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
 ron = "0.12"
-roniker = { version = "0.4", features = ["lsp"] }
+roniker = { version = "0.6", features = ["lsp"] }
 tokio = { version = "1", features = ["rt-multi-thread"] }
 toml = "1.1"
 anyhow = "1.0"
@@ -32,7 +32,7 @@ yaml-edit = "0.3.5"
 libc = "0.2"
 
 [build-dependencies]
-roniker = { version = "0.4", features = ["analyze"] }
+roniker = { version = "0.6", features = ["analyze"] }
 serde_json = "1"
 
 [dev-dependencies]
