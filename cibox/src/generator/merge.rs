@@ -994,17 +994,6 @@ const GITLAB_RESERVED: &[&str] = &[
     "after_script",
 ];
 
-/// Names of the variables cibox puts on its GitLab jobs, which an older cibox
-/// would have written into the top-level `variables:` instead
-fn gitlab_job_variable_names(planned: &[Job]) -> Vec<Value> {
-    crate::platforms::gitlab::lower::lower_gitlab(planned)
-        .jobs
-        .into_values()
-        .filter_map(|job| job.variables)
-        .flat_map(|vars| vars.into_keys().map(Value::from))
-        .collect()
-}
-
 fn gitlab_job_keys(map: &serde_yaml::Mapping) -> Vec<String> {
     map.keys()
         .filter_map(Value::as_str)
@@ -1161,27 +1150,6 @@ fn merge_gitlab(
         _ => StagesEdit::Set(stages),
     };
 
-    // cibox used to hoist every job's environment into the top-level
-    // `variables:`, from where it applied to all the other jobs too. Those
-    // keys now live on the job that wants them, so drop the global copies —
-    // left behind they would keep leaking. Variables cibox never sets are the
-    // user's (they may feed custom jobs) and stay.
-    let hoisted = gitlab_job_variable_names(&file.jobs);
-    let global_vars: Option<Vec<&Value>> = match get(current_map, "variables") {
-        Some(Value::Mapping(vars)) => Some(vars.keys().collect()),
-        _ => None,
-    };
-    let drop_vars: Vec<&str> = global_vars
-        .iter()
-        .flatten()
-        .filter(|key| hoisted.contains(key))
-        .filter_map(|key| key.as_str())
-        .collect();
-    // Nothing of the user's is left in there, so the mapping goes too
-    let drop_vars_key = global_vars
-        .as_ref()
-        .is_some_and(|keys| keys.iter().all(|key| hoisted.contains(key)));
-
     // `workflow` is scaffolded like the GitHub preamble: written when the
     // pipeline has none, never edited once it does. A user's own block is
     // usually `rules:` deciding which pipelines exist at all, and there is no
@@ -1198,10 +1166,7 @@ fn merge_gitlab(
         .take_while(|key| GITLAB_RESERVED.contains(key))
         .last();
 
-    let root_work = !matches!(stages, StagesEdit::Leave)
-        || !drop_vars.is_empty()
-        || drop_vars_key
-        || workflow.is_some();
+    let root_work = !matches!(stages, StagesEdit::Leave) || workflow.is_some();
     let mut content = phase.finish(
         existing,
         parse,
@@ -1233,14 +1198,6 @@ fn merge_gitlab(
                 StagesEdit::Set(stages) => {
                     let (_doc, node) = fragment("stages", &Value::Sequence(stages))?;
                     changes.set(root, "stages", node);
-                }
-            }
-            if let Some(vars_node) = root.get_mapping("variables") {
-                for key in drop_vars {
-                    changes.remove(&vars_node, key);
-                }
-                if drop_vars_key {
-                    changes.remove(root, "variables");
                 }
             }
             Ok(())
@@ -2720,51 +2677,6 @@ my-job:
     }
 
     #[test]
-    fn test_gitlab_update_moves_hoisted_variables_onto_their_jobs() {
-        let facts = full_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = planned_file(Platform::GitLab, &resolved, 0);
-        let filter = no_selection(&resolved);
-
-        // A pipeline generated before job environments stayed on their jobs:
-        // the doc job's RUSTDOCFLAGS applied to rust-test's doctests too
-        let existing = "stages: [test, lint]\n\
-                        variables:\n  CARGO_HOME: .cargo\n  \
-                        RUSTDOCFLAGS: --cfg docsrs\n  MINE: '1'\n\
-                        rust-test:\n  stage: test\n  script: [echo stale]\n\
-                        rust-doc:\n  stage: lint\n  script: [echo stale]\n";
-        let (content, _) = merged(merge_file(Platform::GitLab, &file, &filter, existing).unwrap());
-        let doc: Value = serde_yaml::from_str(&content).unwrap();
-
-        assert!(doc["variables"]["RUSTDOCFLAGS"].is_null(), "{}", content);
-        assert!(doc["variables"]["CARGO_HOME"].is_null(), "{}", content);
-        // A variable cibox doesn't set is the user's to keep
-        assert_eq!(doc["variables"]["MINE"].as_str(), Some("1"));
-
-        assert_eq!(
-            doc["rust-doc"]["variables"]["RUSTDOCFLAGS"].as_str(),
-            Some("--cfg docsrs")
-        );
-        assert_eq!(doc["rust-test"]["variables"]["CARGO_HOME"].as_str(), Some(".cargo-home"));
-        assert!(doc["rust-test"]["variables"]["RUSTDOCFLAGS"].is_null(), "{}", content);
-    }
-
-    #[test]
-    fn test_gitlab_update_drops_a_variables_block_left_empty() {
-        let facts = full_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = planned_file(Platform::GitLab, &resolved, 0);
-        let filter = no_selection(&resolved);
-
-        let existing = "stages: [test]\nvariables:\n  CARGO_HOME: .cargo\n\
-                        rust-test:\n  stage: test\n  script: [echo stale]\n";
-        let (content, _) = merged(merge_file(Platform::GitLab, &file, &filter, existing).unwrap());
-        assert!(!content.contains("variables:\n  CARGO_HOME"), "{}", content);
-        let doc: Value = serde_yaml::from_str(&content).unwrap();
-        assert!(doc.get("variables").is_none(), "{}", content);
-    }
-
-    #[test]
     fn test_merge_reconciles_required_variables_header() {
         // Without a Dockerfile the only secret-bearing job is rust-release
         let facts = cargo_facts();
@@ -3079,7 +2991,7 @@ workflows:
 
     /// The merges below each leave a file where the only thing out of date
     /// is something no job's own lines can express — the workflow preamble,
-    /// GitLab's stage list or global variables, a CircleCI workflow — so
+    /// GitLab's stage list or workflow, a CircleCI workflow — so
     /// they are the merge's only edit, with no job rewrite alongside to
     /// carry them. A merge that renders its output only once it has
     /// something to render has to count every one of them.
@@ -3257,25 +3169,20 @@ workflows:
     }
 
     #[test]
-    fn test_gitlab_hoisted_variables_are_the_only_change_needed() {
+    fn test_gitlab_never_touches_the_users_global_variables() {
         let facts = full_facts();
         let resolved = resolve(&facts, &CiboxConfig::default());
         let file = planned_file(Platform::GitLab, &resolved, 0);
         let filter = no_selection(&resolved);
 
-        // The jobs already carry their own CARGO_HOME; the global copy is
-        // what an older cibox left behind, and it leaks onto every other job
+        // Top-level `variables:` is the user's, even where a name matches one
+        // cibox sets on its own jobs: those set it again for themselves
         let canonical = render_file(Platform::GitLab, &file).unwrap();
         let existing = canonical.replacen("stages:\n", "variables:\n  CARGO_HOME: .cargo\nstages:\n", 1);
-
-        let (content, _) = merged(merge_file(Platform::GitLab, &file, &filter, &existing).unwrap());
-        let doc: Value = serde_yaml::from_str(&content).unwrap();
-        assert!(doc.get("variables").is_none(), "{content}");
-        assert_eq!(
-            doc["rust-test"]["variables"]["CARGO_HOME"].as_str(),
-            Some(".cargo-home"),
-            "{content}"
-        );
+        assert!(matches!(
+            merge_file(Platform::GitLab, &file, &filter, &existing).unwrap(),
+            MergeOutcome::Unchanged
+        ));
     }
 
     #[test]
