@@ -41,9 +41,9 @@ auto-enabled by detection and individually overridable in `cibox.ron`.
   `generator::disabled` finds those blocks by uncommenting candidate comment
   runs and parsing them. Missing/empty files and `--force` get the full
   `generator::render_file` output. What happens to each file is decided by
-  `generator::pending_update`, which writes nothing.
+  `generator::pending_updates`, which writes nothing.
 - The editor TUI (`cibox/src/editor/`) only ever writes `cibox.ron`. Its
-  preview pane diffs `generator::pending_update` against the files on disk.
+  preview pane diffs `generator::pending_updates` against the files on disk.
   That is the same decision `cibox update` makes, so the preview can't
   drift from the command. Files update would create show as all-added, and
   files it would delete as all-removed; the pane is hidden only when nothing would change. Every preview line records

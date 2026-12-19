@@ -110,11 +110,10 @@ pub fn handle_update(
     );
     print_rule_table(&resolved);
 
-    let plans = crate::generator::plan_all(&facts, &resolved, &platforms)?;
-
     // Every file's fate is decided before the first one is written, so a
     // file update refuses to merge leaves the others untouched too
-    let updates = crate::generator::pending_updates(&working_dir, &plans, &filter, force)?;
+    let updates =
+        crate::generator::pending_updates(&working_dir, &facts, &platforms, &filter, force)?;
 
     // A file with content is always merged, so it always has an entry here —
     // even with nothing enabled its stale cibox jobs get pruned. No entries

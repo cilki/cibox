@@ -519,10 +519,13 @@ impl EditorState {
             resolved: &resolved,
             selection: None,
         };
-        let pending =
-            crate::generator::plan_all(&self.facts, &resolved, &self.platforms).and_then(|plans| {
-                crate::generator::pending_updates(&self.working_dir, &plans, &filter, false)
-            });
+        let pending = crate::generator::pending_updates(
+            &self.working_dir,
+            &self.facts,
+            &self.platforms,
+            &filter,
+            false,
+        );
         // The rule each job key in the files belongs to, so the preview can
         // tell which lines are whose
         let owner = |key: &str| {

@@ -27,20 +27,11 @@ pub struct JobFilter<'a> {
 }
 
 impl JobFilter<'_> {
-    /// Some cibox rule emits this job id (whether or not it is selected)
-    pub(crate) fn owned(&self, id: &str) -> bool {
-        self.resolved.iter().any(|r| r.rule.owns_job_id(id))
-    }
-
-    /// cibox may touch this job: owned, and its rule is selected
+    /// cibox may touch this job: a rule owns it, and that rule is selected
     pub(crate) fn managed(&self, id: &str) -> bool {
-        match self.selection {
-            None => self.owned(id),
-            Some(sel) => self
-                .resolved
-                .iter()
-                .any(|r| sel.contains(r.rule.id()) && r.rule.owns_job_id(id)),
-        }
+        self.resolved.iter().any(|r| {
+            r.rule.owns_job_id(id) && self.selection.is_none_or(|sel| sel.contains(r.rule.id()))
+        })
     }
 }
 
@@ -225,28 +216,43 @@ pub enum FileChange {
     },
 }
 
-/// Decide what `cibox update` does to each planned file, without writing
-/// anything — the one place that decision is made, shared by the command and
-/// the editor's preview so the two can't drift apart.
+/// Decide what `cibox update` does to each file [`plan`] lists for
+/// `platforms`, without writing anything — the one place that decision is
+/// made, shared by the command and the editor's preview so the two can't
+/// drift apart.
 ///
 /// A missing or empty file gets the full canonical content (as does
 /// `force`), narrowed to the jobs `filter` manages; a file with content is
 /// merged, so cibox-managed jobs are conformed, re-added, or pruned and
 /// everything the user did to it is kept. Files there is nothing to create
 /// for are left out of the result.
-pub fn pending_update(
+pub fn pending_updates(
     working_dir: &Path,
-    platform: Platform,
-    planned: &[PlannedFile],
+    facts: &ProjectFacts,
+    platforms: &[Platform],
     filter: &JobFilter,
     force: bool,
 ) -> Result<Vec<FileUpdate>> {
+    // Every platform is planned before any file is read, so one refusing a
+    // job (e.g. a Windows runner on GitLab) is reported ahead of whatever a
+    // merge has to say
+    let mut planned = Vec::new();
+    for &platform in platforms {
+        let files = plan(facts, filter.resolved, platform).map_err(|e| {
+            e.context(format!(
+                "Failed to generate CI configuration for {}",
+                platform.name()
+            ))
+        })?;
+        planned.extend(files.into_iter().map(|file| (platform, file)));
+    }
+
     let mut updates = Vec::new();
-    for file in planned {
+    for (platform, file) in &planned {
         let existing = std::fs::read_to_string(working_dir.join(&file.path)).ok();
         let change = match existing.as_deref() {
             Some(text) if !force && !text.trim().is_empty() => {
-                match merge_file(platform, file, filter, text)? {
+                match merge_file(*platform, file, filter, text)? {
                     MergeOutcome::Unchanged => FileChange::Unchanged,
                     MergeOutcome::WouldEmpty => FileChange::Delete,
                     MergeOutcome::Merged { content, counts } => FileChange::Write {
@@ -264,7 +270,7 @@ pub fn pending_update(
                     continue;
                 }
                 FileChange::Write {
-                    content: render_file(platform, &fresh)?,
+                    content: render_file(*platform, &fresh)?,
                     counts: None,
                 }
             }
@@ -278,55 +284,10 @@ pub fn pending_update(
     Ok(updates)
 }
 
-/// The planned files of every target platform, in order.
-pub type Plans = Vec<(Platform, Vec<PlannedFile>)>;
-
-/// [`plan`] each of `platforms`. All of them are planned before anything is
-/// decided or written, so one platform refusing a job (e.g. a Windows runner
-/// on GitLab) stops the whole update rather than leaving it half applied.
-pub fn plan_all(
-    facts: &ProjectFacts,
-    resolved: &[ResolvedRule],
-    platforms: &[Platform],
-) -> Result<Plans> {
-    platforms
-        .iter()
-        .map(|&platform| {
-            let files = plan(facts, resolved, platform).map_err(|e| {
-                e.context(format!(
-                    "Failed to generate CI configuration for {}",
-                    platform.name()
-                ))
-            })?;
-            Ok((platform, files))
-        })
-        .collect()
-}
-
-/// [`pending_update`] for every platform in `plans`, concatenated in order
-pub fn pending_updates(
-    working_dir: &Path,
-    plans: &Plans,
-    filter: &JobFilter,
-    force: bool,
-) -> Result<Vec<FileUpdate>> {
-    let mut updates = Vec::new();
-    for (platform, files) in plans {
-        updates.extend(pending_update(
-            working_dir,
-            *platform,
-            files,
-            filter,
-            force,
-        )?);
-    }
-    Ok(updates)
-}
-
 /// What `cibox update` would write into `working_dir` for one platform with
 /// every rule selected: the files it would change, and their new content.
 ///
-/// A test fixture. It goes through [`pending_update`], so a pipeline a test
+/// A test fixture. It goes through [`pending_updates`], so a pipeline a test
 /// stands up is the one the command writes rather than one rendered a second
 /// way — and a file update would leave alone is absent here too.
 #[cfg(test)]
@@ -336,13 +297,12 @@ pub(crate) fn update_files(
     resolved: &[ResolvedRule],
     platform: Platform,
 ) -> Result<Vec<(PathBuf, String)>> {
-    let planned = plan(facts, resolved, platform)?;
     let filter = JobFilter {
         resolved,
         selection: None,
     };
     Ok(
-        pending_update(working_dir, platform, &planned, &filter, false)?
+        pending_updates(working_dir, facts, &[platform], &filter, false)?
             .into_iter()
             .filter_map(|update| match update.change {
                 FileChange::Write { content, .. } => Some((update.path, content)),
@@ -595,11 +555,10 @@ mod tests {
         let resolved = resolve(&facts, &config);
 
         for platform in [Platform::GitLab, Platform::CircleCI] {
-            let err = outputs(&facts, &resolved, platform).unwrap_err();
-            assert!(
-                err.to_string().contains("Windows runner"),
-                "{platform:?}: {err}"
-            );
+            // The whole chain: the refusal sits under the platform it is for
+            let err = format!("{:#}", outputs(&facts, &resolved, platform).unwrap_err());
+            assert!(err.contains(platform.name()), "{platform:?}: {err}");
+            assert!(err.contains("Windows runner"), "{platform:?}: {err}");
         }
         // GitHub and Gitea are fine
         outputs(&facts, &resolved, Platform::GitHub).unwrap();
