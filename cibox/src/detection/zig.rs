@@ -6,6 +6,10 @@ use std::path::Path;
 pub struct ZigFacts {
     /// Whether build.zig declares a `test` step for `zig build test` to run
     pub has_test_step: bool,
+    /// `.minimum_zig_version` from build.zig.zon, verbatim (e.g. "0.15.1"):
+    /// the release the build script was written against. `zig init` writes
+    /// the running zig's version there.
+    pub minimum_version: Option<String>,
 }
 
 pub(super) fn gather(path: &Path) -> Option<ZigFacts> {
@@ -15,7 +19,23 @@ pub(super) fn gather(path: &Path) -> Option<ZigFacts> {
     }
     Some(ZigFacts {
         has_test_step: fs::read_to_string(&build).is_ok_and(|s| declares_test_step(&s)),
+        minimum_version: fs::read_to_string(path.join("build.zig.zon"))
+            .ok()
+            .and_then(|zon| minimum_zig_version(&zon)),
     })
+}
+
+/// The string value of `.minimum_zig_version` in a build.zig.zon, ignoring
+/// `//` comments (ZON has no other kind) and whitespace around the `=`
+fn minimum_zig_version(zon: &str) -> Option<String> {
+    zon.lines()
+        .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
+        .find_map(|line| {
+            let rest = line.split_once(".minimum_zig_version")?.1.trim_start();
+            let rest = rest.strip_prefix('=')?.trim_start().strip_prefix('"')?;
+            let (version, _) = rest.split_once('"')?;
+            (!version.is_empty()).then(|| version.to_string())
+        })
 }
 
 /// Whether a build script registers a top-level step named `test`.
@@ -46,7 +66,31 @@ mod tests {
     fn test_build_zig_detected() {
         let dir = tempdir().unwrap();
         fs::write(dir.path().join("build.zig"), "pub fn build() void {}\n").unwrap();
-        assert!(!gather(dir.path()).unwrap().has_test_step);
+        let facts = gather(dir.path()).unwrap();
+        assert!(!facts.has_test_step);
+        assert_eq!(facts.minimum_version, None);
+    }
+
+    #[test]
+    fn test_minimum_version_from_build_zig_zon() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("build.zig"), "pub fn build() void {}\n").unwrap();
+        // As `zig init` writes it
+        fs::write(
+            dir.path().join("build.zig.zon"),
+            ".{\n    .name = .app,\n    .version = \"0.0.0\",\n    \
+             // .minimum_zig_version = \"0.11.0\",\n    \
+             .minimum_zig_version = \"0.17.1\",\n    .paths = .{\"\"},\n}\n",
+        )
+        .unwrap();
+        let facts = gather(dir.path()).unwrap();
+        assert_eq!(facts.minimum_version.as_deref(), Some("0.17.1"));
+
+        assert_eq!(
+            minimum_zig_version(".{ .minimum_zig_version=\"0.16.0-dev.42+abc\" }"),
+            Some("0.16.0-dev.42+abc".to_string())
+        );
+        assert_eq!(minimum_zig_version(".{ .version = \"1.0.0\" }"), None);
     }
 
     #[test]

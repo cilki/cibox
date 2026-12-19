@@ -69,7 +69,11 @@ gitleaks, shellcheck, the JDK for `android-build`) runs on `buildpack-deps:stabl
 (`DEBIAN_IMAGE`: Debian stable with curl, git and a C/C++ toolchain) and
 installs them in a step of its own. It uses apt-get for Debian packages, and
 for anything else downloads a pinned upstream release and checks it against
-its sha256. `aur-release` runs on `archlinux:base-devel`, because makepkg
+its sha256. The zig jobs pick their release from a table of checksummed
+releases (`ZIG_RELEASES` in `cibox/src/rules/zig.rs`, the newest patch of each
+minor): the minor `.minimum_zig_version` in `build.zig.zon` names, since
+build.zig's API breaks between minors, or the newest when it names none.
+`aur-release` runs on `archlinux:base-devel`, because makepkg
 only exists on Arch. Gitea docker jobs run on `docker:dind` (see "Platform
 selection and managed files" below). `android-build` installs the Android SDK at job runtime
 into a cached directory inside the checkout — it is multiple GB — the same
