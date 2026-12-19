@@ -74,14 +74,6 @@ pub enum GitHubContainer {
     Spec { image: String, options: String },
 }
 
-impl GitHubContainer {
-    pub fn image(&self) -> &str {
-        match self {
-            GitHubContainer::Image(image) | GitHubContainer::Spec { image, .. } => image,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GitHubStrategy {
     /// One failing toolchain must not cancel the other matrix legs
