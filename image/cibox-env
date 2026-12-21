@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+#
+# cibox-env: build the dev shell a job asks for and put every later step of
+# the job inside it.
+#
+# The job names its shell in CIBOX_SHELL, a nix expression evaluated with
+# nixpkgs in scope:
+#
+#     CIBOX_SHELL='mkShell { packages = [ rustup gcc pkg-config ]; }'
+#     CIBOX_SHELL='import ./shell.nix { }'
+#
+# The environment of that shell is written to a file bash loads at the start
+# of every step, through BASH_ENV. An image can't do this on its own when the
+# container starts: act_runner replaces the entrypoint, and the expression
+# may read files that only exist after the checkout.
+set -euo pipefail
+
+if [ -z "${CIBOX_SHELL:-}" ]; then
+    echo "cibox-env: CIBOX_SHELL is not set. It holds the nix expression of the job's dev shell, e.g. 'mkShell { packages = [ shellcheck ]; }'." >&2
+    exit 1
+fi
+
+# The cibox image sets CIBOX_ENV_FILE and points BASH_ENV at the same path
+env_file=${CIBOX_ENV_FILE:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}/cibox-env.sh}
+mkdir -p "$(dirname "$env_file")"
+
+# Written whole or not at all: bash loads the file at the start of each step
+# and would otherwise run half of a failed build's output
+partial=$(mktemp "$env_file.XXXXXX")
+trap 'rm -f "$partial"' EXIT
+
+{
+    # A shell that a step starts inherits the environment from the step and
+    # must not build it a second time: PATH would grow with every nested
+    # script, and the shell hook would run again.
+    #
+    # The steps run under `bash -e -o pipefail`. `nix develop` loads this
+    # environment into a shell with neither, and shell hooks are written for
+    # that, so both are off while the file loads and back on after it. The
+    # flags are read from `$-`: a command substitution runs without errexit,
+    # so `$(set +o)` would always report it off.
+    cat <<'EOF'
+if [ -n "${CIBOX_ENV_LOADED:-}" ]; then return 0; fi
+export CIBOX_ENV_LOADED=1
+__cibox_flags=$-
+__cibox_pipefail=$(shopt -po pipefail)
+set +e +u +o pipefail
+EOF
+    nix --extra-experimental-features 'nix-command flakes' print-dev-env \
+        --impure --expr "with import <nixpkgs> { }; ($CIBOX_SHELL)"
+    cat <<'EOF'
+case $__cibox_flags in *e*) set -e ;; esac
+case $__cibox_flags in *u*) set -u ;; esac
+eval "$__cibox_pipefail"
+unset __cibox_flags __cibox_pipefail
+EOF
+} > "$partial"
+mv "$partial" "$env_file"
+
+if [ "${BASH_ENV:-}" = "$env_file" ]; then
+    # The cibox image: bash loads the file already
+    :
+elif [ -n "${GITHUB_ENV:-}" ]; then
+    # A GitHub or Gitea job outside the image
+    echo "BASH_ENV=$env_file" >> "$GITHUB_ENV"
+elif [ -n "${BASH_ENV:-}" ]; then
+    # CircleCI gives every job a BASH_ENV file of its own
+    printf '. %q\n' "$env_file" >> "$BASH_ENV"
+fi
+
+echo "cibox-env: the dev shell is ready in $env_file" >&2

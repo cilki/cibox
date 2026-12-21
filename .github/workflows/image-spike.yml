@@ -1,0 +1,91 @@
+# Tries the cibox image (image/Dockerfile) as the job container on GitHub,
+# where the runner mounts a node of its own into the container to run the
+# checkout: that node only starts through the image's nix-ld. Run it by hand
+# once the image is pushed somewhere public.
+name: Image spike
+on:
+  workflow_dispatch:
+    inputs:
+      image:
+        description: The cibox image to run the jobs in
+        default: cilki/cibox:0.0.1
+permissions:
+  contents: read
+jobs:
+  # A whole job the way cibox would generate it: the checkout runs on the
+  # image's own node, and every step after cibox-env runs in the dev shell
+  rust-test:
+    runs-on: ubuntu-latest
+    container: ${{ inputs.image }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      CIBOX_SHELL: mkShell { packages = [ cargo rustc ]; }
+      CARGO_HOME: .cargo-home
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Trust the checkout
+      run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+    - name: Set up environment
+      run: cibox-env
+    - name: Cache
+      uses: actions/cache@v4
+      with:
+        key: image-spike-run${{ github.run_id }}
+        path: |-
+          target/
+          .cargo-home/
+        restore-keys: image-spike-run
+    - name: Run tests
+      run: cargo test --all-features
+    timeout-minutes: 30
+
+  # A versions matrix: each leg names a shell of its own
+  versions:
+    name: Versions (${{ matrix.version }})
+    runs-on: ubuntu-latest
+    container: ${{ inputs.image }}
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - version: '3.13'
+          shell: mkShell { packages = [ python313 ]; }
+        - version: '3.14'
+          shell: mkShell { packages = [ python314 ]; }
+    env:
+      CIBOX_SHELL: ${{ matrix.shell }}
+    steps:
+    - name: Set up environment
+      run: cibox-env
+    - name: Check the interpreter
+      run: python --version | grep -F "Python ${{ matrix.version }}."
+    timeout-minutes: 10
+
+  # Binaries that weren't built by nix, which only start through nix-ld
+  prebuilt:
+    runs-on: ubuntu-latest
+    container: ${{ inputs.image }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      CIBOX_SHELL: mkShell { packages = [ rustup ]; }
+    steps:
+    - name: Set up environment
+      run: cibox-env
+    - name: Run a toolchain rustup downloads
+      run: rustup toolchain install stable --profile minimal && cargo +stable --version
+    - name: Run an upstream Node.js build
+      run: |
+        case "$(uname -m)" in x86_64) arch=x64 ;; aarch64) arch=arm64 ;; esac
+        curl -fsSL "https://nodejs.org/dist/v20.18.1/node-v20.18.1-linux-$arch.tar.gz" | tar -xz -C /tmp
+        "/tmp/node-v20.18.1-linux-$arch/bin/node" --version
+    timeout-minutes: 15

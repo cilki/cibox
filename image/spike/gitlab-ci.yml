@@ -1,0 +1,38 @@
+# Tries the cibox image (image/Dockerfile) on GitLab: copy this to
+# .gitlab-ci.yml in a scratch project holding this repository. It stays out
+# of the repository root here, where cibox would take it for a pipeline to
+# manage.
+variables:
+  CIBOX_IMAGE: cilki/cibox:0.0.1
+
+# The whole script is one shell on GitLab, so it loads the dev shell itself
+rust-test:
+  image: $CIBOX_IMAGE
+  variables:
+    CIBOX_SHELL: mkShell { packages = [ cargo rustc ]; }
+    CARGO_HOME: .cargo-home
+  cache:
+    key: image-spike
+    paths:
+    - target/
+    - .cargo-home/
+  script:
+  - cibox-env
+  - . "$BASH_ENV"
+  - cargo test --all-features
+  timeout: 30m
+
+# A versions matrix: each leg names a shell of its own
+versions:
+  image: $CIBOX_IMAGE
+  parallel:
+    matrix:
+    - VERSION: '3.13'
+      CIBOX_SHELL: mkShell { packages = [ python313 ]; }
+    - VERSION: '3.14'
+      CIBOX_SHELL: mkShell { packages = [ python314 ]; }
+  script:
+  - cibox-env
+  - . "$BASH_ENV"
+  - python --version | grep -F "Python $VERSION."
+  timeout: 10m
