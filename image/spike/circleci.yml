@@ -7,7 +7,7 @@ jobs:
   # extends so that every later step loads the dev shell
   rust-test:
     docker:
-    - image: cilki/cibox:0.0.1
+    - image: cilki/cibox:0.0.2
     environment:
       CIBOX_SHELL: mkShell { packages = [ cargo rustc ]; }
       CARGO_HOME: .cargo-home

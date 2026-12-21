@@ -3,7 +3,7 @@
 # of the repository root here, where cibox would take it for a pipeline to
 # manage.
 variables:
-  CIBOX_IMAGE: cilki/cibox:0.0.1
+  CIBOX_IMAGE: cilki/cibox:0.0.2
 
 # The whole script is one shell on GitLab, so it loads the dev shell itself
 rust-test:

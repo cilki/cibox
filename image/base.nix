@@ -3,7 +3,8 @@
 { pkgs ? import <nixpkgs> { } }:
 
 {
-  # On PATH in every step, including the ones that run before cibox-env.
+  # On PATH in every step, including the ones that run before cibox-env: the
+  # image puts this environment's bin ahead of the nixos/nix profile.
   # Gitea's act_runner runs JavaScript actions (actions/checkout,
   # actions/cache, actions/upload-artifact) with the job container's own
   # node, so the checkout needs it before any dev shell exists. The slim

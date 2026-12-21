@@ -8,7 +8,7 @@ on:
     inputs:
       image:
         description: The cibox image to run the jobs in
-        default: cilki/cibox:0.0.1
+        default: cilki/cibox:0.0.2
 permissions:
   contents: read
 jobs:
