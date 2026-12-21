@@ -1,27 +1,43 @@
 use super::{with_versions, Rule};
 use crate::detection::ProjectFacts;
-use crate::ir::{Job, Stage, Step};
+use crate::ir::{Job, Shell, Stage, Step};
 
-/// The `python:3.N` images to choose from, oldest first; `IMAGES[i]` is
-/// Python 3.`(FIRST_MINOR + i)`
-const IMAGES: [&str; 7] = [
-    "python:3.8",
-    "python:3.9",
-    "python:3.10",
-    "python:3.11",
-    "python:3.12",
-    "python:3.13",
-    "python:3.14",
-];
-const FIRST_MINOR: u64 = 8;
+/// The nixpkgs attributes of the Python releases to choose from, oldest
+/// first: the ones nixpkgs carries. `PACKAGES[i]` is Python
+/// 3.`(FIRST_MINOR + i)`
+const PACKAGES: [&str; 4] = ["python311", "python312", "python313", "python314"];
+const FIRST_MINOR: u64 = 11;
 /// The minor used whenever the project doesn't rule it out
 const DEFAULT_MINOR: u64 = 12;
+
+/// Gives every step a virtualenv to install into. The interpreter of a dev
+/// shell lives in the read-only nix store, where `pip install` has nowhere
+/// to put a package. The hook runs at the start of each step: the first one
+/// creates the environment, and all of them activate it. It lives outside
+/// the checkout, where a build backend that packages every file it finds
+/// would put it into the sdist.
+const VENV_HOOK: &str = "[ -d \"$HOME/.cibox-venv\" ] || python -m venv \"$HOME/.cibox-venv\"; \
+                         . \"$HOME/.cibox-venv/bin/activate\"";
+
+/// The dev shell of a job that installs with pip, on the interpreter
+/// `package`
+fn shell(package: &str) -> Shell {
+    Shell::new(&[package]).with_hook(VENV_HOOK)
+}
+
+/// The dev shell of the ruff jobs. ruff is a single program built by
+/// nixpkgs and needs no interpreter. The one PyPI ships is prebuilt
+/// for another loader.
+fn ruff_shell() -> Shell {
+    Shell::new(&["ruff"])
+}
 
 fn is_python(facts: &ProjectFacts) -> bool {
     facts.python.is_some()
 }
 
-/// The image the Python jobs run on when no versions are configured.
+/// The nixpkgs attribute of the interpreter the Python jobs run on when no
+/// versions are configured.
 ///
 /// pip refuses to install a project whose `requires-python` excludes the
 /// running interpreter, so a fixed default fails `pip install .` outright for
@@ -32,11 +48,11 @@ fn is_python(facts: &ProjectFacts) -> bool {
 ///
 /// The minor aimed for is the one `.python-version` pins, else the default.
 /// It stands whenever the project allows it; otherwise the nearest minor it
-/// does allow is used, the newer on a tie. A pin no image exists for gets
-/// the nearest one that does. A specifier this can't read, or one no image
-/// satisfies, keeps the minor aimed for — pip will report it more clearly
-/// than a guess would.
-pub(crate) fn image(facts: &ProjectFacts) -> &'static str {
+/// does allow is used, the newer on a tie. A pin outside the listed releases
+/// gets the nearest one listed. A specifier this can't read, or one no
+/// listed release satisfies, keeps the minor aimed for — pip will report it
+/// more clearly than a guess would.
+pub(crate) fn package(facts: &ProjectFacts) -> &'static str {
     let py = facts.python.as_ref();
     // The specifier and the grammar it is written in. `[project]
     // requires-python` first: Poetry 2 itself reads it before the legacy
@@ -49,7 +65,7 @@ pub(crate) fn image(facts: &ProjectFacts) -> &'static str {
             (None, None) => None,
         });
     let target = py.and_then(|py| py.pinned_minor).unwrap_or(DEFAULT_MINOR);
-    let mut nearest: Vec<u64> = (FIRST_MINOR..FIRST_MINOR + IMAGES.len() as u64).collect();
+    let mut nearest: Vec<u64> = (FIRST_MINOR..FIRST_MINOR + PACKAGES.len() as u64).collect();
     nearest.sort_by_key(|&m| (m.abs_diff(target), std::cmp::Reverse(m)));
     let fallback = nearest[0];
     let minor = match spec {
@@ -61,12 +77,12 @@ pub(crate) fn image(facts: &ProjectFacts) -> &'static str {
             .and_then(|admitted| admitted.into_iter().flatten().next())
             .unwrap_or(fallback),
     };
-    IMAGES[(minor - FIRST_MINOR) as usize]
+    PACKAGES[(minor - FIRST_MINOR) as usize]
 }
 
-/// Whether the PEP 440 specifier `spec` admits the `python:3.<minor>` image,
+/// Whether the PEP 440 specifier `spec` admits Python 3.<minor>,
 /// or `None` when it can't be read (pre-releases, `===`, environment
-/// markers). The image tag follows the minor's patch releases, so it stands
+/// markers). The package follows the minor's patch releases, so it stands
 /// for the whole 3.<minor> series: a clause holds when some patch release
 /// satisfies it — `<=3.11` and `==3.11` admit 3.11, `>=3.12.4` admits 3.12.
 fn allows(spec: &str, minor: u64) -> Option<bool> {
@@ -117,7 +133,7 @@ fn allows(spec: &str, minor: u64) -> Option<bool> {
 }
 
 /// Whether the Poetry constraint `spec` (`[tool.poetry.dependencies] python`)
-/// admits the `python:3.<minor>` image, or `None` when it can't be read.
+/// admits Python 3.<minor>, or `None` when it can't be read.
 ///
 /// Poetry's grammar is semver's rather than PEP 440's: `^3.11` and `~3.11`
 /// ranges, `3.11.*` wildcards and bare versions, `||` unions, and clauses
@@ -206,8 +222,8 @@ fn poetry_clause(clause: &str) -> Option<String> {
 /// `extra`, without building the project — what `uv sync` does for it. pip
 /// has no way to install a pyproject.toml's dependencies alone, so they are
 /// read with `tomllib` at run time, keeping the pipeline in step with the
-/// file. `tomllib` arrived in Python 3.11; older images get its backport,
-/// `tomli`, which the environment marker skips everywhere else. The extra
+/// file. `tomllib` arrived in Python 3.11; an older interpreter gets its
+/// backport, `tomli`, which the environment marker skips everywhere else. The extra
 /// is named by the detector from a fixed list, so it is safe to put in the
 /// command as is.
 fn application_install_command(extra: Option<&str>) -> String {
@@ -264,8 +280,8 @@ fn install_steps(facts: &ProjectFacts) -> Vec<Step> {
     if let Some(group) = &py.poetry_test_group {
         // pip can't read a Poetry group, so Poetry installs the project, its
         // dependencies and the group, at the versions poetry.lock pins. It
-        // installs into the job's interpreter rather than a virtualenv of its
-        // own so the plain `pytest` below sees all of it. Poetry also leaves
+        // installs into the job's virtualenv rather than one of its own, so
+        // the plain `pytest` below sees all of it. Poetry also leaves
         // the project out by itself under `package-mode = false`, which has
         // no build backend for `pip install .` to use.
         steps.push(Step::run(
@@ -286,7 +302,8 @@ fn install_steps(facts: &ProjectFacts) -> Vec<Step> {
         steps.push(Step::run("Install project", command));
     }
     if let Some(group) = &py.test_group {
-        // `--group` arrived in pip 25.1, newer than the pip some images ship
+        // `--group` arrived in pip 25.1, newer than the pip an interpreter
+        // may put into its virtualenv
         steps.push(Step::run(
             "Install test dependency group",
             format!("pip install --upgrade 'pip>=25.1' && pip install --group {group}"),
@@ -298,7 +315,7 @@ fn install_steps(facts: &ProjectFacts) -> Vec<Step> {
 /// Run the test suite with pytest
 #[derive(Default)]
 pub struct PythonTest {
-    /// Toolchain versions to matrix over; empty = the default pinned image
+    /// Toolchain versions to matrix over; empty = the default interpreter
     pub versions: Vec<String>,
 }
 
@@ -327,10 +344,15 @@ impl Rule for PythonTest {
         steps.push(Step::run("Install pytest", "pip install pytest"));
         steps.push(Step::run("Run tests", "pytest"));
         let job = Job::new(self.id(), self.name(), Stage::Test)
-            .with_image(image(facts))
+            .with_shell(shell(package(facts)))
             .with_timeout(30)
             .with_steps(steps);
-        vec![with_versions(job, &self.versions, |v| format!("python:{v}"))]
+        // A version that names no nixpkgs attribute was rejected by
+        // `parse_config`; one that still gets here falls back to the default
+        vec![with_versions(job, &self.versions, |v| {
+            let configured = crate::config::nix::python_package(v);
+            shell(configured.as_deref().unwrap_or(package(facts)))
+        })]
     }
 }
 
@@ -354,13 +376,12 @@ impl Rule for PythonLint {
         is_python(facts)
     }
 
-    fn jobs(&self, facts: &ProjectFacts) -> Vec<Job> {
+    fn jobs(&self, _facts: &ProjectFacts) -> Vec<Job> {
         vec![Job::new(self.id(), self.name(), Stage::Lint)
-            .with_image(image(facts))
+            .with_shell(ruff_shell())
             .with_timeout(10)
             .with_steps(vec![
                 Step::checkout(),
-                Step::run("Install ruff", "pip install ruff"),
                 Step::run("Run ruff", "ruff check ."),
             ])]
     }
@@ -386,13 +407,12 @@ impl Rule for PythonFmt {
         is_python(facts)
     }
 
-    fn jobs(&self, facts: &ProjectFacts) -> Vec<Job> {
+    fn jobs(&self, _facts: &ProjectFacts) -> Vec<Job> {
         vec![Job::new(self.id(), self.name(), Stage::Lint)
-            .with_image(image(facts))
+            .with_shell(ruff_shell())
             .with_timeout(10)
             .with_steps(vec![
                 Step::checkout(),
-                Step::run("Install ruff", "pip install ruff"),
                 Step::run("Check formatting", "ruff format --check ."),
             ])]
     }
@@ -420,7 +440,7 @@ impl Rule for PythonRelease {
 
     fn jobs(&self, facts: &ProjectFacts) -> Vec<Job> {
         vec![Job::new(self.id(), self.name(), Stage::Deploy)
-            .with_image(image(facts))
+            .with_shell(shell(package(facts)))
             .with_timeout(15)
             .tags_only()
             .with_env("TWINE_USERNAME", "__token__")
@@ -437,6 +457,7 @@ impl Rule for PythonRelease {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ir::CIBOX_IMAGE;
     use std::fs;
     use tempfile::tempdir;
 
@@ -660,16 +681,16 @@ mod tests {
         assert_eq!(commands, ["pip install pytest", "pytest"]);
     }
 
-    fn image_for(requires_python: &str) -> &'static str {
+    fn package_for(requires_python: &str) -> &'static str {
         let pyproject =
             format!("[project]\nname = \"p\"\nrequires-python = \"{requires_python}\"\n");
-        image(&facts_with(&[("pyproject.toml", &pyproject)]))
+        package(&facts_with(&[("pyproject.toml", &pyproject)]))
     }
 
     /// pip refuses `pip install .` on an interpreter the project's
-    /// `requires-python` excludes, so the image has to be one it admits
+    /// `requires-python` excludes, so the package has to be one it admits
     #[test]
-    fn test_image_follows_requires_python() {
+    fn test_package_follows_requires_python() {
         // The default stands whenever it's allowed
         for spec in [
             ">=3.8",
@@ -680,34 +701,35 @@ mod tests {
             "==3.12.*",
             ">=3.12.4",
         ] {
-            assert_eq!(image_for(spec), "python:3.12", "{spec}");
+            assert_eq!(package_for(spec), "python312", "{spec}");
         }
         // Too old for the project: the oldest one it allows
-        assert_eq!(image_for(">=3.13"), "python:3.13");
-        assert_eq!(image_for(">3.13"), "python:3.13");
-        assert_eq!(image_for(">=3.14"), "python:3.14");
-        assert_eq!(image_for("~=3.13.1"), "python:3.13");
+        assert_eq!(package_for(">=3.13"), "python313");
+        assert_eq!(package_for(">3.13"), "python313");
+        assert_eq!(package_for(">=3.14"), "python314");
+        assert_eq!(package_for("~=3.13.1"), "python313");
         // Too new for it: the newest one it allows
-        assert_eq!(image_for(">=3.8,<3.12"), "python:3.11");
-        assert_eq!(image_for("<=3.10"), "python:3.10");
-        assert_eq!(image_for("==3.9.*"), "python:3.9");
-        assert_eq!(image_for(">=3.8, !=3.12.*"), "python:3.13");
+        assert_eq!(package_for(">=3.8,<3.12"), "python311");
+        assert_eq!(package_for("<=3.11"), "python311");
+        assert_eq!(package_for("==3.11.*"), "python311");
+        // Equidistant from the default: the newer one
+        assert_eq!(package_for(">=3.8, !=3.12.*"), "python313");
         // Excluding one release leaves the rest of its series
-        assert_eq!(image_for("!=3.12.0"), "python:3.12");
+        assert_eq!(package_for("!=3.12.0"), "python312");
     }
 
-    fn poetry_image_for(python: &str) -> &'static str {
+    fn poetry_package_for(python: &str) -> &'static str {
         let pyproject = format!(
             "[tool.poetry]\nname = \"p\"\n[tool.poetry.dependencies]\npython = \"{python}\"\n"
         );
-        image(&facts_with(&[("pyproject.toml", &pyproject)]))
+        package(&facts_with(&[("pyproject.toml", &pyproject)]))
     }
 
     /// Poetry refuses to install under an interpreter its `python`
     /// dependency excludes, and the constraint is written in Poetry's own
     /// grammar rather than PEP 440's
     #[test]
-    fn test_image_follows_poetry_python_dependency() {
+    fn test_package_follows_poetry_python_dependency() {
         for spec in [
             "^3.8",
             "^3.12",
@@ -722,26 +744,30 @@ mod tests {
             "^3.9 || ^3.12",
             "3.*",
         ] {
-            assert_eq!(poetry_image_for(spec), "python:3.12", "{spec}");
+            assert_eq!(poetry_package_for(spec), "python312", "{spec}");
         }
         // Too old for the project: the oldest one it allows
-        assert_eq!(poetry_image_for("^3.13"), "python:3.13");
-        assert_eq!(poetry_image_for("^3.13.1"), "python:3.13");
-        assert_eq!(poetry_image_for("~3.13"), "python:3.13");
-        assert_eq!(poetry_image_for(">=3.13"), "python:3.13");
-        assert_eq!(poetry_image_for("3.14.*"), "python:3.14");
+        assert_eq!(poetry_package_for("^3.13"), "python313");
+        assert_eq!(poetry_package_for("^3.13.1"), "python313");
+        assert_eq!(poetry_package_for("~3.13"), "python313");
+        assert_eq!(poetry_package_for(">=3.13"), "python313");
+        assert_eq!(poetry_package_for("3.14.*"), "python314");
         // Too new for it: the newest one it allows
-        assert_eq!(poetry_image_for("~3.11"), "python:3.11");
-        assert_eq!(poetry_image_for("~3.11.2"), "python:3.11");
-        assert_eq!(poetry_image_for(">=3.8,<3.12"), "python:3.11");
-        assert_eq!(poetry_image_for("^3.8,!=3.12.*"), "python:3.13");
-        assert_eq!(poetry_image_for("3.10.*"), "python:3.10");
-        assert_eq!(poetry_image_for("~3.9 || ^3.10, <3.11"), "python:3.10");
-        assert_eq!(poetry_image_for("3.9 || 3.13"), "python:3.13");
+        assert_eq!(poetry_package_for("~3.11"), "python311");
+        assert_eq!(poetry_package_for("~3.11.2"), "python311");
+        assert_eq!(poetry_package_for(">=3.8,<3.12"), "python311");
+        assert_eq!(poetry_package_for("^3.8,!=3.12.*"), "python313");
+        assert_eq!(poetry_package_for("3.11.*"), "python311");
+        assert_eq!(poetry_package_for("~3.10 || ^3.11, <3.12"), "python311");
+        assert_eq!(poetry_package_for("3.9 || 3.13"), "python313");
 
         // Unreadable or unsatisfiable keeps the default, as for pip
         for spec in ["", "^3.12rc1", "^3.*", "^3.13,<3.13", ">=4", "3.8 - 3.11"] {
-            assert_eq!(poetry_image_for(spec), "python:3.12", "{spec:?}");
+            assert_eq!(poetry_package_for(spec), "python312", "{spec:?}");
+        }
+        // So does a project held to a release older than the oldest listed
+        for spec in ["3.10.*", "~3.9", "^3.8,<3.11", "~3.9 || ^3.10, <3.11"] {
+            assert_eq!(poetry_package_for(spec), "python312", "{spec:?}");
         }
 
         // `[project] requires-python` is what Poetry 2 reads when both exist
@@ -750,12 +776,13 @@ mod tests {
             "[project]\nname = \"p\"\nrequires-python = \">=3.13\"\n\
              [tool.poetry.dependencies]\npython = \"^3.11\"\n",
         )]);
-        assert_eq!(image(&facts), "python:3.13");
+        assert_eq!(package(&facts), "python313");
     }
 
-    /// The jobs a project gets run on that image, not on the fixed default
+    /// The jobs that run the project's Python get the admitted package,
+    /// not the fixed default. The ruff jobs run none of it.
     #[test]
-    fn test_jobs_use_the_admitted_image() {
+    fn test_jobs_use_the_admitted_package() {
         let facts = facts_with(&[(
             "pyproject.toml",
             "[project]\nname = \"p\"\nrequires-python = \">=3.13\"\n",
@@ -768,15 +795,143 @@ mod tests {
         ];
         for rule in rules {
             for job in rule.jobs(&facts) {
-                assert_eq!(job.image.as_deref(), Some("python:3.13"), "{}", job.id);
+                assert_eq!(job.image.as_deref(), Some(CIBOX_IMAGE), "{}", job.id);
+                let packages = &job.shell.as_ref().unwrap().packages;
+                match job.id.as_str() {
+                    "python-lint" | "python-fmt" => assert_eq!(packages, &["ruff"], "{}", job.id),
+                    _ => assert_eq!(packages, &["python313"], "{}", job.id),
+                }
             }
         }
+    }
+
+    fn run_commands(job: &Job) -> Vec<&str> {
+        job.steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::Run { command, .. } => Some(command.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The interpreter of a dev shell sits in the read-only nix store, so a
+    /// bare `pip install` has nowhere to put a package. Every job that runs
+    /// pip needs the hook that creates a virtualenv once and activates it in
+    /// each step.
+    #[test]
+    fn test_pip_jobs_install_into_a_virtualenv() {
+        const HOOK: &str = "[ -d \"$HOME/.cibox-venv\" ] || python -m venv \"$HOME/.cibox-venv\"; \
+                            . \"$HOME/.cibox-venv/bin/activate\"";
+        let facts = facts_with(&[("pyproject.toml", PACKAGE), ("test_p.py", "")]);
+        let pip_rules: [&dyn Rule; 2] = [&PythonTest::default(), &PythonRelease];
+        for rule in pip_rules {
+            let job = &rule.jobs(&facts)[0];
+            assert!(
+                run_commands(job).iter().any(|c| c.contains("pip install")),
+                "{}",
+                job.id
+            );
+            assert_eq!(
+                job.shell,
+                Some(Shell::new(&["python312"]).with_hook(HOOK)),
+                "{}",
+                job.id
+            );
+        }
+
+        // A configured version swaps the interpreter and keeps the hook
+        let rule = PythonTest {
+            versions: vec!["3.13".to_string()],
+        };
+        assert_eq!(
+            rule.jobs(&facts)[0].shell,
+            Some(Shell::new(&["python313"]).with_hook(HOOK))
+        );
+        let rule = PythonTest {
+            versions: vec!["3.11".to_string(), "3.14".to_string()],
+        };
+        for leg in rule.jobs(&facts)[0].matrix.as_ref().unwrap() {
+            assert_eq!(leg.shell.hook.as_deref(), Some(HOOK), "{}", leg.version);
+        }
+    }
+
+    /// ruff is one program from nixpkgs: its jobs install nothing, so they
+    /// need neither an interpreter nor a virtualenv to install into
+    #[test]
+    fn test_ruff_jobs_need_no_interpreter() {
+        let facts = facts_with(&[("pyproject.toml", PACKAGE), (".python-version", "3.13\n")]);
+        let lint = &PythonLint.jobs(&facts)[0];
+        let fmt = &PythonFmt.jobs(&facts)[0];
+        for job in [lint, fmt] {
+            assert_eq!(job.image.as_deref(), Some(CIBOX_IMAGE), "{}", job.id);
+            assert_eq!(job.shell, Some(Shell::new(&["ruff"])), "{}", job.id);
+            assert_eq!(job.steps[0], Step::checkout(), "{}", job.id);
+        }
+        assert_eq!(run_commands(lint), ["ruff check ."]);
+        assert_eq!(run_commands(fmt), ["ruff format --check ."]);
+    }
+
+    #[test]
+    fn test_versions_pin_or_matrix() {
+        let one = PythonTest {
+            versions: vec!["3.13".to_string()],
+        };
+        let jobs = one.jobs(&ProjectFacts::default());
+        assert_eq!(jobs[0].image.as_deref(), Some(CIBOX_IMAGE));
+        assert_eq!(jobs[0].shell, Some(shell("python313")));
+        assert_eq!(jobs[0].matrix, None);
+
+        let two = PythonTest {
+            versions: vec!["3.12".to_string(), "3.13".to_string()],
+        };
+        let jobs = two.jobs(&ProjectFacts::default());
+        assert_eq!(jobs[0].image.as_deref(), Some(CIBOX_IMAGE));
+        assert_eq!(jobs[0].shell, None);
+        let entries = jobs[0].matrix.as_ref().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].version, "3.12");
+        assert_eq!(entries[0].shell, shell("python312"));
+        assert_eq!(entries[1].version, "3.13");
+        assert_eq!(entries[1].shell, shell("python313"));
+    }
+
+    /// `versions` end up as identifiers in the shell's nix expression. One
+    /// that names no nixpkgs attribute is rejected by `parse_config`; if it
+    /// reaches the rule anyway it gets the project's own package, not an
+    /// attribute made up from the text.
+    #[test]
+    fn test_versions_naming_no_package_fall_back_to_the_default() {
+        let facts = facts_with(&[(
+            "pyproject.toml",
+            "[project]\nname = \"p\"\nrequires-python = \">=3.14\"\n",
+        )]);
+        assert_eq!(package(&facts), "python314");
+        for version in ["3.13-slim", "3.13.2", "3"] {
+            let rule = PythonTest {
+                versions: vec![version.to_string()],
+            };
+            let jobs = rule.jobs(&facts);
+            assert_eq!(jobs[0].shell, Some(shell("python314")), "{version}");
+            assert_eq!(jobs[0].matrix, None, "{version}");
+        }
+
+        // In a matrix only that leg falls back
+        let rule = PythonTest {
+            versions: vec!["3.13-slim".to_string(), "3.13".to_string()],
+        };
+        let jobs = rule.jobs(&facts);
+        let entries = jobs[0].matrix.as_ref().unwrap();
+        assert_eq!(entries[0].version, "3.13-slim");
+        assert_eq!(entries[0].shell, shell("python314"));
+        assert_eq!(entries[1].version, "3.13");
+        assert_eq!(entries[1].shell, shell("python313"));
     }
 
     /// Anything unreadable or unsatisfiable keeps the default rather than
     /// guessing; pip then names the real problem
     #[test]
-    fn test_image_falls_back_to_default() {
+    fn test_package_falls_back_to_default() {
         for spec in [
             "",
             ">=3.13rc1",
@@ -786,12 +941,17 @@ mod tests {
             "<3.8",
             ">=3.13,<3.12",
         ] {
-            assert_eq!(image_for(spec), "python:3.12", "{spec:?}");
+            assert_eq!(package_for(spec), "python312", "{spec:?}");
         }
-        assert_eq!(image(&ProjectFacts::default()), "python:3.12");
+        // A project held to a release older than the oldest one listed:
+        // none of the packages satisfies it
+        for spec in ["<3.11", "<=3.10", "==3.9.*", "~=3.10.4", ">=3.8,<3.11"] {
+            assert_eq!(package_for(spec), "python312", "{spec:?}");
+        }
+        assert_eq!(package(&ProjectFacts::default()), "python312");
         assert_eq!(
-            image(&facts_with(&[("requirements.txt", "requests\n")])),
-            "python:3.12"
+            package(&facts_with(&[("requirements.txt", "requests\n")])),
+            "python312"
         );
     }
 
@@ -799,7 +959,7 @@ mod tests {
     /// `.python-version` can pin dependencies that don't install on 3.12
     /// (no wheel for it, `distutils` gone); the jobs run on the pinned one
     #[test]
-    fn test_image_follows_python_version_file() {
+    fn test_package_follows_python_version_file() {
         let pinned = |version: &str, pyproject: Option<&str>| {
             let mut files = vec![
                 ("requirements.txt", "numpy==1.24.4\n"),
@@ -808,16 +968,17 @@ mod tests {
             if let Some(pyproject) = pyproject {
                 files.push(("pyproject.toml", pyproject));
             }
-            image(&facts_with(&files))
+            package(&facts_with(&files))
         };
-        assert_eq!(pinned("3.10\n", None), "python:3.10");
-        assert_eq!(pinned("3.11.9\n", None), "python:3.11");
-        assert_eq!(pinned("# pyenv\n\n3.9.18\n3.12\n", None), "python:3.9");
-        assert_eq!(pinned("3.13 # newest\n", None), "python:3.13");
-        // No image for the pin: the nearest one there is
-        assert_eq!(pinned("3.7\n", None), "python:3.8");
-        assert_eq!(pinned("3.15\n", None), "python:3.14");
-        // Nothing a python:3.N image stands for: the default
+        assert_eq!(pinned("3.11\n", None), "python311");
+        assert_eq!(pinned("3.11.9\n", None), "python311");
+        assert_eq!(pinned("# pyenv\n\n3.11.9\n3.13\n", None), "python311");
+        assert_eq!(pinned("3.13 # newest\n", None), "python313");
+        // No package listed for the pin: the nearest one there is
+        assert_eq!(pinned("3.7\n", None), "python311");
+        assert_eq!(pinned("3.10\n", None), "python311");
+        assert_eq!(pinned("3.15\n", None), "python314");
+        // Nothing a python3N package stands for: the default
         for version in [
             "pypy3.10\n",
             "system\n",
@@ -828,20 +989,27 @@ mod tests {
             "3\n",
             "",
         ] {
-            assert_eq!(pinned(version, None), "python:3.12", "{version:?}");
+            assert_eq!(pinned(version, None), "python312", "{version:?}");
         }
 
         // requires-python still bounds it: the pin within the bound wins, a
         // pin outside it gets the admitted minor nearest to it
         const AT_LEAST_311: &str = "[project]\nname = \"p\"\nrequires-python = \">=3.11\"\n";
-        assert_eq!(pinned("3.13\n", Some(AT_LEAST_311)), "python:3.13");
-        assert_eq!(pinned("3.9\n", Some(AT_LEAST_311)), "python:3.11");
+        assert_eq!(pinned("3.13\n", Some(AT_LEAST_311)), "python313");
+        assert_eq!(pinned("3.9\n", Some(AT_LEAST_311)), "python311");
+        // The newer of the two when they are as near to the pin
+        const NOT_313: &str = "[project]\nname = \"p\"\nrequires-python = \"!=3.13.*\"\n";
+        assert_eq!(pinned("3.13\n", Some(NOT_313)), "python314");
         const POETRY: &str =
-            "[tool.poetry]\nname = \"p\"\n[tool.poetry.dependencies]\npython = \"~3.10\"\n";
-        assert_eq!(pinned("3.12\n", Some(POETRY)), "python:3.10");
-        // ...and a bound that can't be read leaves the pin in charge
-        const UNREADABLE: &str = "[project]\nname = \"p\"\nrequires-python = \"===3.10\"\n";
-        assert_eq!(pinned("3.10\n", Some(UNREADABLE)), "python:3.10");
+            "[tool.poetry]\nname = \"p\"\n[tool.poetry.dependencies]\npython = \"~3.11\"\n";
+        assert_eq!(pinned("3.13\n", Some(POETRY)), "python311");
+        // ...and a bound that can't be read, or that none of the packages
+        // meets, leaves the pin in charge
+        const UNREADABLE: &str = "[project]\nname = \"p\"\nrequires-python = \"===3.11\"\n";
+        assert_eq!(pinned("3.13\n", Some(UNREADABLE)), "python313");
+        const TOO_OLD: &str = "[project]\nname = \"p\"\nrequires-python = \"<3.11\"\n";
+        assert_eq!(pinned("3.13\n", Some(TOO_OLD)), "python313");
+        assert_eq!(pinned("3.9\n", Some(TOO_OLD)), "python311");
     }
 
     #[test]

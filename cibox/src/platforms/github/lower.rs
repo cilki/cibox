@@ -323,14 +323,18 @@ const DOCKERD_START: &str = "cg=/sys/fs/cgroup; \
     done; \
     echo \"DOCKER_HOST=unix:///var/run/cibox-docker.sock\" >> \"$GITHUB_ENV\"";
 
-/// Whether every image the job runs in already ships node
+/// Whether the image the job runs in already ships node. The cibox image
+/// does, which every job with a dev shell runs in; the upstream images the
+/// remaining jobs use (Debian, Arch, rust) don't.
 fn ships_node(job: &Job) -> bool {
-    let is_node = |image: &str| image.starts_with("node:");
-    match &job.matrix {
-        Some(entries) => entries.iter().all(|e| is_node(&e.image)),
-        None => job.image.as_deref().is_some_and(is_node),
-    }
+    job.uses_shell()
 }
+
+/// Builds the job's dev shell from `CIBOX_SHELL` and writes its environment
+/// where bash loads it at the start of every later step (`BASH_ENV`, which
+/// the cibox image points there). It runs after the checkout, since a shell
+/// may read files from the repository.
+const SHELL_SETUP: &str = "cibox-env";
 
 fn lower_job(job: &Job, gate: TagGate, platform: Platform) -> GitHubJob {
     // Gitea runs these in a job container regardless, so cibox picks it
@@ -343,13 +347,19 @@ fn lower_job(job: &Job, gate: TagGate, platform: Platform) -> GitHubJob {
     } else if job.needs_docker {
         // Docker-daemon jobs run directly on the host runner
         None
-    } else if job.matrix.is_some() {
-        Some(GitHubContainer::Image("${{ matrix.image }}".to_string()))
     } else {
         job.image.clone().map(GitHubContainer::Image)
     };
 
     let mut steps = Vec::new();
+    // Before the first command that needs the job's tools
+    let mut shell_pending = job.uses_shell();
+    let shell_setup = || GitHubStep {
+        name: "Set up environment".to_string(),
+        uses: None,
+        run: Some(SHELL_SETUP.to_string()),
+        with: None,
+    };
 
     for step in &job.steps {
         match step {
@@ -385,6 +395,9 @@ fn lower_job(job: &Job, gate: TagGate, platform: Platform) -> GitHubJob {
                         run: Some(SAFE_DIRECTORY.to_string()),
                         with: None,
                     });
+                }
+                if std::mem::take(&mut shell_pending) {
+                    steps.push(shell_setup());
                 }
                 if let Some(cache) = &job.cache {
                     // Matrix legs run different toolchains; sharing one cache
@@ -426,6 +439,9 @@ fn lower_job(job: &Job, gate: TagGate, platform: Platform) -> GitHubJob {
                 }
             }
             Step::Run { name, command } => {
+                if std::mem::take(&mut shell_pending) {
+                    steps.push(shell_setup());
+                }
                 steps.push(GitHubStep {
                     name: name.clone(),
                     uses: None,
@@ -492,6 +508,13 @@ fn lower_job(job: &Job, gate: TagGate, platform: Platform) -> GitHubJob {
     }
 
     let mut env: BTreeMap<String, String> = job.env.iter().cloned().collect();
+    // The expression is data for cibox-env, which hands it to nix: nothing
+    // in it is run by a shell. A matrix leg takes its own from the matrix.
+    if job.matrix.is_some() {
+        env.insert("CIBOX_SHELL".to_string(), "${{ matrix.shell }}".to_string());
+    } else if let Some(shell) = &job.shell {
+        env.insert("CIBOX_SHELL".to_string(), shell.expr());
+    }
     // A credential reads from the secrets context and only from there. A
     // repository Variable is not a weaker secret, it is not a secret at all:
     // its value is shown in the settings UI, handed back in plaintext by the
@@ -537,13 +560,16 @@ fn lower_job(job: &Job, gate: TagGate, platform: Platform) -> GitHubJob {
                     .iter()
                     .map(|e| GitHubMatrixInclude {
                         version: e.version.clone(),
-                        image: e.image.clone(),
+                        shell: e.shell.expr(),
                     })
                     .collect(),
             },
         }),
-        // Generated commands are POSIX shell; windows-latest ships Git Bash
-        defaults: (job.runs_on == RunnerOs::Windows).then(|| GitHubDefaults {
+        // Generated commands are POSIX shell; windows-latest ships Git Bash.
+        // A job with a dev shell needs bash by name: a step in a job
+        // container runs under `sh` otherwise, on GitHub and act_runner
+        // alike, and only bash reads the BASH_ENV file holding the shell.
+        defaults: (job.runs_on == RunnerOs::Windows || job.uses_shell()).then(|| GitHubDefaults {
             run: GitHubRunDefaults {
                 shell: "bash".to_string(),
             },
@@ -564,7 +590,7 @@ fn lower_job(job: &Job, gate: TagGate, platform: Platform) -> GitHubJob {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{Job, MatrixEntry, Stage, Step};
+    use crate::ir::{Job, MatrixEntry, Shell, Stage, Step};
 
     #[test]
     fn test_job_keys_are_rule_ids() {
@@ -689,7 +715,7 @@ mod tests {
     fn test_container_jobs_trust_the_checkout() {
         let entries = vec![MatrixEntry {
             version: "1.24".to_string(),
-            image: "golang:1.24".to_string(),
+            shell: Shell::new(&["go_1_26"]),
         }];
         let workflow = lower_github(
             &[
@@ -742,33 +768,21 @@ mod tests {
     }
 
     /// act_runner runs JavaScript actions with the job container's node, so
-    /// a Gitea container job without one has to install it before checkout
+    /// a Gitea job in an upstream image, which has none, has to install it
+    /// before the checkout
     #[test]
-    fn test_gitea_container_jobs_set_up_node_before_checkout() {
-        let matrix = vec![
-            MatrixEntry {
-                version: "1.85".to_string(),
-                image: "rust:1.85".to_string(),
-            },
-            MatrixEntry {
-                version: "stable".to_string(),
-                image: "rust:latest".to_string(),
-            },
-        ];
+    fn test_gitea_jobs_in_upstream_images_set_up_node_before_checkout() {
         let jobs = [
-            Job::new("rust-release", "Cargo publish", Stage::Deploy)
-                .with_image("rust:latest")
-                .with_steps(vec![
-                    Step::checkout(),
-                    Step::run("Publish", "cargo publish"),
-                ]),
-            Job::new("rust-test", "Cargo test", Stage::Test)
-                .with_matrix(matrix)
-                .with_cache("rust-cache", vec!["target/".to_string()])
-                .with_steps(vec![Step::checkout(), Step::run("Test", "cargo test")]),
+            Job::new("aur-release", "AUR publish", Stage::Deploy)
+                .with_image("archlinux:base-devel")
+                .with_steps(vec![Step::checkout(), Step::run("Push", "git push")]),
+            Job::new("android-build", "Android APK", Stage::Build)
+                .with_image("buildpack-deps:stable")
+                .with_cache("android-build-cache", vec![".gradle-home/".to_string()])
+                .with_steps(vec![Step::checkout(), Step::run("Build", "./gradlew build")]),
         ];
         let gitea = lower_github(&jobs, WorkflowKind::Ci, Platform::Gitea);
-        for id in ["rust-release", "rust-test"] {
+        for id in ["aur-release", "android-build"] {
             let steps = &gitea.jobs[id].steps;
             assert_eq!(steps[0].run.as_deref(), Some(NODE_SETUP), "{id}");
             assert_eq!(
@@ -781,30 +795,31 @@ mod tests {
 
         // GitHub's runner brings its own node
         let github = lower_github(&jobs, WorkflowKind::Ci, Platform::GitHub);
-        for id in ["rust-release", "rust-test"] {
+        for id in ["aur-release", "android-build"] {
             assert_eq!(node_setup_count(&github, id), 0, "{id}");
         }
     }
 
     #[test]
     fn test_gitea_jobs_that_have_node_are_left_alone() {
-        let node_matrix = vec![
-            MatrixEntry {
-                version: "20".to_string(),
-                image: "node:20".to_string(),
-            },
+        let matrix = vec![
             MatrixEntry {
                 version: "22".to_string(),
-                image: "node:22".to_string(),
+                shell: Shell::new(&["nodejs_22"]),
+            },
+            MatrixEntry {
+                version: "24".to_string(),
+                shell: Shell::new(&["nodejs_24"]),
             },
         ];
         let gitea = lower_github(
             &[
-                Job::new("node-test", "Node test", Stage::Test)
-                    .with_image("node:22")
+                // The cibox image ships node, whatever the job's shell holds
+                Job::new("rust-test", "Cargo test", Stage::Test)
+                    .with_shell(Shell::new(&["rustup"]))
                     .with_steps(vec![Step::checkout()]),
-                Job::new("node-matrix", "Node test", Stage::Test)
-                    .with_matrix(node_matrix)
+                Job::new("node-test", "Node test", Stage::Test)
+                    .with_matrix(matrix)
                     .with_steps(vec![Step::checkout()]),
                 // docker:dind gets node from its own package manager
                 Job::new("docker-release", "Docker push", Stage::Deploy)
@@ -815,15 +830,15 @@ mod tests {
                     .with_steps(vec![Step::checkout()]),
                 // No action to run
                 Job::new("shell-only", "Shell", Stage::Test)
-                    .with_image("rust:latest")
+                    .with_image("archlinux:base-devel")
                     .with_steps(vec![Step::run("Hello", "echo hello")]),
             ],
             WorkflowKind::Ci,
             Platform::Gitea,
         );
         for id in [
+            "rust-test",
             "node-test",
-            "node-matrix",
             "docker-release",
             "docker-release-windows",
             "shell-only",
@@ -832,26 +847,122 @@ mod tests {
         }
     }
 
-    /// One leg without node is enough to need the setup
+    /// A job with a dev shell runs in the cibox image, names its shell in
+    /// `CIBOX_SHELL`, and builds it once, after the checkout: the shell may
+    /// read files from the repository. The same on GitHub and Gitea.
     #[test]
-    fn test_gitea_mixed_matrix_sets_up_node() {
-        let gitea = lower_github(
-            &[Job::new("mixed", "Mixed", Stage::Test)
-                .with_matrix(vec![
-                    MatrixEntry {
-                        version: "22".to_string(),
-                        image: "node:22".to_string(),
-                    },
-                    MatrixEntry {
-                        version: "1".to_string(),
-                        image: "golang:1".to_string(),
-                    },
-                ])
-                .with_steps(vec![Step::checkout()])],
+    fn test_shell_job_builds_its_shell_after_the_checkout() {
+        let jobs = [Job::new("rust-test", "Cargo test", Stage::Test)
+            .with_shell(Shell::new(&["rustup", "pkg-config"]).with_env("RUSTUP_TOOLCHAIN", "stable"))
+            .with_cache("rust-cache", vec!["target/".to_string()])
+            .with_env("CARGO_HOME", ".cargo-home")
+            .with_steps(vec![
+                Step::checkout(),
+                Step::run("Install Rust", "rustup toolchain install"),
+                Step::run("Run tests", "cargo test"),
+            ])];
+        for platform in [Platform::GitHub, Platform::Gitea] {
+            let workflow = lower_github(&jobs, WorkflowKind::Ci, platform);
+            let job = &workflow.jobs["rust-test"];
+            assert_eq!(
+                job.container,
+                Some(GitHubContainer::Image(crate::ir::CIBOX_IMAGE.to_string())),
+                "{platform:?}"
+            );
+            assert_eq!(
+                step_names(&workflow, "rust-test"),
+                [
+                    "Checkout code",
+                    "Trust the checkout",
+                    "Set up environment",
+                    "Cache",
+                    "Install Rust",
+                    "Run tests",
+                ],
+                "{platform:?}"
+            );
+            assert_eq!(job.steps[2].run.as_deref(), Some("cibox-env"));
+            let env = job.env.as_ref().unwrap();
+            assert_eq!(
+                env["CIBOX_SHELL"],
+                "mkShell { packages = [ rustup pkg-config ]; RUSTUP_TOOLCHAIN = \"stable\"; }"
+            );
+            assert_eq!(env["CARGO_HOME"], ".cargo-home");
+        }
+    }
+
+    /// A step in a job container runs under `sh` unless the job says
+    /// otherwise, and `sh` never reads the BASH_ENV file the shell is
+    /// loaded from: without `shell: bash` every step would run outside it
+    #[test]
+    fn test_shell_jobs_run_their_steps_in_bash() {
+        let matrix = vec![MatrixEntry {
+            version: "1.26".to_string(),
+            shell: Shell::new(&["go_1_26"]),
+        }];
+        let jobs = [
+            Job::new("go-build", "Go build", Stage::Build)
+                .with_shell(Shell::new(&["go"]))
+                .with_steps(vec![Step::checkout()]),
+            Job::new("go-test", "Go test", Stage::Test)
+                .with_matrix(matrix)
+                .with_steps(vec![Step::checkout()]),
+            Job::new("aur-release", "AUR publish", Stage::Deploy)
+                .with_image("archlinux:base-devel")
+                .with_steps(vec![Step::checkout()]),
+            Job::new("docker-build", "Docker build", Stage::Build)
+                .with_docker()
+                .with_steps(vec![Step::checkout()]),
+        ];
+        for platform in [Platform::GitHub, Platform::Gitea] {
+            let workflow = lower_github(&jobs, WorkflowKind::Ci, platform);
+            for id in ["go-build", "go-test"] {
+                let defaults = workflow.jobs[id].defaults.as_ref();
+                assert_eq!(
+                    defaults.map(|d| d.run.shell.as_str()),
+                    Some("bash"),
+                    "{platform:?} {id}"
+                );
+            }
+            // Jobs on the tools of their image have no shell to load
+            for id in ["aur-release", "docker-build"] {
+                let job = &workflow.jobs[id];
+                assert_eq!(job.defaults, None, "{platform:?} {id}");
+                assert!(
+                    !step_names(&workflow, id).contains(&"Set up environment".to_string()),
+                    "{platform:?} {id}"
+                );
+                let has_shell = job.env.as_ref().is_some_and(|e| e.contains_key("CIBOX_SHELL"));
+                assert!(!has_shell, "{platform:?} {id}");
+            }
+        }
+    }
+
+    /// A job that checks nothing out still builds its shell before the
+    /// first command that needs it, and only once
+    #[test]
+    fn test_shell_is_built_before_the_first_command() {
+        let workflow = lower_github(
+            &[Job::new("lint", "Lint", Stage::Lint)
+                .with_shell(Shell::new(&["shellcheck"]))
+                .with_steps(vec![
+                    Step::run("First", "shellcheck a.sh"),
+                    Step::checkout(),
+                    Step::run("Second", "shellcheck b.sh"),
+                ])],
             WorkflowKind::Ci,
-            Platform::Gitea,
+            Platform::GitHub,
         );
-        assert_eq!(node_setup_count(&gitea, "mixed"), 1);
+        assert_eq!(
+            step_names(&workflow, "lint"),
+            [
+                "Set up environment",
+                "First",
+                "Checkout code",
+                "Trust the checkout",
+                "Second",
+            ]
+        );
     }
 
     fn step_names(workflow: &GitHubWorkflow, id: &str) -> Vec<String> {
@@ -1338,11 +1449,11 @@ mod tests {
         let entries = vec![
             MatrixEntry {
                 version: "1.85".to_string(),
-                image: "rust:1.85".to_string(),
+                shell: Shell::new(&["rustup"]).with_env("RUSTUP_TOOLCHAIN", "1.85"),
             },
             MatrixEntry {
                 version: "nightly".to_string(),
-                image: "rustlang/rust:nightly".to_string(),
+                shell: Shell::new(&["rustup"]).with_env("RUSTUP_TOOLCHAIN", "nightly"),
             },
         ];
         let workflow = lower_github(
@@ -1358,14 +1469,20 @@ mod tests {
             job.name.as_deref(),
             Some("Cargo test (${{ matrix.version }})")
         );
+        // Every leg runs in the same image and takes its shell from the
+        // matrix
         assert_eq!(
             job.container,
-            Some(GitHubContainer::Image("${{ matrix.image }}".to_string()))
+            Some(GitHubContainer::Image(crate::ir::CIBOX_IMAGE.to_string()))
         );
+        assert_eq!(job.env.as_ref().unwrap()["CIBOX_SHELL"], "${{ matrix.shell }}");
         let strategy = job.strategy.as_ref().unwrap();
         assert!(!strategy.fail_fast);
         assert_eq!(strategy.matrix.include.len(), 2);
-        assert_eq!(strategy.matrix.include[1].image, "rustlang/rust:nightly");
+        assert_eq!(
+            strategy.matrix.include[1].shell,
+            "mkShell { packages = [ rustup ]; RUSTUP_TOOLCHAIN = \"nightly\"; }"
+        );
         // Each leg caches under its own key
         let cache = job
             .steps

@@ -20,7 +20,8 @@ auto-enabled by detection and individually overridable in `cibox.ron`.
   separate `release.yml` (see `cibox/src/generator/mod.rs`).
 - `cibox/src/config/ron_types.rs` defines the `cibox.ron` schema: delta-only
   rule overrides at the top level, nix-services style
-  (`rule_name: (enabled: bool, ...knobs)`). The platform is not configured
+  (`rule_name: (enabled: bool, ...knobs)`), plus the `nix` section, which is
+  not a rule and applies to every job's dev shell. The platform is not configured
   there — `config::target_platforms` takes the `--github`/`--gitea`/
   `--gitlab`/`--circleci` flags, else every platform with a cibox-managed
   file on disk (`Platform::managed_paths`), else inference. These types must stay
@@ -53,7 +54,8 @@ auto-enabled by detection and individually overridable in `cibox.ron`.
 To add a rule:
 
 1. Add a struct + `impl Rule` in the matching `cibox/src/rules/<env>.rs`
-   (or a new file), and register it in `resolve()` in `rules/mod.rs`.
+   (or a new file), and register it in `resolve()` in `rules/mod.rs`. Give
+   its job the tools it runs with `Job::with_shell`, as nixpkgs packages.
 2. Add a snake_case field for it to `CiboxConfig` in
    `cibox/src/config/ron_types.rs` (type `RuleToggle`, or a dedicated struct
    if the rule has knobs) and name the field in the `rule_overrides!` list
@@ -63,21 +65,26 @@ To add a rule:
 3. Give it a doc comment on the `CiboxConfig` field — roniker surfaces it in
    the LSP.
 
-Jobs run on official upstream images, and cibox builds no image of its own.
-A job whose tools have no official image (cmake, clang-format, zig,
-gitleaks, shellcheck, the JDK for `android-build`) runs on `buildpack-deps:stable`
-(`DEBIAN_IMAGE`: Debian stable with curl, git and a C/C++ toolchain) and
-installs them in a step of its own. It uses apt-get for Debian packages, and
-for anything else downloads a pinned upstream release and checks it against
-its sha256. The zig jobs pick their release from a table of checksummed
-releases (`ZIG_RELEASES` in `cibox/src/rules/zig.rs`, the newest patch of each
-minor): the minor `.minimum_zig_version` in `build.zig.zon` names, since
-build.zig's API breaks between minors, or the newest when it names none.
-`aur-release` runs on `archlinux:base-devel`, because makepkg
-only exists on Arch. Gitea docker jobs run on `docker:dind` (see "Platform
-selection and managed files" below). `android-build` installs the Android SDK at job runtime
-into a cached directory inside the checkout — it is multiple GB — the same
-reasoning that relocates CARGO_HOME into the checkout in the rust rules.
+Jobs get their tools from nix. A rule gives its job a dev shell (`ir::Shell`:
+nixpkgs packages, variables, a shell hook) and steps that are plain commands.
+The backends run such a job in the cibox image (`ir::CIBOX_IMAGE`, built from
+`image/`), hand it the shell as a nix expression in `CIBOX_SHELL`, and add
+the step that builds it (`cibox-env`). No step installs a tool with apt-get
+or downloads a release by hand: cmake, clang-tools, zig, gitleaks, shellcheck,
+golangci-lint, gosec, cargo-audit, cargo-hack and ruff are nixpkgs packages in
+the shell. `rules::resolve` wraps every rule so that the `nix` section of
+`cibox.ron` (extra packages, a base shell, another image) reaches every shell.
+See "Dev shells and the cibox image" below.
+
+Three kinds of job have not moved to the cibox image and still run on the
+tools of an upstream image (`Job::with_image`, no shell). `aur-release` runs
+on `archlinux:base-devel`, because makepkg only exists on Arch.
+`android-build` runs on `buildpack-deps:stable` (`DEBIAN_IMAGE`) or, with a
+Rust crate to build, on the official rust image, installs a JDK with apt-get,
+and installs the Android SDK at job runtime into a cached directory inside
+the checkout — it is multiple GB — the same reasoning that relocates
+CARGO_HOME into the checkout in the rust rules. Docker jobs need a daemon,
+not tools: see "Platform selection and managed files" below.
 
 ## Generated pipeline behavior
 
@@ -115,15 +122,16 @@ is never part of `cibox.ron`.
 | CircleCI       | `.circleci/config.yml`                                      |
 
 Gitea Actions reads the GitHub Actions workflow format, so the two get the
-same jobs, with one exception. Gitea's act_runner runs JavaScript actions
-(`actions/checkout`, `actions/cache`, `actions/upload-artifact`) with the
-`node` of the job container. GitHub's runner brings its own node, but the
-toolchain images (`rust:latest`, `golang:1`, ...) have none, so a Gitea job
-would fail at the checkout with `exec: "node": executable file not found in
-$PATH`. Every Gitea job that runs in a container therefore starts with a "Set
-up Node" step. If the image has no `node`, the step installs the latest
-Node.js LTS from nodejs.org, checked against the release's SHASUMS256.txt.
-Jobs on `node:*` images and jobs on the runner host don't get the step.
+same jobs: a job with a dev shell is identical on both. A job that still runs
+on an upstream image (`android-build`, `aur-release`) differs in one step.
+Gitea's act_runner runs JavaScript actions (`actions/checkout`,
+`actions/cache`, `actions/upload-artifact`) with the `node` of the job
+container. GitHub's runner brings its own node, but those images have none,
+so a Gitea job would fail at the checkout with `exec: "node": executable file
+not found in $PATH`. Such a job therefore starts with a "Set up Node" step,
+which installs the latest Node.js LTS from nodejs.org, checked against the
+release's SHASUMS256.txt. The cibox image ships node, so jobs with a dev
+shell don't get the step, and neither do jobs on the runner host.
 
 Docker jobs differ on Gitea too. act_runner runs even a "host" job inside a
 job container, built from whatever image the runner's label names, so the
@@ -154,6 +162,106 @@ act_runner drops a workflow's `--privileged` unless its config sets
 `container.privileged: true`, so Gitea docker jobs need a runner configured
 that way. Each job starts with an empty `/var/lib/docker` (a volume the image
 declares), so nothing is cached between docker jobs.
+
+### Dev shells and the cibox image
+
+Every job except the docker jobs, `android-build` and `aur-release` runs in
+the cibox image and takes its tools from a nix dev shell, on every platform:
+
+```yaml
+rust-clippy:
+  runs-on: ubuntu-latest
+  container: cilki/cibox:1
+  defaults:
+    run:
+      shell: bash
+  env:
+    CIBOX_SHELL: mkShell { packages = [ rustup pkg-config ]; CIBOX_RUST_TOOLCHAIN = "stable"; }
+  steps:
+  - uses: actions/checkout@v4
+  - name: Set up environment
+    run: cibox-env
+  - name: Install Rust
+    run: rustup set profile minimal && rustup default "$CIBOX_RUST_TOOLCHAIN" && rustup component add clippy
+  - name: Run clippy
+    run: cargo clippy --all-features -- -D warnings
+```
+
+`CIBOX_SHELL` is a nix expression, evaluated with nixpkgs in scope.
+`cibox-env` (a script in the image) builds it and writes its environment to a
+file bash loads at the start of every later step, through `BASH_ENV`. That is
+how the steps end up inside the shell, and each platform gets there its own
+way:
+
+- GitHub and Gitea: the image points `BASH_ENV` at the file. The job sets
+  `defaults.run.shell: bash`, because a step in a job container runs under
+  `sh` otherwise, which never reads it.
+- GitLab: the script starts with `cibox-env` and `. "$BASH_ENV"`, since the
+  whole script is one bash process. `$` in the expression is written `$$`,
+  which is GitLab's escape in a variable's value.
+- CircleCI: the job has a `BASH_ENV` file of its own, to which `cibox-env`
+  adds the shell. `<<` in the expression is escaped as `\<<`.
+
+The step runs after the checkout, because a shell may read files from the
+repository. A matrix job keeps one image and gives each leg its own shell
+(`${{ matrix.shell }}`, the `CIBOX_SHELL` matrix variable on GitLab, a
+`shell` parameter on CircleCI).
+
+The image (`image/` in this repository) is `nixos/nix` plus what a runner
+needs from a job container: node for act_runner's JavaScript actions,
+`/bin/sleep` (act_runner starts the container with it) and `/bin/bash`, and
+nix-ld, a loader for binaries that weren't built by nix (the node GitHub's
+runner mounts in, the toolchains rustup downloads, prebuilt executables from
+PyPI and npm). The nixpkgs every shell is evaluated against is baked into the
+image when it is built, so rebuilding the image is what moves the toolchains
+forward. The tag in a generated pipeline (`cilki/cibox:1`) is the version of
+this contract, not of the image's contents.
+
+What the shells hold:
+
+- Rust jobs get `rustup`, not a rustc from nixpkgs, which lags stable. The
+  "Install Rust" step makes the shell's toolchain rustup's default. It is a
+  default, not an override, so a project's `rust-toolchain.toml` still wins.
+- Python jobs that install with pip get the interpreter and a shell hook
+  that creates and activates a virtualenv in `$HOME`, because pip can't
+  install into the read-only nix store. The ruff jobs get `ruff` alone.
+- Node jobs get `nodejs_N`, or `bun`. yarn and pnpm come from corepack,
+  enabled into a directory in `$HOME` that the shell hook puts on PATH.
+- The default Python and Node.js follow the project (`requires-python`,
+  `.python-version`, `engines.node`) among the releases cibox lists:
+  Python 3.11 to 3.14 and Node.js 22, 24 and 26. zig follows
+  `.minimum_zig_version` in `build.zig.zon` (`zig_0_15` for 0.15.x), since
+  build.zig's API breaks between minors, and is nixpkgs' newest otherwise.
+
+The `versions` knob of the test rules names toolchains the same way:
+`rust_test` takes what rustup installs ("stable", "beta", "nightly",
+"x.y[.z]"), `python_test` "3.x", `go_test` "1.x" and `node_test` a major
+version, each of which becomes a nixpkgs attribute (`python313`, `go_1_26`,
+`nodejs_22`). `cibox validate` checks the shape only. Whether nixpkgs still
+carries a release is settled when the job builds its shell, where a missing
+one fails naming the attribute. Image tags (`3.13-slim`) are rejected.
+
+The `nix` section of `cibox.ron` applies to every dev shell:
+
+```ron
+(
+    nix: (
+        packages: ["openssl", "protobuf"],
+        // shell: "import ./shell.nix { }",
+        // image: "registry.example.com/mirror/cibox:1",
+    ),
+)
+```
+
+`packages` adds nixpkgs attributes to every shell: the native libraries a
+build links against, since a shell holds nothing beyond a C toolchain that
+its job didn't name. `shell` is a dev shell of the project's own, as a nix expression,
+that every job builds on (`inputsFrom`): its packages and shell hook are
+taken over, and the job's tools are added on top. Variables set as plain
+attributes of that shell are not taken over. `image` replaces the cibox image
+with a mirror or a build of one's own. `cibox validate` rejects a package
+that isn't a dotted nix identifier and a shell containing `${{`, which GitHub
+and Gitea would evaluate as a workflow expression.
 
 ### Merging on `cibox update`
 
@@ -386,6 +494,45 @@ type File would hand the job a path instead of the key.
 
 ## TO-DO
 
+- Move the last jobs onto the cibox image, so that it is the only image a
+  generated pipeline names. None of these can be tried without a real
+  runner: write the job by hand first, in a manually triggered workflow, and
+  only then change the rule.
+  - Docker jobs. On Gitea the job container becomes the cibox image, run
+    privileged, with `docker` from nixpkgs (dockerd, the CLI and buildx) in
+    its shell; the "Start Docker" step stays and "Set up job tools" goes,
+    since the image has git and node. The image already declares
+    `/var/lib/docker` a volume for this. On GitLab and CircleCI the job image
+    becomes the cibox image with the docker CLI; GitLab keeps `docker:dind`
+    as the service and has to set `DOCKER_HOST`, `DOCKER_TLS_VERIFY` and
+    `DOCKER_CERT_PATH` itself, which the `docker` image's entrypoint does
+    today. GitHub stays on the host runner and the Windows job on a Windows
+    one.
+  - `android-build`. The JDK comes from nixpkgs; sdkmanager, Gradle's aapt2
+    and the NDK are prebuilt binaries that should start through the image's
+    nix-ld. The `apt_packages` knob goes, in favor of `nix.packages`.
+  - `aur-release`. nixpkgs has `pacman` (so makepkg) but neither `namcap`
+    nor `pacman-contrib`, and `makepkg -s` can't install build dependencies
+    outside Arch. The job keeps setting pkgver, refreshes the checksums with
+    `makepkg -g`, regenerates .SRCINFO and pushes; the test build and the
+    lint are dropped, which is agreed, and the AUR section above has to say
+    so. makepkg still refuses to run as root, so the build user stays:
+    check that `useradd` works in the image.
+  - Once all three have moved: delete `Job::with_image`, `DEBIAN_IMAGE`, the
+    rust `toolchain_image` and the Gitea "Set up Node" step with its tests.
+- Publish the cibox image from CI: build `image/`, push it as `cilki/cibox:1`,
+  and rebuild it weekly so the baked nixpkgs moves forward. It is pushed by
+  hand so far, for amd64 only.
+- Run the generated jobs on real runners. On GitHub and Gitea, hand-written
+  jobs of the same shape have run in the image, but not the generated ones.
+  On GitLab and CircleCI nothing has: the dev shell lowering there is covered
+  by unit tests and by running the scripts locally.
+- Runtimes nixpkgs has dropped (Python before 3.11, Node.js before 22) could
+  come from an older, frozen nixpkgs channel. Today a project pinned to one
+  gets the default and fails at install.
+- A GitLab matrix leg is named after its variables, so the leg of a
+  `versions` matrix shows the whole `CIBOX_SHELL` expression in its name.
+- The editor has no rows for the `nix` section; it keeps what cibox.ron says.
 - Write skill so agents can use cibox
 - Add rules for agent harnesses
   - Cleanup TODOs

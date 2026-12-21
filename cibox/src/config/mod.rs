@@ -3,6 +3,7 @@ pub mod aur;
 pub mod docker_platform;
 pub mod image;
 pub mod infer;
+pub mod nix;
 pub mod platform;
 pub mod ron_types;
 pub mod shellcheck;

@@ -18,6 +18,20 @@ const TAG_CONDITION: &str = "$CI_COMMIT_TAG =~ /^v/";
 const DIND_SERVICE: &str = "docker:dind";
 const DIND_CERT_DIR: &str = "/certs";
 
+/// What a job with a dev shell runs before anything else. `cibox-env` builds
+/// the shell named by `CIBOX_SHELL`; the whole script is one bash process
+/// on GitLab, so it loads the result itself from the file the cibox image
+/// names in `BASH_ENV`.
+const SHELL_SETUP: [&str; 2] = ["cibox-env", ". \"$BASH_ENV\""];
+
+/// A value for a `variables:` entry that GitLab passes on as written. It
+/// expands `$name` in such values, and an unknown variable expands to
+/// nothing, so the `$` of a shell hook would be gone before the job starts;
+/// `$$` is its escape.
+fn literal(value: &str) -> String {
+    value.replace('$', "$$")
+}
+
 /// Pipelines a newer commit never cancels: a tag pipeline, because it
 /// publishes, and the default branch's, so that every commit there keeps a
 /// result of its own
@@ -103,23 +117,25 @@ fn lower_job(job: &Job) -> GitLabJob {
         variables.insert("DOCKER_TLS_CERTDIR".to_string(), DIND_CERT_DIR.to_string());
     }
 
-    let script = job
-        .steps
-        .iter()
-        .filter_map(|step| match step {
+    // A matrix leg takes its shell from the matrix variables
+    if let Some(shell) = &job.shell {
+        variables.insert("CIBOX_SHELL".to_string(), literal(&shell.expr()));
+    }
+
+    let setup = job.uses_shell().then_some(SHELL_SETUP).into_iter().flatten();
+    let script = setup
+        .map(str::to_string)
+        .chain(job.steps.iter().filter_map(|step| match step {
             // Checkout is implicit on GitLab
             Step::Checkout { .. } => None,
             Step::Run { command, .. } => Some(command.clone()),
-        })
+        }))
         .collect();
 
     GitLabJob {
         stage: job.stage.as_str().to_string(),
         image: if job.needs_docker {
             Some("docker:latest".to_string())
-        } else if job.matrix.is_some() {
-            // Expanded per leg from the parallel:matrix variables
-            Some("$IMAGE".to_string())
         } else {
             job.image.clone()
         },
@@ -155,7 +171,7 @@ fn lower_job(job: &Job) -> GitLabJob {
                 .iter()
                 .map(|e| GitLabMatrixCell {
                     version: e.version.clone(),
-                    image: e.image.clone(),
+                    shell: literal(&e.shell.expr()),
                 })
                 .collect(),
         }),
@@ -165,7 +181,7 @@ fn lower_job(job: &Job) -> GitLabJob {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{Job, MatrixEntry, Stage, Step};
+    use crate::ir::{Job, MatrixEntry, Shell, Stage, Step};
 
     #[test]
     fn test_stages_union_in_order() {
@@ -335,29 +351,88 @@ mod tests {
         let entries = vec![
             MatrixEntry {
                 version: "1.85".to_string(),
-                image: "rust:1.85".to_string(),
+                shell: Shell::new(&["rustup"]).with_env("RUSTUP_TOOLCHAIN", "1.85"),
             },
             MatrixEntry {
                 version: "nightly".to_string(),
-                image: "rustlang/rust:nightly".to_string(),
+                shell: Shell::new(&["rustup"]).with_env("RUSTUP_TOOLCHAIN", "nightly"),
             },
         ];
         let config = lower_gitlab(&[Job::new("rust-test", "Cargo test", Stage::Test)
             .with_cache("rust-cache", vec!["target/".to_string()])
             .with_matrix(entries)]);
         let job = &config.jobs["rust-test"];
-        assert_eq!(job.image.as_deref(), Some("$IMAGE"));
+        // Every leg runs in the same image and takes its shell from the
+        // matrix, not from a job variable that would be the same for all
+        assert_eq!(job.image.as_deref(), Some(crate::ir::CIBOX_IMAGE));
+        assert_eq!(job.variables, None);
+        assert_eq!(job.script[..2], ["cibox-env", ". \"$BASH_ENV\""]);
         assert_eq!(job.cache.as_ref().unwrap().key, "rust-cache-$VERSION");
         let cells = &job.parallel.as_ref().unwrap().matrix;
         assert_eq!(cells.len(), 2);
         assert_eq!(cells[0].version, "1.85");
-        assert_eq!(cells[1].image, "rustlang/rust:nightly");
-        // VERSION must serialize before IMAGE: GitLab derives the leg name
-        // from variable order
+        assert_eq!(
+            cells[1].shell,
+            "mkShell { packages = [ rustup ]; RUSTUP_TOOLCHAIN = \"nightly\"; }"
+        );
+        // VERSION must serialize before CIBOX_SHELL: GitLab derives the leg
+        // name from variable order
         let yaml = serde_yaml::to_string(&config).unwrap();
         let version_pos = yaml.find("VERSION: '1.85'").unwrap();
-        let image_pos = yaml.find("IMAGE: rust:1.85").unwrap();
-        assert!(version_pos < image_pos, "{yaml}");
+        let shell_pos = yaml.find("CIBOX_SHELL: mkShell").unwrap();
+        assert!(version_pos < shell_pos, "{yaml}");
+    }
+
+    /// The whole script is one bash process, so a job with a dev shell
+    /// builds it and loads it before its first command
+    #[test]
+    fn test_shell_job_loads_its_shell_first() {
+        let config = lower_gitlab(&[
+            Job::new("rust-test", "Cargo test", Stage::Test)
+                .with_shell(Shell::new(&["rustup"]).with_env("RUSTUP_TOOLCHAIN", "stable"))
+                .with_steps(vec![Step::checkout(), Step::run("Test", "cargo test")]),
+            Job::new("aur-release", "AUR publish", Stage::Deploy)
+                .with_image("archlinux:base-devel")
+                .with_steps(vec![Step::checkout(), Step::run("Push", "git push")]),
+        ]);
+        let job = &config.jobs["rust-test"];
+        assert_eq!(job.image.as_deref(), Some(crate::ir::CIBOX_IMAGE));
+        assert_eq!(job.script, ["cibox-env", ". \"$BASH_ENV\"", "cargo test"]);
+        assert_eq!(
+            job.variables.as_ref().unwrap()["CIBOX_SHELL"],
+            "mkShell { packages = [ rustup ]; RUSTUP_TOOLCHAIN = \"stable\"; }"
+        );
+
+        // A job on the tools of its image has no shell to build
+        let job = &config.jobs["aur-release"];
+        assert_eq!(job.image.as_deref(), Some("archlinux:base-devel"));
+        assert_eq!(job.script, ["git push"]);
+        assert_eq!(job.variables, None);
+    }
+
+    /// GitLab expands `$name` in a variable's value and drops what it
+    /// doesn't know, which would cut the `$` references out of a shell hook
+    /// before the job starts
+    #[test]
+    fn test_shell_expression_reaches_the_job_as_written() {
+        let hook = "export PATH=\"$HOME/bin:$PATH\"";
+        let matrix = vec![MatrixEntry {
+            version: "22".to_string(),
+            shell: Shell::new(&["nodejs_22"]).with_hook(hook),
+        }];
+        let config = lower_gitlab(&[
+            Job::new("node-lint", "Node lint", Stage::Lint)
+                .with_shell(Shell::new(&["nodejs_22"]).with_hook(hook)),
+            Job::new("node-test", "Node test", Stage::Test).with_matrix(matrix),
+        ]);
+        let expected =
+            "mkShell { packages = [ nodejs_22 ]; shellHook = \"export PATH=\\\"$$HOME/bin:$$PATH\\\"\"; }";
+        assert_eq!(
+            config.jobs["node-lint"].variables.as_ref().unwrap()["CIBOX_SHELL"],
+            expected
+        );
+        let cells = &config.jobs["node-test"].parallel.as_ref().unwrap().matrix;
+        assert_eq!(cells[0].shell, expected);
     }
 
     #[test]

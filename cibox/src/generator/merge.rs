@@ -2830,7 +2830,8 @@ my-job:
         let (content, _) = merged(merge_file(Platform::GitHub, &file, &filter, existing).unwrap());
         assert!(content.contains("strategy:"), "{}", content);
         assert!(content.contains("fail-fast: false"), "{}", content);
-        assert!(content.contains("rustlang/rust:nightly"), "{}", content);
+        assert!(content.contains("CIBOX_RUST_TOOLCHAIN = \"nightly\""), "{}", content);
+        assert!(content.contains("CIBOX_SHELL: ${{ matrix.shell }}"), "{}", content);
         assert!(!content.contains("echo stale"), "{}", content);
     }
 
@@ -2862,7 +2863,7 @@ workflows:
         assert!(content.contains("rust-test-1.85"), "{}", content);
         assert!(content.contains("rust-test-nightly"), "{}", content);
         assert!(content.contains("my-job"), "{}", content);
-        assert!(content.contains("<< parameters.image >>"), "{}", content);
+        assert!(content.contains("<< parameters.shell >>"), "{}", content);
         // Merging the merged output again is a no-op: the expanded
         // invocations map back onto the same canonical entries
         assert!(matches!(
@@ -2905,7 +2906,7 @@ workflows:
         let (content, _) = merged(merge_file(Platform::CircleCI, &file, &filter, existing).unwrap());
         assert!(!content.contains("rust-test-nightly"), "{}", content);
         assert!(!content.contains("parameters"), "{}", content);
-        assert!(content.contains("rust:1.85"), "{}", content);
+        assert!(content.contains("CIBOX_RUST_TOOLCHAIN = \"1.85\""), "{}", content);
         // Exactly one rust-test invocation remains
         assert_eq!(content.matches("- rust-test").count(), 1, "{}", content);
     }

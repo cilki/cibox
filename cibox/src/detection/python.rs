@@ -186,7 +186,7 @@ fn test_requirements_file(path: &Path) -> Option<String> {
 /// [`PythonFacts::pinned_minor`]. pyenv reads the first version listed (one
 /// per line, `#` comments allowed); one that isn't a plain `3.N[.P]` —
 /// `pypy3.10`, `system`, a virtualenv name, a pre-release — names no
-/// `python:3.N` image and is ignored.
+/// CPython release the jobs could run on and is ignored.
 fn pinned_minor(path: &Path) -> Option<u64> {
     let contents = fs::read_to_string(path.join(".python-version")).ok()?;
     let version = contents

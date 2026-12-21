@@ -1,6 +1,6 @@
-use super::{apt_install, Rule};
+use super::Rule;
 use crate::detection::ProjectFacts;
-use crate::ir::{Job, Stage, Step};
+use crate::ir::{Job, Shell, Stage, Step};
 
 /// Lint every tracked shell script: `.sh`/`.bash` files, and extensionless
 /// files whose first line is a sh/bash/dash/ksh shebang (`bin/tool`, git
@@ -62,11 +62,10 @@ impl Rule for Shellcheck {
 
     fn jobs(&self, _facts: &ProjectFacts) -> Vec<Job> {
         vec![Job::new(self.id(), self.name(), Stage::Lint)
-            .with_image(super::DEBIAN_IMAGE)
+            .with_shell(Shell::new(&["shellcheck"]))
             .with_timeout(10)
             .with_steps(vec![
                 Step::checkout(),
-                apt_install("shellcheck"),
                 Step::run("Run shellcheck", lint_command(&self.exclude)),
             ])]
     }
@@ -101,20 +100,23 @@ mod tests {
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].id, "shellcheck");
         assert_eq!(jobs[0].stage, Stage::Lint);
-        assert_eq!(jobs[0].image.as_deref(), Some(super::super::DEBIAN_IMAGE));
-        // DEBIAN_IMAGE has no shellcheck: it is installed before the lint
-        assert_eq!(jobs[0].steps[1], apt_install("shellcheck"));
+        assert_eq!(jobs[0].image.as_deref(), Some(crate::ir::CIBOX_IMAGE));
+        // shellcheck comes from the job's dev shell, so nothing installs it
+        assert_eq!(jobs[0].shell, Some(Shell::new(&["shellcheck"])));
         assert_eq!(
-            jobs[0].steps[2],
-            Step::run("Run shellcheck", lint_command(&[]))
+            jobs[0].steps,
+            [
+                Step::checkout(),
+                Step::run("Run shellcheck", lint_command(&[]))
+            ]
         );
     }
 
     /// Run the lint step in a repo of scripts and non-scripts, against a
     /// shellcheck stub that fails on any path that doesn't exist and prints
-    /// the ones it was handed. Run under bash with pipefail, as GitHub and
-    /// GitLab do, and under plain `sh -e`, as container jobs on GitHub and
-    /// Gitea do.
+    /// the ones it was handed. Run under bash with pipefail, as the steps of
+    /// a job with a dev shell are, and under plain `sh -e`, since the command
+    /// sticks to POSIX shell.
     #[test]
     fn test_lint_step_hands_shellcheck_exactly_the_scripts() {
         let dir = tempdir().unwrap();
@@ -260,7 +262,7 @@ mod tests {
         }
         .jobs(&ProjectFacts::default());
         assert_eq!(
-            jobs[0].steps[2],
+            jobs[0].steps[1],
             Step::run("Run shellcheck", lint_command(&["SC2086".to_string()]))
         );
     }

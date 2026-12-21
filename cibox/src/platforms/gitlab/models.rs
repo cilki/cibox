@@ -85,8 +85,8 @@ pub struct GitLabParallel {
 pub struct GitLabMatrixCell {
     #[serde(rename = "VERSION")]
     pub version: String,
-    #[serde(rename = "IMAGE")]
-    pub image: String,
+    #[serde(rename = "CIBOX_SHELL")]
+    pub shell: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

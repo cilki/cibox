@@ -1,15 +1,20 @@
 use super::{with_versions, Rule};
 use crate::detection::ProjectFacts;
-use crate::ir::{Job, Stage, Step};
+use crate::ir::{Job, Shell, Stage, Step};
 
-/// The newest Go release, not a pinned minor. The golang images set
-/// `GOTOOLCHAIN=local`, so the image's go is the only one a job gets: a
-/// go.mod `go` line above it, or a tool whose `@latest` needs a newer go
-/// (gosec does), fails the job instead of fetching a toolchain. Go builds
-/// modules targeting older releases unchanged, so the newest one never
-/// rejects a project — a pin only goes stale (1.23 had stopped installing
-/// gosec at all).
-pub(crate) const IMAGE: &str = "golang:1";
+/// The nixpkgs attribute of the newest Go release, not a pinned minor. Go
+/// builds modules targeting older releases unchanged, so the newest one
+/// never rejects a project, while a pinned minor falls behind the `go` line
+/// of the project's go.mod sooner or later.
+pub(crate) const PACKAGE: &str = "go";
+
+/// The dev shell of a go job: the toolchain and any `tools` the job runs
+/// beside it. The C compiler cgo calls is part of every shell.
+fn shell(go: &str, tools: &[&str]) -> Shell {
+    let mut shell = Shell::new(&[go]);
+    shell.packages.extend(tools.iter().map(|tool| tool.to_string()));
+    shell
+}
 
 /// Workspace-local directory holding both Go caches
 const CACHE_DIR: &str = ".go-cache";
@@ -26,9 +31,9 @@ fn cached(job: Job) -> Job {
 
 /// Point the module and build caches into the workspace.
 ///
-/// The golang images keep GOMODCACHE under `/go`, outside the checkout, and
-/// GitLab only caches paths inside the project directory — so a `/go/pkg/mod`
-/// cache entry never survived a job there. The go tool rejects relative cache
+/// Go keeps GOMODCACHE under `~/go`, outside the checkout, and GitLab only
+/// caches paths inside the project directory — so a cache entry for it never
+/// survived a job there. The go tool rejects relative cache
 /// directories, so the redirect goes through `go env -w` with an absolute
 /// `$PWD` path instead of a plain job env var. The go tool's `./...` skips
 /// dot-directories, so the cache stays invisible to the build itself — but
@@ -46,7 +51,7 @@ fn redirect_caches() -> Step {
 /// Run the test suite with `go test`
 #[derive(Default)]
 pub struct GoTest {
-    /// Toolchain versions to matrix over; empty = the default pinned image
+    /// Toolchain versions to matrix over; empty = the newest Go
     pub versions: Vec<String>,
 }
 
@@ -69,7 +74,7 @@ impl Rule for GoTest {
 
     fn jobs(&self, _facts: &ProjectFacts) -> Vec<Job> {
         let job = cached(Job::new(self.id(), self.name(), Stage::Test))
-            .with_image(IMAGE)
+            .with_shell(shell(PACKAGE, &[]))
             .with_timeout(30)
             .with_steps(vec![
                 Step::checkout(),
@@ -77,7 +82,12 @@ impl Rule for GoTest {
                 Step::run("Download dependencies", "go mod download"),
                 Step::run("Run tests", "go test -v ./..."),
             ]);
-        vec![with_versions(job, &self.versions, |v| format!("golang:{v}"))]
+        // A version that names no nixpkgs attribute was rejected by
+        // `parse_config`; one that still gets here falls back to the default
+        vec![with_versions(job, &self.versions, |v| {
+            let package = crate::config::nix::go_package(v);
+            shell(package.as_deref().unwrap_or(PACKAGE), &[])
+        })]
     }
 }
 
@@ -103,7 +113,7 @@ impl Rule for GoBuild {
 
     fn jobs(&self, _facts: &ProjectFacts) -> Vec<Job> {
         vec![cached(Job::new(self.id(), self.name(), Stage::Build))
-            .with_image(IMAGE)
+            .with_shell(shell(PACKAGE, &[]))
             .with_timeout(15)
             // Non-main packages are built and discarded; only the
             // executables land in bin/. Go has no debug mode, so the
@@ -138,20 +148,13 @@ impl Rule for GoLint {
     }
 
     fn jobs(&self, _facts: &ProjectFacts) -> Vec<Job> {
+        // golangci-lint comes built from nixpkgs, against the same Go
         vec![cached(Job::new(self.id(), self.name(), Stage::Lint))
-            .with_image(IMAGE)
+            .with_shell(shell(PACKAGE, &["golangci-lint"]))
             .with_timeout(15)
             .with_steps(vec![
                 Step::checkout(),
                 redirect_caches(),
-                // The /v2 is load-bearing: golangci-lint moved to a new
-                // major module, so the unversioned path's @latest is the
-                // frozen v1.64.8, whose analyzers can't read the export
-                // data of any Go newer than 1.24 and fail every run.
-                Step::run(
-                    "Install golangci-lint",
-                    "go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest",
-                ),
                 Step::run("Run golangci-lint", "golangci-lint run"),
             ])]
     }
@@ -178,21 +181,18 @@ impl Rule for GoAudit {
     }
 
     fn jobs(&self, _facts: &ProjectFacts) -> Vec<Job> {
+        // gosec comes built from nixpkgs
         vec![cached(Job::new(self.id(), self.name(), Stage::Security))
-            .with_image(IMAGE)
+            .with_shell(shell(PACKAGE, &["gosec"]))
             .with_timeout(10)
             .with_steps(vec![
                 Step::checkout(),
                 redirect_caches(),
-                Step::run(
-                    "Install gosec",
-                    "go install github.com/securego/gosec/v2/cmd/gosec@latest",
-                ),
                 // gosec expands `./...` with its own directory walk, which
                 // only skips vendor/ and .git/, so without the exclusion it
                 // also scans every module in the redirected GOMODCACHE —
-                // gosec's own dependencies included, downloaded by the step
-                // above — and fails a clean project on thousands of
+                // the project's dependencies, which it loads to type-check
+                // the code — and fails a clean project on thousands of
                 // third-party findings, long after the job's timeout. The
                 // argument is a regex, hence the escaped dot.
                 Step::run(
@@ -206,6 +206,7 @@ impl Rule for GoAudit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ir::CIBOX_IMAGE;
     use std::fs;
     use tempfile::tempdir;
 
@@ -225,7 +226,8 @@ mod tests {
     fn test_job_shapes() {
         let jobs = GoTest::default().jobs(&ProjectFacts::default());
         assert_eq!(jobs[0].id, "go-test");
-        assert_eq!(jobs[0].image.as_deref(), Some("golang:1"));
+        assert_eq!(jobs[0].image.as_deref(), Some(CIBOX_IMAGE));
+        assert_eq!(jobs[0].shell, Some(Shell::new(&["go"])));
         let build = &GoBuild.jobs(&ProjectFacts::default())[0];
         assert_eq!(build.stage, Stage::Build);
         // The -o directory is what makes the binaries collectible as
@@ -275,9 +277,9 @@ mod tests {
 
     #[test]
     fn test_jobs_float_with_the_newest_go() {
-        // GOTOOLCHAIN=local in the golang images: a pinned minor fails
-        // `go install gosec@latest` once gosec needs a newer go, and any
-        // project whose go.mod asks for more than the pin
+        // `go` is the newest release nixpkgs has, while a pinned minor
+        // (`go_1_26`) falls behind the `go` line of a project's go.mod sooner
+        // or later
         let rules: Vec<Box<dyn Rule>> = vec![
             Box::new(GoTest::default()),
             Box::new(GoBuild),
@@ -286,38 +288,51 @@ mod tests {
         ];
         for rule in rules {
             let jobs = rule.jobs(&ProjectFacts::default());
-            assert_eq!(jobs[0].image.as_deref(), Some("golang:1"), "{}", rule.id());
+            assert_eq!(jobs[0].image.as_deref(), Some(CIBOX_IMAGE), "{}", rule.id());
+            let shell = jobs[0].shell.as_ref().unwrap_or_else(|| {
+                panic!("{} has no shell", rule.id());
+            });
+            assert_eq!(shell.packages[0], "go", "{}", rule.id());
         }
     }
 
     #[test]
-    fn test_lint_installs_golangci_lint_v2() {
-        // The unversioned module path's @latest is v1.64.8, which fails
-        // every run on the golang:1 image ("export data version 5 is
-        // greater than maximum supported version 2")
-        let jobs = GoLint.jobs(&ProjectFacts::default());
-        let installs: Vec<&str> = jobs[0]
-            .steps
-            .iter()
-            .filter_map(|s| match s {
-                Step::Run { command, .. } if command.starts_with("go install ") => {
-                    Some(command.as_str())
-                }
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            installs,
-            vec!["go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest"]
-        );
+    fn test_lint_and_audit_take_their_tool_from_the_shell() {
+        // golangci-lint and gosec come built from nixpkgs, beside the job's
+        // Go, so no step downloads or compiles them
+        let facts = ProjectFacts::default();
+        for (job, packages) in [
+            (&GoLint.jobs(&facts)[0], ["go", "golangci-lint"]),
+            (&GoAudit.jobs(&facts)[0], ["go", "gosec"]),
+        ] {
+            assert_eq!(job.shell, Some(Shell::new(&packages)), "{}", job.id);
+            let installs: Vec<&str> = job
+                .steps
+                .iter()
+                .filter_map(|s| match s {
+                    Step::Run { command, .. } if command.contains("go install") => {
+                        Some(command.as_str())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(installs, Vec::<&str>::new(), "{}", job.id);
+            // The tool is the first thing the job runs once the caches are
+            // redirected
+            assert!(
+                matches!(&job.steps[2], Step::Run { command, .. } if command.starts_with(packages[1])),
+                "{}: {:?}",
+                job.id,
+                job.steps[2]
+            );
+        }
     }
 
     #[test]
     fn test_audit_skips_the_workspace_cache() {
         // gosec walks dot-directories (only vendor/ and .git/ are excluded by
-        // default), so `gosec ./...` alone scans the module cache that
-        // `go install gosec` just filled — 4.5M lines and 14k findings for
-        // a one-file project
+        // default), so `gosec ./...` alone scans the module cache too: every
+        // dependency of the project, downloaded there to type-check the code
         let jobs = GoAudit.jobs(&ProjectFacts::default());
         let scans: Vec<&str> = jobs[0]
             .steps
@@ -338,18 +353,45 @@ mod tests {
             versions: vec!["1.24".to_string()],
         };
         let jobs = one.jobs(&ProjectFacts::default());
-        assert_eq!(jobs[0].image.as_deref(), Some("golang:1.24"));
+        assert_eq!(jobs[0].image.as_deref(), Some(CIBOX_IMAGE));
+        assert_eq!(jobs[0].shell, Some(Shell::new(&["go_1_24"])));
         assert_eq!(jobs[0].matrix, None);
 
         let two = GoTest {
-            versions: vec!["1.23".to_string(), "1.24".to_string()],
+            versions: vec!["1.26".to_string(), "1.27".to_string()],
         };
         let jobs = two.jobs(&ProjectFacts::default());
-        assert_eq!(jobs[0].image, None);
+        assert_eq!(jobs[0].image.as_deref(), Some(CIBOX_IMAGE));
+        assert_eq!(jobs[0].shell, None);
         let entries = jobs[0].matrix.as_ref().unwrap();
         assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].version, "1.23");
-        assert_eq!(entries[0].image, "golang:1.23");
-        assert_eq!(entries[1].image, "golang:1.24");
+        assert_eq!(entries[0].version, "1.26");
+        assert_eq!(entries[0].shell, Shell::new(&["go_1_26"]));
+        assert_eq!(entries[1].shell, Shell::new(&["go_1_27"]));
+    }
+
+    /// A version becomes part of a nix identifier, so one that is not a Go
+    /// minor never gets that far. `parse_config` rejects it; a rule built
+    /// around that check runs the default Go instead.
+    #[test]
+    fn test_versions_naming_no_package_fall_back_to_the_default() {
+        for version in ["1.26.3", "latest", "1", "1.26 ]; x = ["] {
+            let one = GoTest {
+                versions: vec![version.to_string()],
+            };
+            let jobs = one.jobs(&ProjectFacts::default());
+            assert_eq!(jobs[0].shell, Some(Shell::new(&["go"])), "{version:?}");
+            assert_eq!(jobs[0].matrix, None, "{version:?}");
+
+            // In a matrix only that leg falls back
+            let two = GoTest {
+                versions: vec!["1.26".to_string(), version.to_string()],
+            };
+            let jobs = two.jobs(&ProjectFacts::default());
+            let entries = jobs[0].matrix.as_ref().unwrap();
+            assert_eq!(entries[0].shell, Shell::new(&["go_1_26"]), "{version:?}");
+            assert_eq!(entries[1].version, version);
+            assert_eq!(entries[1].shell, Shell::new(&["go"]), "{version:?}");
+        }
     }
 }

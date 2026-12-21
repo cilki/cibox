@@ -548,7 +548,7 @@ mod tests {
             let marker = match platform {
                 Platform::GitHub | Platform::Gitea => "matrix:",
                 Platform::GitLab => "parallel:",
-                Platform::CircleCI => "<< parameters.image >>",
+                Platform::CircleCI => "<< parameters.shell >>",
             };
             let outputs = outputs(&facts, &resolved, platform).unwrap();
             let ci = outputs

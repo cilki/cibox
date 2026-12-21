@@ -50,12 +50,87 @@ pub struct Cache {
     pub paths: Vec<String>,
 }
 
+/// The image the jobs with a [`Shell`] run in: nixos/nix plus the little a CI
+/// runner needs from a job container (see `image/` in this repository). The
+/// tag is the version of the contract between a generated pipeline and the
+/// image, `CIBOX_SHELL` and `cibox-env`, not of what the image contains.
+pub const CIBOX_IMAGE: &str = "cilki/cibox:1";
+
+/// The dev shell a job's steps run in: a `mkShell` the cibox image builds
+/// from nixpkgs when the job starts. It reaches the job as the nix expression
+/// in `CIBOX_SHELL`, which `cibox-env` turns into the environment of every
+/// later step.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Shell {
+    /// nixpkgs attributes to put on PATH, e.g. "rustup" or "python313"
+    pub packages: Vec<String>,
+    /// Variables set in every step
+    pub env: Vec<(String, String)>,
+    /// Shell code run at the start of every step
+    pub hook: Option<String>,
+    /// A nix expression for a shell of the user's own, whose inputs and hook
+    /// this one takes over (`inputsFrom`)
+    pub base: Option<String>,
+}
+
+impl Shell {
+    pub fn new(packages: &[&str]) -> Self {
+        Self {
+            packages: packages.iter().map(|p| p.to_string()).collect(),
+            ..Self::default()
+        }
+    }
+
+    pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.push((key.into(), value.into()));
+        self
+    }
+
+    pub fn with_hook(mut self, hook: impl Into<String>) -> Self {
+        self.hook = Some(hook.into());
+        self
+    }
+
+    /// The nix expression of this shell, evaluated by `cibox-env` with
+    /// nixpkgs in scope
+    pub fn expr(&self) -> String {
+        let mut attrs = Vec::new();
+        if let Some(base) = &self.base {
+            attrs.push(format!("inputsFrom = [ ({base}) ];"));
+        }
+        if !self.packages.is_empty() {
+            attrs.push(format!("packages = [ {} ];", self.packages.join(" ")));
+        }
+        for (key, value) in &self.env {
+            attrs.push(format!("{key} = {};", nix_string(value)));
+        }
+        if let Some(hook) = &self.hook {
+            attrs.push(format!("shellHook = {};", nix_string(hook)));
+        }
+        if attrs.is_empty() {
+            "mkShell { }".to_string()
+        } else {
+            format!("mkShell {{ {} }}", attrs.join(" "))
+        }
+    }
+}
+
+/// `value` as a nix string literal. `${` would start an interpolation, so it
+/// is escaped along with the quote and the backslash.
+fn nix_string(value: &str) -> String {
+    let escaped = value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace("${", "\\${");
+    format!("\"{escaped}\"")
+}
+
 /// One leg of a toolchain-version matrix: the user-facing version string and
-/// the container image that provides it
+/// the dev shell that provides it
 #[derive(Debug, Clone, PartialEq)]
 pub struct MatrixEntry {
     pub version: String,
-    pub image: String,
+    pub shell: Shell,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -97,6 +172,10 @@ pub struct Job {
     pub stage: Stage,
     /// Container image to run in; None = the platform's default runner
     pub image: Option<String>,
+    /// The dev shell the steps run in, built by [`CIBOX_IMAGE`]. None for a
+    /// matrix job, whose legs each bring their own, and for a job that runs
+    /// on the tools of its image or runner.
+    pub shell: Option<Shell>,
     /// Job invokes the docker CLI and needs a daemon: GitHub runs on the host
     /// runner, GitLab uses docker:latest, CircleCI adds setup_remote_docker
     pub needs_docker: bool,
@@ -107,8 +186,8 @@ pub struct Job {
     /// `$CI_COMMIT_TAG` rule, CircleCI a tag filter.
     pub tags_only: bool,
     /// Toolchain versions to run this job against, lowered to the platform's
-    /// native job matrix. Replaces `image`; the backends substitute each
-    /// entry's image in their own interpolation syntax and suffix the cache
+    /// native job matrix. Replaces `shell`; the backends substitute each
+    /// entry's shell in their own interpolation syntax and suffix the cache
     /// key with the version. Incompatible with `needs_docker` and `artifacts`
     /// (artifact names would collide across matrix legs).
     pub matrix: Option<Vec<MatrixEntry>>,
@@ -146,6 +225,7 @@ impl Job {
             name: name.into(),
             stage,
             image: None,
+            shell: None,
             needs_docker: false,
             steps: Vec::new(),
             timeout_minutes: None,
@@ -165,6 +245,26 @@ impl Job {
     pub fn with_image(mut self, image: impl Into<String>) -> Self {
         self.image = Some(image.into());
         self
+    }
+
+    /// Run the steps in `shell`, in [`CIBOX_IMAGE`]
+    pub fn with_shell(mut self, shell: Shell) -> Self {
+        self.image = Some(CIBOX_IMAGE.to_string());
+        self.shell = Some(shell);
+        self
+    }
+
+    /// Whether the steps run in a dev shell `cibox-env` has to build first:
+    /// the job's own, or one per matrix leg
+    pub fn uses_shell(&self) -> bool {
+        self.shell.is_some() || self.matrix.is_some()
+    }
+
+    /// Every dev shell of the job: its own, or its matrix legs'
+    pub fn shells_mut(&mut self) -> impl Iterator<Item = &mut Shell> {
+        self.shell
+            .iter_mut()
+            .chain(self.matrix.iter_mut().flatten().map(|entry| &mut entry.shell))
     }
 
     pub fn with_docker(mut self) -> Self {
@@ -187,10 +287,11 @@ impl Job {
         self
     }
 
-    /// Replaces any pinned image: each leg brings its own.
+    /// Replaces the job's own shell: each leg brings its own.
     pub fn with_matrix(mut self, entries: Vec<MatrixEntry>) -> Self {
         debug_assert!(!self.needs_docker, "matrix jobs run in containers");
-        self.image = None;
+        self.image = Some(CIBOX_IMAGE.to_string());
+        self.shell = None;
         self.matrix = Some(entries);
         self
     }
@@ -255,15 +356,47 @@ mod tests {
     }
 
     #[test]
-    fn test_with_matrix_replaces_the_pinned_image() {
-        let job = Job::new("a", "A", Stage::Test).with_image("rust:latest");
+    fn test_with_matrix_replaces_the_jobs_own_shell() {
+        let job = Job::new("a", "A", Stage::Test).with_shell(Shell::new(&["go"]));
         assert_eq!(job.matrix, None);
+        assert!(job.uses_shell());
         let entries = vec![MatrixEntry {
-            version: "1.90".to_string(),
-            image: "rust:1.90".to_string(),
+            version: "1.26".to_string(),
+            shell: Shell::new(&["go_1_26"]),
         }];
-        let job = job.with_matrix(entries.clone());
+        let mut job = job.with_matrix(entries.clone());
         assert_eq!(job.matrix, Some(entries));
-        assert_eq!(job.image, None);
+        assert_eq!(job.shell, None);
+        // Every leg runs in the same image and builds its own shell there
+        assert_eq!(job.image.as_deref(), Some(CIBOX_IMAGE));
+        assert!(job.uses_shell());
+        assert_eq!(job.shells_mut().count(), 1);
+    }
+
+    #[test]
+    fn test_shell_expression() {
+        assert_eq!(Shell::default().expr(), "mkShell { }");
+        assert_eq!(
+            Shell::new(&["rustup", "pkg-config"]).expr(),
+            "mkShell { packages = [ rustup pkg-config ]; }"
+        );
+        let mut shell = Shell::new(&["python313"])
+            .with_env("RUSTUP_TOOLCHAIN", "1.85")
+            .with_hook("echo \"${HOME}\\n\"");
+        shell.base = Some("import ./shell.nix { }".to_string());
+        // The user's shell comes first; a value is a nix string, so its
+        // quotes, backslashes and `${` are escaped
+        assert_eq!(
+            shell.expr(),
+            "mkShell { inputsFrom = [ (import ./shell.nix { }) ]; packages = [ python313 ]; \
+             RUSTUP_TOOLCHAIN = \"1.85\"; shellHook = \"echo \\\"\\${HOME}\\\\n\\\"\"; }"
+        );
+    }
+
+    #[test]
+    fn test_a_job_without_a_shell_keeps_its_image() {
+        let job = Job::new("a", "A", Stage::Deploy).with_image("archlinux:base-devel");
+        assert!(!job.uses_shell());
+        assert_eq!(job.image.as_deref(), Some("archlinux:base-devel"));
     }
 }

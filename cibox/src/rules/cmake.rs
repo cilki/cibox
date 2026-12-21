@@ -1,6 +1,13 @@
-use super::{apt_install, Rule};
+use super::Rule;
 use crate::detection::ProjectFacts;
-use crate::ir::{Job, Stage, Step};
+use crate::ir::{Job, Shell, Stage, Step};
+
+/// The dev shell of a job that builds: cmake, beside the C/C++ toolchain
+/// and make that every shell has. The libraries a project links against
+/// come from `nix.packages` in cibox.ron.
+fn build_shell() -> Shell {
+    Shell::new(&["cmake"])
+}
 
 fn is_cmake(facts: &ProjectFacts) -> bool {
     facts.cmake.is_some()
@@ -28,11 +35,10 @@ impl Rule for CmakeTest {
 
     fn jobs(&self, _facts: &ProjectFacts) -> Vec<Job> {
         vec![Job::new(self.id(), self.name(), Stage::Test)
-            .with_image(super::DEBIAN_IMAGE)
+            .with_shell(build_shell())
             .with_timeout(30)
             .with_steps(vec![
                 Step::checkout(),
-                apt_install("cmake"),
                 Step::run("Configure", "cmake -B build -DCMAKE_BUILD_TYPE=Debug"),
                 Step::run("Build", "cmake --build build -j$(nproc)"),
                 Step::run("Run tests", "ctest --test-dir build --output-on-failure"),
@@ -62,11 +68,10 @@ impl Rule for CmakeBuild {
 
     fn jobs(&self, _facts: &ProjectFacts) -> Vec<Job> {
         vec![Job::new(self.id(), self.name(), Stage::Build)
-            .with_image(super::DEBIAN_IMAGE)
+            .with_shell(build_shell())
             .with_timeout(30)
             .with_steps(vec![
                 Step::checkout(),
-                apt_install("cmake"),
                 Step::run("Configure", "cmake -B build -DCMAKE_BUILD_TYPE=Release"),
                 Step::run("Build", "cmake --build build -j$(nproc)"),
             ])]
@@ -98,11 +103,11 @@ impl Rule for CmakeFmt {
 
     fn jobs(&self, _facts: &ProjectFacts) -> Vec<Job> {
         vec![Job::new(self.id(), self.name(), Stage::Lint)
-            .with_image(super::DEBIAN_IMAGE)
+            // clang-format is part of nixpkgs' clang-tools
+            .with_shell(Shell::new(&["clang-tools"]))
             .with_timeout(10)
             .with_steps(vec![
                 Step::checkout(),
-                apt_install("clang-format"),
                 // NUL-delimited: newline-separated output gets split on spaces
                 // by xargs, and git quotes non-ASCII names as octal escapes,
                 // so clang-format would be handed paths that don't exist.
@@ -114,6 +119,7 @@ impl Rule for CmakeFmt {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ir::CIBOX_IMAGE;
     use std::fs;
     use tempfile::tempdir;
 
@@ -148,7 +154,8 @@ mod tests {
     fn test_job_shapes() {
         let jobs = CmakeTest.jobs(&ProjectFacts::default());
         assert_eq!(jobs[0].id, "cmake-test");
-        assert_eq!(jobs[0].image.as_deref(), Some(super::super::DEBIAN_IMAGE));
+        assert_eq!(jobs[0].image.as_deref(), Some(CIBOX_IMAGE));
+        assert_eq!(jobs[0].shell, Some(Shell::new(&["cmake"])));
         assert!(jobs[0].steps.iter().any(|s| matches!(
             s,
             Step::Run { command, .. } if command.starts_with("ctest")
@@ -163,16 +170,33 @@ mod tests {
         );
     }
 
-    /// DEBIAN_IMAGE has the compilers but not the tools the jobs call
+    /// Every shell has the compilers but not the tools the jobs call: those
+    /// are packages of each job's shell (clang-format is part of
+    /// clang-tools), so no step installs them
     #[test]
-    fn test_jobs_install_their_tools_first() {
+    fn test_jobs_run_their_tools_from_their_shell() {
         let facts = ProjectFacts::default();
-        for (job, package) in [
-            (&CmakeTest.jobs(&facts)[0], "cmake"),
-            (&CmakeBuild.jobs(&facts)[0], "cmake"),
-            (&CmakeFmt.jobs(&facts)[0], "clang-format"),
+        for (job, package, first) in [
+            (&CmakeTest.jobs(&facts)[0], "cmake", "cmake -B build"),
+            (&CmakeBuild.jobs(&facts)[0], "cmake", "cmake -B build"),
+            (&CmakeFmt.jobs(&facts)[0], "clang-tools", "git ls-files"),
         ] {
-            assert_eq!(job.steps[1], apt_install(package), "{}", job.id);
+            assert_eq!(job.image.as_deref(), Some(CIBOX_IMAGE), "{}", job.id);
+            assert_eq!(job.shell, Some(Shell::new(&[package])), "{}", job.id);
+            assert_eq!(job.steps[0], Step::checkout(), "{}", job.id);
+            assert!(
+                matches!(&job.steps[1], Step::Run { command, .. } if command.starts_with(first)),
+                "{}: {:?}",
+                job.id,
+                job.steps[1]
+            );
+            for step in &job.steps {
+                assert!(
+                    !matches!(step, Step::Run { command, .. } if command.contains("install")),
+                    "{}: {step:?}",
+                    job.id
+                );
+            }
         }
     }
 

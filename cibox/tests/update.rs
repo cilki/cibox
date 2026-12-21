@@ -276,10 +276,15 @@ fn test_version_matrix_lifecycle() {
     assert_eq!(jobs.len(), job_count, "job keys unchanged");
     let rust_test = &jobs["rust-test"];
     assert_eq!(rust_test["strategy"]["fail-fast"], Value::Bool(false));
+    // Each leg names the dev shell that provides its toolchain
     assert_eq!(
-        rust_test["strategy"]["matrix"]["include"][1]["image"],
-        Value::String("rustlang/rust:nightly".to_string())
+        rust_test["strategy"]["matrix"]["include"][1]["shell"],
+        Value::String(
+            "mkShell { packages = [ rustup pkg-config ]; CIBOX_RUST_TOOLCHAIN = \"nightly\"; }"
+                .to_string()
+        )
     );
+    assert_eq!(rust_test["env"]["CIBOX_SHELL"], "${{ matrix.shell }}");
 
     // Idempotent on a second run
     update(dir.path())
@@ -292,7 +297,10 @@ fn test_version_matrix_lifecycle() {
     update(dir.path()).assert().success();
     let content = fs::read_to_string(&ci_path).unwrap();
     assert!(!content.contains("strategy"), "{content}");
-    assert!(content.contains("rust:latest"), "{content}");
+    assert_eq!(
+        read_yaml(&ci_path)["jobs"]["rust-test"]["env"]["CIBOX_SHELL"],
+        "mkShell { packages = [ rustup pkg-config ]; CIBOX_RUST_TOOLCHAIN = \"stable\"; }"
+    );
 }
 
 /// Turning every rule off is the way to hand a pipeline back to its author, so
@@ -516,11 +524,13 @@ fn step_names(path: &Path, job: &str) -> Vec<String> {
         .collect()
 }
 
-/// act_runner runs actions/checkout with the job container's node, which
-/// `rust:latest` lacks: a Gitea release workflow written before the setup
-/// step existed gets it in front of the checkout, keeping the user's comment
+/// A Gitea release workflow generated when jobs ran on upstream images had
+/// to install node in front of the checkout, because act_runner runs
+/// actions/checkout with the job container's node and `rust:latest` has
+/// none. `update` moves the job to the cibox image, which has, and the step
+/// goes; the user's comment stays.
 #[test]
-fn test_gitea_container_jobs_get_node_before_the_checkout() {
+fn test_gitea_job_on_an_upstream_image_moves_to_the_cibox_image() {
     let dir = project();
     let release = dir.path().join(".gitea/workflows/release.yml");
     fs::create_dir_all(release.parent().unwrap()).unwrap();
@@ -529,7 +539,8 @@ fn test_gitea_container_jobs_get_node_before_the_checkout() {
         "name: Release\non:\n  push:\n    tags:\n      - v*\npermissions:\n  contents: read\n\
          jobs:\n  # Publishes the crate\n  rust-release:\n    runs-on: ubuntu-latest\n    \
          container: rust:latest\n    env:\n      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}\n    \
-         steps:\n      - name: Checkout code\n        uses: actions/checkout@v4\n        with:\n          \
+         steps:\n      - name: Set up Node\n        run: if ! command -v node >/dev/null; then echo install; fi\n      \
+         - name: Checkout code\n        uses: actions/checkout@v4\n        with:\n          \
          persist-credentials: false\n      - name: Publish to crates.io\n        run: cargo publish\n    \
          timeout-minutes: 15\n",
     )
@@ -538,11 +549,24 @@ fn test_gitea_container_jobs_get_node_before_the_checkout() {
     bare_update(dir.path()).arg("--gitea").assert().success();
     let content = fs::read_to_string(&release).unwrap();
     assert!(content.contains("# Publishes the crate"), "{content}");
-    let steps = step_names(&release, "rust-release");
-    assert_eq!(steps[..2], ["Set up Node", "Checkout code"], "{content}");
     assert_eq!(
-        read_yaml(&release)["jobs"]["rust-release"]["container"],
-        "rust:latest"
+        step_names(&release, "rust-release"),
+        [
+            "Checkout code",
+            "Trust the checkout",
+            "Set up environment",
+            "Install Rust",
+            "Publish to crates.io",
+        ],
+        "{content}"
+    );
+    let job = &read_yaml(&release)["jobs"]["rust-release"];
+    assert_eq!(job["container"], "cilki/cibox:1");
+    // The steps only run inside the shell under bash
+    assert_eq!(job["defaults"]["run"]["shell"], "bash");
+    assert_eq!(
+        job["env"]["CIBOX_SHELL"],
+        "mkShell { packages = [ rustup pkg-config ]; CIBOX_RUST_TOOLCHAIN = \"stable\"; }"
     );
 
     // Settled: a second run changes nothing
@@ -553,10 +577,14 @@ fn test_gitea_container_jobs_get_node_before_the_checkout() {
         .stdout(predicate::str::contains("unchanged"));
     assert_eq!(content, fs::read_to_string(&release).unwrap());
 
-    // GitHub's runner brings its own node
+    // GitHub gets the same job
     update(dir.path()).assert().success();
-    let steps = step_names(&dir.path().join(RELEASE_YML), "rust-release");
-    assert!(!steps.iter().any(|s| s == "Set up Node"), "{steps:?}");
+    let github = dir.path().join(RELEASE_YML);
+    assert_eq!(
+        step_names(&github, "rust-release"),
+        step_names(&release, "rust-release")
+    );
+    assert_eq!(read_yaml(&github)["jobs"]["rust-release"], *job);
 }
 
 /// A Gitea docker job runs in act_runner's job container, whose image is the

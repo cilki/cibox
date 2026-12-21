@@ -98,7 +98,7 @@ pub struct GitHubMatrix {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GitHubMatrixInclude {
     pub version: String,
-    pub image: String,
+    pub shell: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

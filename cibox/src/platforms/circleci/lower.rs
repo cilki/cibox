@@ -8,6 +8,17 @@ use std::collections::BTreeMap;
 
 const DEFAULT_IMAGE: &str = "cimg/base:stable";
 
+/// Builds the job's dev shell from `CIBOX_SHELL`. CircleCI gives every job a
+/// `BASH_ENV` file that bash loads at the start of each step, and
+/// `cibox-env` adds the shell to it.
+const SHELL_SETUP: &str = "cibox-env";
+
+/// A value CircleCI passes on as written: `<<` anywhere in a config opens a
+/// parameter expression unless it is escaped
+fn literal(value: &str) -> String {
+    value.replace("<<", "\\<<")
+}
+
 pub fn lower_circleci(jobs: &[Job]) -> CircleCIConfig {
     let mut lowered = BTreeMap::new();
     let mut workflow_jobs = Vec::new();
@@ -42,7 +53,7 @@ pub fn lower_circleci(jobs: &[Job]) -> CircleCIConfig {
                             filters: filters.clone(),
                             params: BTreeMap::from([
                                 ("version".to_string(), entry.version.clone()),
-                                ("image".to_string(), entry.image.clone()),
+                                ("shell".to_string(), literal(&entry.shell.expr())),
                             ]),
                         },
                     )]),
@@ -80,8 +91,6 @@ pub fn lower_circleci(jobs: &[Job]) -> CircleCIConfig {
 fn lower_job(job: &Job) -> CircleCIJob {
     let image = if job.needs_docker {
         DEFAULT_IMAGE.to_string()
-    } else if job.matrix.is_some() {
-        "<< parameters.image >>".to_string()
     } else {
         job.image.clone().unwrap_or_else(|| DEFAULT_IMAGE.to_string())
     };
@@ -100,6 +109,15 @@ fn lower_job(job: &Job) -> CircleCIJob {
     };
 
     let mut steps = Vec::new();
+    // Before the first command that needs the job's tools, and after the
+    // checkout: a shell may read files from the repository
+    let mut shell_pending = job.uses_shell();
+    let shell_setup = || CircleCIStep::Command {
+        run: CircleCIRun {
+            name: "Set up environment".to_string(),
+            command: SHELL_SETUP.to_string(),
+        },
+    };
     for step in &job.steps {
         match step {
             // CircleCI clones full history by default
@@ -107,6 +125,9 @@ fn lower_job(job: &Job) -> CircleCIJob {
                 steps.push(CircleCIStep::Simple("checkout".to_string()));
                 if job.needs_docker {
                     steps.push(CircleCIStep::Simple("setup_remote_docker".to_string()));
+                }
+                if std::mem::take(&mut shell_pending) {
+                    steps.push(shell_setup());
                 }
                 if let Some(cache) = &job.cache {
                     steps.push(CircleCIStep::Cache {
@@ -117,6 +138,9 @@ fn lower_job(job: &Job) -> CircleCIJob {
                 }
             }
             Step::Run { name, command } => {
+                if std::mem::take(&mut shell_pending) {
+                    steps.push(shell_setup());
+                }
                 steps.push(CircleCIStep::Command {
                     run: CircleCIRun {
                         name: name.clone(),
@@ -141,13 +165,18 @@ fn lower_job(job: &Job) -> CircleCIJob {
         });
     }
 
-    let env: BTreeMap<String, String> = job.env.iter().cloned().collect();
+    let mut env: BTreeMap<String, String> = job.env.iter().cloned().collect();
+    if job.matrix.is_some() {
+        env.insert("CIBOX_SHELL".to_string(), "<< parameters.shell >>".to_string());
+    } else if let Some(shell) = &job.shell {
+        env.insert("CIBOX_SHELL".to_string(), literal(&shell.expr()));
+    }
     CircleCIJob {
         parameters: job.matrix.as_ref().map(|_| {
             let string = || CircleCIParameter {
                 param_type: "string".to_string(),
             };
-            BTreeMap::from([("version".to_string(), string()), ("image".to_string(), string())])
+            BTreeMap::from([("version".to_string(), string()), ("shell".to_string(), string())])
         }),
         docker: vec![CircleCIDocker { image }],
         steps,
@@ -158,7 +187,7 @@ fn lower_job(job: &Job) -> CircleCIJob {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{Job, MatrixEntry, Stage, Step};
+    use crate::ir::{Job, MatrixEntry, Shell, Stage, Step};
 
     #[test]
     fn test_single_main_workflow() {
@@ -209,11 +238,11 @@ mod tests {
         let entries = vec![
             MatrixEntry {
                 version: "1.85".to_string(),
-                image: "rust:1.85".to_string(),
+                shell: Shell::new(&["rustup"]).with_env("RUSTUP_TOOLCHAIN", "1.85"),
             },
             MatrixEntry {
                 version: "nightly".to_string(),
-                image: "rustlang/rust:nightly".to_string(),
+                shell: Shell::new(&["rustup"]).with_env("RUSTUP_TOOLCHAIN", "nightly"),
             },
         ];
         let config = lower_circleci(&[Job::new("rust-test", "Cargo test", Stage::Test)
@@ -222,12 +251,17 @@ mod tests {
             .with_matrix(entries)]);
 
         let job = &config.jobs["rust-test"];
-        assert_eq!(job.docker[0].image, "<< parameters.image >>");
+        // Every invocation runs in the same image and is handed its shell
+        assert_eq!(job.docker[0].image, crate::ir::CIBOX_IMAGE);
+        assert_eq!(
+            job.environment.as_ref().unwrap()["CIBOX_SHELL"],
+            "<< parameters.shell >>"
+        );
         let params = job.parameters.as_ref().unwrap();
         assert_eq!(params["version"].param_type, "string");
-        assert_eq!(params["image"].param_type, "string");
+        assert_eq!(params["shell"].param_type, "string");
         assert!(matches!(
-            &job.steps[1],
+            &job.steps[2],
             CircleCIStep::Cache { restore_cache }
                 if restore_cache.keys == vec!["rust-cache-<< parameters.version >>-run"]
         ));
@@ -242,7 +276,10 @@ mod tests {
             .collect();
         assert_eq!(invocations.len(), 2);
         assert_eq!(invocations[0].name.as_deref(), Some("rust-test-1.85"));
-        assert_eq!(invocations[0].params["image"], "rust:1.85");
+        assert_eq!(
+            invocations[0].params["shell"],
+            "mkShell { packages = [ rustup ]; RUSTUP_TOOLCHAIN = \"1.85\"; }"
+        );
         assert_eq!(invocations[1].params["version"], "nightly");
 
         // The YAML round-trips through the typed model despite flatten +
@@ -250,6 +287,75 @@ mod tests {
         let yaml = serde_yaml::to_string(&config).unwrap();
         let reparsed: CircleCIConfig = serde_yaml::from_str(&yaml).unwrap();
         assert_eq!(reparsed, config);
+    }
+
+    fn run_names(job: &CircleCIJob) -> Vec<&str> {
+        job.steps
+            .iter()
+            .filter_map(|step| match step {
+                CircleCIStep::Command { run } => Some(run.name.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A job with a dev shell builds it once, after the checkout (the shell
+    /// may read files from the repository) and before its first command
+    #[test]
+    fn test_shell_job_builds_its_shell_after_the_checkout() {
+        let config = lower_circleci(&[
+            Job::new("rust-test", "Cargo test", Stage::Test)
+                .with_shell(Shell::new(&["rustup"]).with_env("RUSTUP_TOOLCHAIN", "stable"))
+                .with_cache("rust-cache", vec!["target/".to_string()])
+                .with_steps(vec![
+                    Step::checkout(),
+                    Step::run("Install Rust", "rustup toolchain install"),
+                    Step::run("Run tests", "cargo test"),
+                ]),
+            Job::new("lint", "Lint", Stage::Lint)
+                .with_shell(Shell::new(&["shellcheck"]))
+                .with_steps(vec![Step::run("Lint", "shellcheck a.sh")]),
+            Job::new("aur-release", "AUR publish", Stage::Deploy)
+                .with_image("archlinux:base-devel")
+                .with_steps(vec![Step::checkout(), Step::run("Push", "git push")]),
+        ]);
+
+        let job = &config.jobs["rust-test"];
+        assert_eq!(job.docker[0].image, crate::ir::CIBOX_IMAGE);
+        assert_eq!(job.steps[0], CircleCIStep::Simple("checkout".to_string()));
+        assert!(matches!(
+            &job.steps[1],
+            CircleCIStep::Command { run } if run.command == "cibox-env"
+        ));
+        assert_eq!(
+            run_names(job),
+            ["Set up environment", "Install Rust", "Run tests"]
+        );
+        assert_eq!(
+            job.environment.as_ref().unwrap()["CIBOX_SHELL"],
+            "mkShell { packages = [ rustup ]; RUSTUP_TOOLCHAIN = \"stable\"; }"
+        );
+
+        // Nothing to check out: still before the first command
+        assert_eq!(run_names(&config.jobs["lint"]), ["Set up environment", "Lint"]);
+
+        // A job on the tools of its image has no shell to build
+        let job = &config.jobs["aur-release"];
+        assert_eq!(job.docker[0].image, "archlinux:base-devel");
+        assert_eq!(run_names(job), ["Push"]);
+        assert_eq!(job.environment, None);
+    }
+
+    /// `<<` opens a parameter expression anywhere in a CircleCI config, so
+    /// one inside a shell expression has to be escaped to reach the job
+    #[test]
+    fn test_shell_expression_reaches_the_job_as_written() {
+        let config = lower_circleci(&[Job::new("lint", "Lint", Stage::Lint)
+            .with_shell(Shell::new(&["jq"]).with_hook("cat <<EOF"))]);
+        assert_eq!(
+            config.jobs["lint"].environment.as_ref().unwrap()["CIBOX_SHELL"],
+            "mkShell { packages = [ jq ]; shellHook = \"cat \\<<EOF\"; }"
+        );
     }
 
     #[test]

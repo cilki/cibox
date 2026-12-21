@@ -56,6 +56,11 @@ $ cibox update --github --gitlab    # ...or for several at once
 comments, formatting, and any jobs you added are kept, and only the jobs cibox
 manages are brought up to date.
 
+Jobs get their tools from [nix](https://nixos.org): each one runs in the cibox
+image and builds a dev shell holding what it needs (the Rust toolchain, a
+given Python, `shellcheck`, ...) when it starts. The same job is generated for
+every platform, and nothing is installed with `apt-get` or downloaded by hand.
+
 Generated pipelines are locked down by default: CI tokens get read-only access
 unless a job needs more, and publishing credentials are only ever read from
 your CI platform's secrets.
@@ -75,6 +80,9 @@ needed until you want to change something:
 
     // Set a knob without touching enablement
     docker_build: (image_name: "example/app"),
+
+    // Add native dependencies to every job's dev shell, from nixpkgs
+    nix: (packages: ["openssl", "protobuf"]),
 )
 ```
 

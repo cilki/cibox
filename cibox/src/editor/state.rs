@@ -10,17 +10,18 @@ use std::path::PathBuf;
 
 pub use crate::config::Platform;
 
-/// The image a test rule runs on when no versions are configured, which can
-/// depend on the project (python-test follows `requires-python`, node-test
-/// follows `engines.node` and the package manager)
-type DefaultImage = fn(&ProjectFacts) -> &'static str;
+/// The toolchain a test rule runs on when no versions are configured, which
+/// can depend on the project (python-test follows `requires-python`,
+/// node-test follows `engines.node` and the package manager)
+type DefaultToolchain = fn(&ProjectFacts) -> &'static str;
 
-/// Test rules with a versions knob, and the default image shown when unset
-const VERSIONED_RULES: [(&str, DefaultImage); 4] = [
-    ("rust-test", |_| crate::rules::rust::IMAGE),
-    ("python-test", crate::rules::python::image),
-    ("go-test", |_| crate::rules::go::IMAGE),
-    ("node-test", crate::rules::node::default_image),
+/// Test rules with a versions knob, and the default toolchain shown when
+/// unset: a rustup toolchain for rust-test, a nixpkgs package for the others
+const VERSIONED_RULES: [(&str, DefaultToolchain); 4] = [
+    ("rust-test", |_| crate::rules::rust::DEFAULT_TOOLCHAIN),
+    ("python-test", crate::rules::python::package),
+    ("go-test", |_| crate::rules::go::PACKAGE),
+    ("node-test", crate::rules::node::default_package),
 ];
 
 /// A rule line in the checklist
@@ -59,8 +60,8 @@ pub enum Row {
         rule_id: &'static str,
         index: Option<usize>,
         value: String,
-        /// Image used when the rule has no versions configured
-        default_image: &'static str,
+        /// Toolchain used when the rule has no versions configured
+        default_toolchain: &'static str,
     },
 }
 
@@ -413,8 +414,10 @@ impl EditorState {
     /// what makes it unexpandable — one list of knobs per rule, rather than a
     /// second classification to keep in step with this one.
     fn knob_rows(&self, rule_id: &'static str) -> Vec<Row> {
-        if let Some(&(_, default_image)) = VERSIONED_RULES.iter().find(|(id, _)| *id == rule_id) {
-            let default_image = default_image(&self.facts);
+        if let Some(&(_, default_toolchain)) =
+            VERSIONED_RULES.iter().find(|(id, _)| *id == rule_id)
+        {
+            let default_toolchain = default_toolchain(&self.facts);
             let versions = self
                 .config
                 .versions_override(rule_id)
@@ -427,14 +430,14 @@ impl EditorState {
                     rule_id,
                     index: Some(index),
                     value,
-                    default_image,
+                    default_toolchain,
                 })
                 // The trailing "add a version" action row
                 .chain([Row::Version {
                     rule_id,
                     index: None,
                     value: String::new(),
-                    default_image,
+                    default_toolchain,
                 }])
                 .collect();
         }
@@ -789,10 +792,10 @@ impl EditorState {
             }
             Some(Row::Version {
                 index: None,
-                default_image,
+                default_toolchain,
                 ..
             }) => format!(
-                "Add a toolchain version to test against; unset = default image {default_image}"
+                "Add a toolchain version to test against; unset = the default, {default_toolchain}"
             ),
             None => String::new(),
         }
@@ -1208,11 +1211,11 @@ mod tests {
             Some(vec!["nightly".to_string()])
         );
 
-        // A version with no image is dropped rather than saved into a
-        // cibox.ron that `cibox update` would refuse to read
+        // A version that names no toolchain is dropped rather than saved
+        // into a cibox.ron that `cibox update` would refuse to read
         state.cursor = idx + 2;
         state.activate_current();
-        for c in "beta".chars() {
+        for c in "1.85-alpine".chars() {
             state.input_push(c);
         }
         state.commit_input();

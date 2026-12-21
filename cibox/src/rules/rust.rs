@@ -1,15 +1,53 @@
 use super::{with_versions, Rule};
 use crate::detection::ProjectFacts;
-use crate::ir::{Job, Stage, Step};
+use crate::ir::{Job, Shell, Stage, Step};
 
-/// The official image tracks stable; "rust:stable" is not a docker tag
-pub(crate) const IMAGE: &str = "rust:latest";
+/// The toolchain a job runs unless it is told otherwise
+pub(crate) const DEFAULT_TOOLCHAIN: &str = "stable";
+
+/// The official image android-build's cargo-ndk pre-build still runs on. It
+/// tracks stable; "rust:stable" is not a docker tag.
+const IMAGE: &str = "rust:latest";
+
+/// The variable a rust job's shell names its toolchain in, for
+/// [`install_toolchain`] to read. Not rustup's own `RUSTUP_TOOLCHAIN`: that
+/// one overrides a project's rust-toolchain.toml.
+const TOOLCHAIN_VAR: &str = "CIBOX_RUST_TOOLCHAIN";
+
+/// The dev shell of a rust job on `toolchain`: a name rustup knows, like
+/// "stable", "nightly" or "1.85".
+///
+/// The toolchain comes from rustup rather than from nixpkgs. nixpkgs carries
+/// one rustc, a release or so behind stable, while the jobs need the current
+/// stable, nightly, the project's MSRV and whatever `versions` asks for. The
+/// shell brings rustup, the C toolchain rustc links with, and pkg-config
+/// for the crates that look their native libraries up through it.
+pub(crate) fn shell(toolchain: &str) -> Shell {
+    Shell::new(&["rustup", "pkg-config"]).with_env(TOOLCHAIN_VAR, toolchain)
+}
+
+/// Download the toolchain the job's shell names and make it rustup's
+/// default, with the `components` the job uses beyond rustc and cargo.
+///
+/// A default, so that a project pinning its toolchain in rust-toolchain.toml
+/// still gets that one: rustup installs it when cargo first runs, and the
+/// components are added to whichever toolchain is in effect.
+fn install_toolchain(components: &[&str]) -> Step {
+    let components: String = components
+        .iter()
+        .map(|component| format!(" && rustup component add {component}"))
+        .collect();
+    Step::run(
+        "Install Rust",
+        format!("rustup set profile minimal && rustup default \"${TOOLCHAIN_VAR}\"{components}"),
+    )
+}
 
 /// Where cargo keeps its registry/git downloads and `cargo install` binaries.
-/// The official images point CARGO_HOME at /usr/local/cargo, which no backend
-/// can cache: GitLab rejects cache paths outside the project directory, and
-/// the others would need an absolute path that differs per image. Moving it
-/// into the checkout makes one project-relative path work everywhere.
+/// By default that is `~/.cargo`, which no backend can cache: GitLab rejects
+/// cache paths outside the project directory, and the others would need an
+/// absolute path that differs per platform. Moving it into the checkout
+/// makes one project-relative path work everywhere.
 ///
 /// Not `.cargo`: that is the project's own config directory, so caching it
 /// would archive a committed `.cargo/config.toml` with the downloads, and
@@ -35,7 +73,7 @@ fn with_cargo_cache(job: Job, key: &str, paths: &[&str]) -> Job {
         .with_cache(key, paths.iter().map(|p| p.to_string()).collect())
 }
 
-/// The image providing a user-selected toolchain version
+/// The image providing a toolchain version to android-build
 pub(crate) fn toolchain_image(version: &str) -> String {
     match version {
         "stable" => IMAGE.to_string(),
@@ -47,7 +85,7 @@ pub(crate) fn toolchain_image(version: &str) -> String {
 /// Run the test suite with `cargo test`
 #[derive(Default)]
 pub struct RustTest {
-    /// Toolchain versions to matrix over; empty = the default pinned image
+    /// Toolchain versions to matrix over; empty = the default toolchain
     pub versions: Vec<String>,
 }
 
@@ -71,16 +109,17 @@ impl Rule for RustTest {
     fn jobs(&self, _facts: &ProjectFacts) -> Vec<Job> {
         let job = with_cargo_cache(
             Job::new(self.id(), self.name(), Stage::Test)
-                .with_image(IMAGE)
+                .with_shell(shell(DEFAULT_TOOLCHAIN))
                 .with_timeout(30),
             "rust-cache",
             &["target/", CARGO_HOME_CACHE],
         )
         .with_steps(vec![
             Step::checkout(),
+            install_toolchain(&[]),
             Step::run("Run tests", "cargo test --all-features"),
         ]);
-        vec![with_versions(job, &self.versions, toolchain_image)]
+        vec![with_versions(job, &self.versions, shell)]
     }
 }
 
@@ -106,12 +145,11 @@ impl Rule for RustFmt {
 
     fn jobs(&self, _facts: &ProjectFacts) -> Vec<Job> {
         vec![Job::new(self.id(), self.name(), Stage::Lint)
-            .with_image(IMAGE)
+            .with_shell(shell(DEFAULT_TOOLCHAIN))
             .with_timeout(10)
             .with_steps(vec![
                 Step::checkout(),
-                // The official rust image ships rustup's minimal profile
-                Step::run("Install rustfmt", "rustup component add rustfmt"),
+                install_toolchain(&["rustfmt"]),
                 Step::run("Check formatting", "cargo fmt -- --check"),
             ])]
     }
@@ -140,15 +178,14 @@ impl Rule for RustClippy {
     fn jobs(&self, _facts: &ProjectFacts) -> Vec<Job> {
         vec![with_cargo_cache(
             Job::new(self.id(), self.name(), Stage::Lint)
-                .with_image(IMAGE)
+                .with_shell(shell(DEFAULT_TOOLCHAIN))
                 .with_timeout(15),
             "rust-cache",
             &["target/", CARGO_HOME_CACHE],
         )
         .with_steps(vec![
             Step::checkout(),
-            // The official rust image ships rustup's minimal profile
-            Step::run("Install clippy", "rustup component add clippy"),
+            install_toolchain(&["clippy"]),
             Step::run("Run clippy", "cargo clippy --all-features -- -D warnings"),
         ])]
     }
@@ -175,20 +212,18 @@ impl Rule for RustAudit {
     }
 
     fn jobs(&self, _facts: &ProjectFacts) -> Vec<Job> {
-        vec![with_cargo_cache(
-            Job::new(self.id(), self.name(), Stage::Security)
-                .with_image(IMAGE)
-                .with_timeout(10),
-            "cargo-audit-cache",
-            &[CARGO_HOME_CACHE],
-        )
-        .with_steps(vec![
-            Step::checkout(),
-            // Lands in .cargo-home/bin, which cargo searches for subcommands, so
-            // a cache hit turns this into a no-op instead of a rebuild
-            Step::run("Install cargo-audit", "cargo install cargo-audit"),
-            Step::run("Run audit", "cargo audit"),
-        ])]
+        // cargo-audit comes built from nixpkgs. cargo is still needed: a
+        // project that commits no Cargo.lock has one generated for the audit
+        let mut shell = shell(DEFAULT_TOOLCHAIN);
+        shell.packages.push("cargo-audit".to_string());
+        vec![Job::new(self.id(), self.name(), Stage::Security)
+            .with_shell(shell)
+            .with_timeout(10)
+            .with_steps(vec![
+                Step::checkout(),
+                install_toolchain(&[]),
+                Step::run("Run audit", "cargo audit"),
+            ])]
     }
 }
 
@@ -217,7 +252,7 @@ impl Rule for RustDoc {
             Job::new(self.id(), self.name(), Stage::Lint)
                 // docsrs cfg (e.g. doc_cfg annotations) needs a nightly
                 // toolchain
-                .with_image("rustlang/rust:nightly")
+                .with_shell(shell("nightly"))
                 .with_timeout(15)
                 .with_env("RUSTDOCFLAGS", "--cfg docsrs"),
             // Nightly artifacts don't mix with the shared stable rust-cache
@@ -226,12 +261,13 @@ impl Rule for RustDoc {
         )
         .with_steps(vec![
             Step::checkout(),
+            install_toolchain(&[]),
             Step::run("Build docs", "cargo doc --no-deps --all-features"),
         ])]
     }
 }
 
-/// Re-resolve the lockfile for the MSRV check, with the image's own (new)
+/// Re-resolve the lockfile for the MSRV check, with the job's own (stable)
 /// cargo.
 ///
 /// The MSRV toolchain's cargo resolves to the newest release of every
@@ -271,6 +307,7 @@ impl Rule for RustMsrv {
         let steps = match facts.rust.as_ref().and_then(|r| r.msrv.as_deref()) {
             Some(msrv) => vec![
                 Step::checkout(),
+                install_toolchain(&[]),
                 Step::run("Resolve MSRV-compatible dependencies", MSRV_LOCKFILE),
                 Step::run(
                     "Install MSRV toolchain",
@@ -281,6 +318,7 @@ impl Rule for RustMsrv {
             // Force-enabled without a rust-version fact: derive it in shell
             None => vec![
                 Step::checkout(),
+                install_toolchain(&[]),
                 Step::run(
                     "Check with MSRV",
                     format!(
@@ -294,7 +332,7 @@ impl Rule for RustMsrv {
         };
         vec![with_cargo_cache(
             Job::new(self.id(), self.name(), Stage::Lint)
-                .with_image(IMAGE)
+                .with_shell(shell(DEFAULT_TOOLCHAIN))
                 .with_timeout(15),
             "rust-msrv-cache",
             &["target/", CARGO_HOME_CACHE],
@@ -329,20 +367,19 @@ impl Rule for RustFeatureCombos {
     }
 
     fn jobs(&self, _facts: &ProjectFacts) -> Vec<Job> {
+        // cargo-hack comes built from nixpkgs
+        let mut shell = shell(DEFAULT_TOOLCHAIN);
+        shell.packages.push("cargo-hack".to_string());
         vec![with_cargo_cache(
             Job::new(self.id(), self.name(), Stage::Lint)
-                .with_image(IMAGE)
+                .with_shell(shell)
                 .with_timeout(30),
             "rust-cache",
             &["target/", CARGO_HOME_CACHE],
         )
         .with_steps(vec![
             Step::checkout(),
-            // Prebuilt binary; `cargo install` would compile for minutes
-            Step::run(
-                "Install cargo-hack",
-                "curl -fsSL https://github.com/taiki-e/cargo-hack/releases/latest/download/cargo-hack-x86_64-unknown-linux-gnu.tar.gz | tar xz -C /usr/local/bin",
-            ),
+            install_toolchain(&[]),
             Step::run("Check feature powerset", "cargo hack --feature-powerset check"),
         ])]
     }
@@ -376,13 +413,14 @@ impl Rule for RustMinimalVersions {
     fn jobs(&self, _facts: &ProjectFacts) -> Vec<Job> {
         vec![with_cargo_cache(
             Job::new(self.id(), self.name(), Stage::Test)
-                .with_image(IMAGE)
+                .with_shell(shell(DEFAULT_TOOLCHAIN))
                 .with_timeout(30),
             "rust-minimal-cache",
             &["target/", CARGO_HOME_CACHE],
         )
         .with_steps(vec![
             Step::checkout(),
+            install_toolchain(&[]),
             Step::run(
                 "Install nightly for -Zminimal-versions",
                 "rustup toolchain install nightly --profile minimal",
@@ -428,7 +466,7 @@ impl Rule for RustBuild {
     fn jobs(&self, _facts: &ProjectFacts) -> Vec<Job> {
         vec![with_cargo_cache(
             Job::new(self.id(), self.name(), Stage::Build)
-                .with_image(IMAGE)
+                .with_shell(shell(DEFAULT_TOOLCHAIN))
                 .with_timeout(30),
             // Release artifacts don't mix with the debug-profile rust-cache
             "rust-build-cache",
@@ -437,6 +475,7 @@ impl Rule for RustBuild {
         .with_artifacts(vec!["artifacts/".to_string()])
         .with_steps(vec![
             Step::checkout(),
+            install_toolchain(&[]),
             Step::run("Build", "cargo build --release"),
             // target/release is full of build intermediates; only the
             // top-level executables are the job's product
@@ -478,12 +517,13 @@ impl Rule for RustRelease {
 
     fn jobs(&self, _facts: &ProjectFacts) -> Vec<Job> {
         vec![Job::new(self.id(), self.name(), Stage::Deploy)
-            .with_image(IMAGE)
+            .with_shell(shell(DEFAULT_TOOLCHAIN))
             .with_timeout(15)
             .tags_only()
             .with_secrets(vec!["CARGO_REGISTRY_TOKEN".to_string()])
             .with_steps(vec![
                 Step::checkout(),
+                install_toolchain(&[]),
                 Step::run("Publish to crates.io", "cargo publish"),
             ])]
     }
@@ -492,6 +532,7 @@ impl Rule for RustRelease {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ir::CIBOX_IMAGE;
     use std::fs;
     use tempfile::tempdir;
 
@@ -531,24 +572,28 @@ mod tests {
         assert!(jobs[0]
             .env
             .contains(&("RUSTDOCFLAGS".to_string(), "--cfg docsrs".to_string())));
+        // The docsrs cfg turns on features only a nightly rustdoc accepts
+        assert_eq!(jobs[0].shell, Some(shell("nightly")));
     }
 
     #[test]
     fn test_versions_pin_or_matrix() {
-        // Empty = today's default image, no matrix
+        // Empty = the default toolchain, no matrix
         let jobs = RustTest::default().jobs(&ProjectFacts::default());
-        assert_eq!(jobs[0].image.as_deref(), Some("rust:latest"));
+        assert_eq!(jobs[0].image.as_deref(), Some(CIBOX_IMAGE));
+        assert_eq!(jobs[0].shell, Some(shell("stable")));
         assert_eq!(jobs[0].matrix, None);
 
-        // One version pins the image without a matrix
+        // One version swaps the shell's toolchain without a matrix
         let one = RustTest {
             versions: vec!["1.85".to_string()],
         };
         let jobs = one.jobs(&ProjectFacts::default());
-        assert_eq!(jobs[0].image.as_deref(), Some("rust:1.85"));
+        assert_eq!(jobs[0].image.as_deref(), Some(CIBOX_IMAGE));
+        assert_eq!(jobs[0].shell, Some(shell("1.85")));
         assert_eq!(jobs[0].matrix, None);
 
-        // Several versions become matrix entries with mapped images
+        // Several versions become matrix entries, each with its own shell
         let many = RustTest {
             versions: vec![
                 "stable".to_string(),
@@ -557,11 +602,25 @@ mod tests {
             ],
         };
         let jobs = many.jobs(&ProjectFacts::default());
-        assert_eq!(jobs[0].image, None);
+        assert_eq!(jobs[0].image.as_deref(), Some(CIBOX_IMAGE));
+        assert_eq!(jobs[0].shell, None);
         let entries = jobs[0].matrix.as_ref().unwrap();
-        assert_eq!(entries[0].image, "rust:latest");
-        assert_eq!(entries[1].image, "rustlang/rust:nightly");
-        assert_eq!(entries[2].image, "rust:1.85");
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].version, "stable");
+        assert_eq!(entries[0].shell, shell("stable"));
+        assert_eq!(entries[1].shell, shell("nightly"));
+        assert_eq!(entries[2].shell, shell("1.85"));
+        // Every leg runs the same step, which installs what its shell names
+        assert_eq!(jobs[0].steps[1], install_toolchain(&[]));
+    }
+
+    /// android-build runs its cargo-ndk pre-build on the rust image of the
+    /// toolchain it is given
+    #[test]
+    fn test_toolchain_image_maps_versions_to_official_images() {
+        assert_eq!(toolchain_image("stable"), "rust:latest");
+        assert_eq!(toolchain_image("nightly"), "rustlang/rust:nightly");
+        assert_eq!(toolchain_image("1.85"), "rust:1.85");
     }
 
     #[test]
@@ -644,16 +703,19 @@ mod tests {
 
     /// The MSRV's own cargo picks dependency releases that need a newer
     /// Rust, and can't read a v4 lockfile, so the lockfile is re-resolved
-    /// with the image's MSRV-aware cargo before the old toolchain sees it
+    /// with the job's own MSRV-aware stable cargo before the old toolchain
+    /// sees it
     #[test]
     fn test_msrv_resolves_dependencies_its_toolchain_can_build() {
         let with_msrv = facts(
             "[package]\nname = \"a\"\nversion = \"0.1.0\"\nrust-version = \"1.70\"\n",
         );
         let jobs = RustMsrv.jobs(&with_msrv);
+        assert_eq!(jobs[0].shell, Some(shell("stable")));
         assert_eq!(
             run_commands(&jobs[0]),
             [
+                "rustup set profile minimal && rustup default \"$CIBOX_RUST_TOOLCHAIN\"",
                 "CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo generate-lockfile",
                 "rustup toolchain install 1.70 --profile minimal",
                 "cargo +1.70 check",
@@ -665,11 +727,14 @@ mod tests {
     fn test_msrv_force_enabled_derives_version_in_shell() {
         let jobs = RustMsrv.jobs(&ProjectFacts::default());
         let commands = run_commands(&jobs[0]);
-        assert_eq!(commands.len(), 1, "{commands:?}");
-        assert!(commands[0].contains("rust-version") && commands[0].contains("$MSRV"));
+        // The job's own toolchain, then one command for the whole check
+        assert_eq!(commands.len(), 2, "{commands:?}");
+        assert_eq!(jobs[0].steps[1], install_toolchain(&[]));
+        let check = commands[1];
+        assert!(check.contains("rust-version") && check.contains("$MSRV"));
         // Re-resolved before the MSRV toolchain checks anything
-        let resolve = commands[0].find(MSRV_LOCKFILE).expect("no re-resolve");
-        assert!(resolve < commands[0].find("cargo \"+$MSRV\" check").unwrap());
+        let resolve = check.find(MSRV_LOCKFILE).expect("no re-resolve");
+        assert!(resolve < check.find("cargo \"+$MSRV\" check").unwrap());
     }
 
     #[test]
@@ -684,11 +749,20 @@ mod tests {
 
         // Force-enabled anyway, it falls back to reading the version in
         // shell, where it stays inside quotes
-        for step in RustMsrv.jobs(&hostile).remove(0).steps {
-            if let Step::Run { command, .. } = step {
-                assert!(!command.contains("curl"), "{command}");
-                assert!(command.contains("$MSRV"), "{command}");
-            }
+        let job = RustMsrv.jobs(&hostile).remove(0);
+        let commands = run_commands(&job);
+        for command in &commands {
+            assert!(!command.contains("curl"), "{command}");
+        }
+        // The job's own toolchain is the one command that names no MSRV
+        let (install, check) = commands.split_first().unwrap();
+        assert_eq!(
+            *install,
+            "rustup set profile minimal && rustup default \"$CIBOX_RUST_TOOLCHAIN\""
+        );
+        assert!(!check.is_empty());
+        for command in check {
+            assert!(command.contains("$MSRV"), "{command}");
         }
     }
 
@@ -800,9 +874,9 @@ mod tests {
         rules.iter().flat_map(|r| r.jobs(&facts)).collect()
     }
 
-    /// The cargo home is only worth caching if cargo writes there: the
-    /// official images keep CARGO_HOME at /usr/local/cargo, so without the
-    /// env the backends archive a directory that never exists.
+    /// The cargo home is only worth caching if cargo writes there: its
+    /// default is `~/.cargo`, so without the env the backends archive a
+    /// directory that never exists.
     #[test]
     fn test_cached_cargo_home_is_the_one_cargo_uses() {
         let jobs = all_rust_jobs();
@@ -864,8 +938,131 @@ mod tests {
     fn test_test_job_shape() {
         let jobs = RustTest::default().jobs(&ProjectFacts::default());
         assert_eq!(jobs[0].id, "rust-test");
-        assert_eq!(jobs[0].image.as_deref(), Some("rust:latest"));
+        assert_eq!(jobs[0].image.as_deref(), Some(CIBOX_IMAGE));
+        // rustup brings the toolchain the variable names; "stable" tracks
+        // the current release
+        assert_eq!(
+            jobs[0].shell,
+            Some(Shell::new(&["rustup", "pkg-config"]).with_env("CIBOX_RUST_TOOLCHAIN", "stable"))
+        );
+        assert_eq!(
+            jobs[0].steps,
+            [
+                Step::checkout(),
+                Step::run(
+                    "Install Rust",
+                    "rustup set profile minimal && rustup default \"$CIBOX_RUST_TOOLCHAIN\""
+                ),
+                Step::run("Run tests", "cargo test --all-features"),
+            ]
+        );
         assert!(jobs[0].cache.is_some());
         assert!(!jobs[0].tags_only);
+    }
+
+    /// The shell's rustup starts out with no toolchain at all, so every job
+    /// downloads the one its shell names before the first cargo command. The
+    /// minimal profile is rustc, cargo and the standard library: rustfmt and
+    /// clippy are components the jobs running them have to ask for.
+    ///
+    /// The toolchain becomes rustup's default and is never forced with
+    /// `RUSTUP_TOOLCHAIN`, which would override the rust-toolchain.toml of a
+    /// project that pins its own.
+    #[test]
+    fn test_every_job_installs_its_toolchain_before_running_cargo() {
+        let mut jobs = all_rust_jobs();
+        jobs.extend(RustBuild.jobs(&ProjectFacts::default()));
+        jobs.extend(
+            RustTest {
+                versions: vec!["1.85".to_string(), "nightly".to_string()],
+            }
+            .jobs(&ProjectFacts::default()),
+        );
+        assert_eq!(jobs.len(), 11);
+        for mut job in jobs {
+            let components = match job.id.as_str() {
+                "rust-fmt" => " && rustup component add rustfmt",
+                "rust-clippy" => " && rustup component add clippy",
+                _ => "",
+            };
+            assert_eq!(job.steps[0], Step::checkout(), "{}", job.id);
+            assert_eq!(
+                job.steps[1],
+                Step::run(
+                    "Install Rust",
+                    format!(
+                        "rustup set profile minimal && rustup default \"$CIBOX_RUST_TOOLCHAIN\"{components}"
+                    )
+                ),
+                "{}",
+                job.id
+            );
+            let commands = run_commands(&job);
+            assert!(
+                !commands[0].contains("cargo") && commands[1..].iter().any(|c| c.contains("cargo")),
+                "{}: {commands:?}",
+                job.id
+            );
+            assert!(
+                !commands.iter().any(|c| c.contains("RUSTUP_TOOLCHAIN")),
+                "{}: {commands:?}",
+                job.id
+            );
+
+            // The step installs nothing unless the shell names a toolchain
+            // and brings the rustup to download it with
+            let id = job.id.clone();
+            let mut shells = 0;
+            for shell in job.shells_mut() {
+                shells += 1;
+                assert!(shell.packages.iter().any(|p| p == "rustup"), "{id}");
+                assert!(
+                    shell.env.iter().any(|(k, v)| k == "CIBOX_RUST_TOOLCHAIN" && !v.is_empty()),
+                    "{id}"
+                );
+                assert!(!shell.env.iter().any(|(k, _)| k == "RUSTUP_TOOLCHAIN"), "{id}");
+            }
+            assert!(shells > 0, "{id}");
+        }
+    }
+
+    /// cargo-audit and cargo-hack are packages of the job's shell: no step
+    /// downloads or compiles them
+    #[test]
+    fn test_audit_and_feature_combos_take_their_tool_from_the_shell() {
+        let facts = ProjectFacts::default();
+        for (job, tool, command) in [
+            (RustAudit.jobs(&facts).remove(0), "cargo-audit", "cargo audit"),
+            (
+                RustFeatureCombos.jobs(&facts).remove(0),
+                "cargo-hack",
+                "cargo hack --feature-powerset check",
+            ),
+        ] {
+            assert_eq!(
+                job.shell,
+                Some(
+                    Shell::new(&["rustup", "pkg-config", tool])
+                        .with_env("CIBOX_RUST_TOOLCHAIN", "stable")
+                ),
+                "{}",
+                job.id
+            );
+            assert_eq!(
+                run_commands(&job),
+                [
+                    "rustup set profile minimal && rustup default \"$CIBOX_RUST_TOOLCHAIN\"",
+                    command
+                ],
+                "{}",
+                job.id
+            );
+        }
+
+        // The audit compiles nothing and keeps no installed binary in the
+        // cargo home, so it caches nothing and leaves CARGO_HOME alone
+        let audit = RustAudit.jobs(&facts).remove(0);
+        assert_eq!(audit.cache, None);
+        assert!(!audit.env.iter().any(|(key, _)| key == "CARGO_HOME"));
     }
 }

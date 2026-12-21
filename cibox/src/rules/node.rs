@@ -1,20 +1,19 @@
 use super::{with_versions, Rule};
 use crate::config::Platform;
 use crate::detection::{NodeFacts, NodePackageManager, ProjectFacts};
-use crate::ir::{Job, Stage, Step};
+use crate::ir::{Job, Shell, Stage, Step};
 
-/// The `node:N` images to choose from, oldest first
-const IMAGES: [(u64, &str); 6] = [
-    (16, "node:16"),
-    (18, "node:18"),
-    (20, "node:20"),
-    (22, "node:22"),
-    (24, "node:24"),
-    (26, "node:26"),
-];
+/// The Node.js lines to choose from and their nixpkgs attributes, oldest
+/// first: the long-term-support majors nixpkgs carries
+const PACKAGES: [(u64, &str); 3] = [(22, "nodejs_22"), (24, "nodejs_24"), (26, "nodejs_26")];
 /// The major used whenever the project doesn't rule it out
 const DEFAULT_MAJOR: u64 = 22;
-const BUN_IMAGE: &str = "oven/bun:1";
+const BUN_PACKAGE: &str = "bun";
+
+/// Where corepack puts the yarn and pnpm it manages. The Node.js of a dev
+/// shell lives in the read-only nix store, so `corepack enable` can't write
+/// its shims next to `node` the way it does in a node image.
+const COREPACK_DIR: &str = "$HOME/.cibox-corepack";
 
 /// Facts to build jobs from; force-enabled rules fall back to npm without a
 /// lockfile
@@ -22,41 +21,54 @@ fn node(facts: &ProjectFacts) -> NodeFacts {
     facts.node.clone().unwrap_or_default()
 }
 
-/// The image the node jobs run on when no versions are configured
-pub(crate) fn default_image(facts: &ProjectFacts) -> &'static str {
-    image(&node(facts))
+/// The nixpkgs attribute of the runtime the node jobs use when no versions
+/// are configured
+pub(crate) fn default_package(facts: &ProjectFacts) -> &'static str {
+    package(&node(facts))
 }
 
-/// The image for a project's jobs.
+/// The dev shell of a node job running on `package`. A yarn or pnpm project
+/// also gets the directory [`enable_corepack`] fills on its PATH.
+fn shell(n: &NodeFacts, package: &str) -> Shell {
+    let shell = Shell::new(&[package]);
+    match n.package_manager {
+        NodePackageManager::Yarn | NodePackageManager::Pnpm => {
+            shell.with_hook(format!("export PATH=\"{COREPACK_DIR}/bin:$PATH\""))
+        }
+        NodePackageManager::Npm | NodePackageManager::Bun => shell,
+    }
+}
+
+/// The nixpkgs attribute of the runtime for a project's jobs.
 ///
 /// pnpm and Yarn Classic refuse to install a project whose own
 /// `engines.node` excludes the running Node (npm only warns, unless
 /// `engine-strict` is set), so a fixed default fails every job's install step
-/// for a project pinned to an older line (`"engines": {"node": "20.x"}`) or
-/// needing a newer one (`>=24`). The default stands whenever the project
+/// for a project that needs a newer line (`"engines": {"node": ">=24"}`) or
+/// names one exactly (`26.x`). The default stands whenever the project
 /// allows it; otherwise the nearest major it does allow is used, the newer on
-/// a tie. A range this can't read, or one no image satisfies, keeps the
-/// default — the package manager will report it more clearly than a guess
-/// would.
-fn image(n: &NodeFacts) -> &'static str {
+/// a tie. A range this can't read, or one no listed major satisfies, keeps
+/// the default — the package manager will report it more clearly than a
+/// guess would.
+fn package(n: &NodeFacts) -> &'static str {
     if n.package_manager == NodePackageManager::Bun {
-        return BUN_IMAGE;
+        return BUN_PACKAGE;
     }
     let default = || {
-        IMAGES
+        PACKAGES
             .iter()
             .find(|(major, _)| *major == DEFAULT_MAJOR)
-            .map(|(_, image)| *image)
-            .expect("the default major has an image")
+            .map(|(_, package)| *package)
+            .expect("the default major has a package")
     };
     let Some(range) = n.engines_node.as_deref() else {
         return default();
     };
-    let mut nearest = IMAGES.to_vec();
+    let mut nearest = PACKAGES.to_vec();
     nearest.sort_by_key(|&(major, _)| (major.abs_diff(DEFAULT_MAJOR), std::cmp::Reverse(major)));
     nearest
         .into_iter()
-        .map(|(major, image)| allows(range, major).map(|ok| ok.then_some(image)))
+        .map(|(major, package)| allows(range, major).map(|ok| ok.then_some(package)))
         .collect::<Option<Vec<_>>>()
         .and_then(|admitted| admitted.into_iter().flatten().next())
         .unwrap_or_else(default)
@@ -72,7 +84,7 @@ type Bound = (Version, bool);
 
 /// Whether the node-semver range `range` admits some release of Node
 /// `major`, or `None` when it can't be read (pre-release tags, build
-/// metadata, anything that isn't a comparator). The `node:N` tag follows the
+/// metadata, anything that isn't a comparator). `nodejs_N` follows the
 /// major's releases, so it stands for the whole `N.x` line.
 fn allows(range: &str, major: u64) -> Option<bool> {
     let mut admitted = false;
@@ -202,14 +214,20 @@ fn desugar(op: &str, p: &[u64]) -> Option<Vec<(&'static str, Version)>> {
 
 /// Put the project's yarn or pnpm on the PATH through corepack.
 ///
-/// Node stopped distributing corepack with 25, so the `node:26` image has
-/// neither it nor the yarn the older images ship. Installed only where it's
-/// missing, so the images up to `node:24` keep the corepack they come with
-/// — a `versions` matrix can span both.
+/// Node stopped distributing corepack with 25, so `nodejs_26` doesn't have
+/// it. It is installed only where it's missing, so the lines up to 24 keep
+/// the corepack they come with — a `versions` matrix can span both. Both
+/// the install and the shims go to [`COREPACK_DIR`], which the job's shell
+/// has on its PATH. The shims then run on the job's own node, which is the
+/// one the package manager checks `engines.node` against.
 fn enable_corepack() -> Step {
     Step::run(
         "Enable corepack",
-        "command -v corepack >/dev/null || npm install -g corepack; corepack enable",
+        format!(
+            "mkdir -p \"{COREPACK_DIR}/bin\" && \
+             {{ command -v corepack >/dev/null || npm install --global --prefix \"{COREPACK_DIR}\" corepack; }} && \
+             corepack enable --install-directory \"{COREPACK_DIR}/bin\""
+        ),
     )
 }
 
@@ -304,11 +322,11 @@ fn dependency_cache(n: &NodeFacts) -> (Vec<(&'static str, &'static str)>, &'stat
     }
 }
 
-/// Base job with the per-manager image and the dependency cache
+/// Base job with the per-manager shell and the dependency cache
 fn base_job(id: &str, name: &str, stage: Stage, timeout: u32, n: &NodeFacts) -> Job {
     let (cache_env, cache_path) = dependency_cache(n);
     let mut job = Job::new(id, name, stage)
-        .with_image(image(n))
+        .with_shell(shell(n, package(n)))
         .with_timeout(timeout)
         .with_cache("node-cache", vec![cache_path.to_string()]);
     for (key, value) in cache_env {
@@ -327,8 +345,8 @@ fn steps_with_install(n: &NodeFacts, final_step: Step) -> Vec<Step> {
 /// Run the package.json test script
 #[derive(Default)]
 pub struct NodeTest {
-    /// Toolchain versions to matrix over; empty = the default pinned image.
-    /// Ignored for bun projects, whose toolchain comes with the bun image.
+    /// Toolchain versions to matrix over; empty = the default runtime.
+    /// Ignored for bun projects, which don't run on node.
     pub versions: Vec<String>,
 }
 
@@ -354,12 +372,17 @@ impl Rule for NodeTest {
         let job = base_job(self.id(), self.name(), Stage::Test, 30, &n).with_steps(
             steps_with_install(&n, Step::run("Run tests", run_script(&n, "test"))),
         );
-        // The bun toolchain comes with the bun image, so the knob can't apply
+        // A bun project doesn't run on node, so the knob can't apply
         let versions: &[String] = match n.package_manager {
             NodePackageManager::Bun => &[],
             _ => &self.versions,
         };
-        vec![with_versions(job, versions, |v| format!("node:{v}"))]
+        // A version that names no nixpkgs attribute was rejected by
+        // `parse_config`; one that still gets here falls back to the default
+        vec![with_versions(job, versions, |v| {
+            let configured = crate::config::nix::node_package(v);
+            shell(&n, configured.as_deref().unwrap_or(package(&n)))
+        })]
     }
 }
 
@@ -496,6 +519,7 @@ impl Rule for NodeFmt {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ir::CIBOX_IMAGE;
     use std::fs;
     use tempfile::tempdir;
 
@@ -614,7 +638,8 @@ mod tests {
     fn test_npm_without_lockfile_uses_npm_install() {
         let jobs = NodeTest::default().jobs(&ProjectFacts::default());
         assert_eq!(jobs[0].id, "node-test");
-        assert_eq!(jobs[0].image.as_deref(), Some("node:22"));
+        assert_eq!(jobs[0].image.as_deref(), Some(CIBOX_IMAGE));
+        assert_eq!(jobs[0].shell, Some(Shell::new(&["nodejs_22"])));
         assert!(jobs[0].steps.iter().any(|s| matches!(
             s,
             Step::Run { command, .. } if command == "npm install"
@@ -660,13 +685,14 @@ mod tests {
     }
 
     #[test]
-    fn test_bun_switches_image() {
+    fn test_bun_switches_package() {
         let facts = facts_with(&[
             ("package.json", r#"{"scripts": {"test": "bun test"}}"#),
             ("bun.lockb", ""),
         ]);
         let jobs = NodeTest::default().jobs(&facts);
-        assert_eq!(jobs[0].image.as_deref(), Some("oven/bun:1"));
+        assert_eq!(jobs[0].image.as_deref(), Some(CIBOX_IMAGE));
+        assert_eq!(jobs[0].shell, Some(Shell::new(&["bun"])));
         assert!(jobs[0].steps.iter().any(|s| matches!(
             s,
             Step::Run { command, .. } if command == "bun install --frozen-lockfile"
@@ -676,35 +702,76 @@ mod tests {
     #[test]
     fn test_versions_pin_or_matrix() {
         let one = NodeTest {
-            versions: vec!["20".to_string()],
+            versions: vec!["24".to_string()],
         };
         let jobs = one.jobs(&ProjectFacts::default());
-        assert_eq!(jobs[0].image.as_deref(), Some("node:20"));
+        assert_eq!(jobs[0].image.as_deref(), Some(CIBOX_IMAGE));
+        assert_eq!(jobs[0].shell, Some(Shell::new(&["nodejs_24"])));
         assert_eq!(jobs[0].matrix, None);
 
         let two = NodeTest {
-            versions: vec!["20".to_string(), "22".to_string()],
+            versions: vec!["22".to_string(), "24".to_string()],
         };
         let jobs = two.jobs(&ProjectFacts::default());
-        assert_eq!(jobs[0].image, None);
+        assert_eq!(jobs[0].image.as_deref(), Some(CIBOX_IMAGE));
+        assert_eq!(jobs[0].shell, None);
         let entries = jobs[0].matrix.as_ref().unwrap();
-        assert_eq!(entries[0].image, "node:20");
-        assert_eq!(entries[1].image, "node:22");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].version, "22");
+        assert_eq!(entries[0].shell, Shell::new(&["nodejs_22"]));
+        assert_eq!(entries[1].version, "24");
+        assert_eq!(entries[1].shell, Shell::new(&["nodejs_24"]));
     }
 
-    fn image_for(engines: &str) -> &'static str {
+    /// `versions` end up as identifiers in the shell's nix expression. One
+    /// that names no nixpkgs attribute is rejected by `parse_config`; if it
+    /// reaches the rule anyway it gets the project's own package, not an
+    /// attribute made up from the text.
+    #[test]
+    fn test_versions_naming_no_package_fall_back_to_the_default() {
+        let facts = facts_with(&[
+            ("package.json", r#"{"engines": {"node": ">=24"}}"#),
+            ("package-lock.json", "{}"),
+        ]);
+        assert_eq!(default_package(&facts), "nodejs_24");
+        for version in ["lts", "22.1"] {
+            let rule = NodeTest {
+                versions: vec![version.to_string()],
+            };
+            let jobs = rule.jobs(&facts);
+            assert_eq!(
+                jobs[0].shell,
+                Some(Shell::new(&["nodejs_24"])),
+                "{version}"
+            );
+            assert_eq!(jobs[0].matrix, None, "{version}");
+        }
+
+        // In a matrix only that leg falls back
+        let rule = NodeTest {
+            versions: vec!["lts".to_string(), "26".to_string()],
+        };
+        let jobs = rule.jobs(&facts);
+        let entries = jobs[0].matrix.as_ref().unwrap();
+        assert_eq!(entries[0].version, "lts");
+        assert_eq!(entries[0].shell, Shell::new(&["nodejs_24"]));
+        assert_eq!(entries[1].version, "26");
+        assert_eq!(entries[1].shell, Shell::new(&["nodejs_26"]));
+    }
+
+    fn package_for(engines: &str) -> &'static str {
         let manifest = serde_json::json!({"engines": {"node": engines}}).to_string();
-        default_image(&facts_with(&[
+        default_package(&facts_with(&[
             ("package.json", &manifest),
             ("pnpm-lock.yaml", ""),
         ]))
     }
 
     /// pnpm and Yarn Classic refuse to install a project whose own
-    /// `engines.node` excludes the running Node, so the image has to be one
-    /// the project admits
+    /// `engines.node` excludes the running Node, so the package has to be
+    /// one the project admits
     #[test]
-    fn test_image_follows_engines_node() {
+    fn test_package_follows_engines_node() {
         // The default stands whenever it's allowed
         for range in [
             ">=18",
@@ -719,35 +786,31 @@ mod tests {
             "^18 || ^20 || ^22 || ^24",
             "*",
             ">=16.14.0 <=22",
+            "<24",
         ] {
-            assert_eq!(image_for(range), "node:22", "{range}");
+            assert_eq!(package_for(range), "nodejs_22", "{range}");
         }
-        // Pinned to an older line: the newest one it allows
-        assert_eq!(image_for("20.x"), "node:20");
-        assert_eq!(image_for("^18"), "node:18");
-        assert_eq!(image_for(">=18 <21"), "node:20");
-        assert_eq!(image_for("<22"), "node:20");
-        assert_eq!(image_for("<=20"), "node:20");
-        assert_eq!(image_for("16 - 20.5"), "node:20");
-        assert_eq!(image_for("~16.20.2"), "node:16");
-        assert_eq!(image_for("^16 || ^18"), "node:18");
         // Needs a newer one: the oldest it allows
-        assert_eq!(image_for(">=24"), "node:24");
-        assert_eq!(image_for(">22"), "node:24");
-        // Beyond node:24, including the odd line no image is kept for
-        assert_eq!(image_for(">=25"), "node:26");
-        assert_eq!(image_for("^26"), "node:26");
-        assert_eq!(image_for(">24"), "node:26");
+        assert_eq!(package_for(">=24"), "nodejs_24");
+        assert_eq!(package_for(">22"), "nodejs_24");
+        assert_eq!(package_for("24.x"), "nodejs_24");
+        assert_eq!(package_for("^24 || ^26"), "nodejs_24");
+        // Beyond 24, including the odd line no package is listed for
+        assert_eq!(package_for(">=25"), "nodejs_26");
+        assert_eq!(package_for("^26"), "nodejs_26");
+        assert_eq!(package_for(">24"), "nodejs_26");
         // `>22.0.0` still admits later 22.x releases
-        assert_eq!(image_for(">22.0.0"), "node:22");
-        // Equidistant from the default: the newer one
-        assert_eq!(image_for("^20 || ^24"), "node:24");
+        assert_eq!(package_for(">22.0.0"), "nodejs_22");
+        // A union is satisfied by any one side, so a side naming a line
+        // that isn't listed takes nothing away from the other
+        assert_eq!(package_for("^20 || ^24"), "nodejs_24");
+        assert_eq!(package_for("^16 || ^18 || 26.x"), "nodejs_26");
     }
 
     /// Anything unreadable or unsatisfiable keeps the default rather than
     /// guessing; the package manager then names the real problem
     #[test]
-    fn test_image_falls_back_to_default() {
+    fn test_package_falls_back_to_default() {
         for range in [
             ">=22.0.0-rc.1",
             "latest",
@@ -757,33 +820,55 @@ mod tests {
             ">=22 <20",
             "22.0.0 - ",
         ] {
-            assert_eq!(image_for(range), "node:22", "{range:?}");
+            assert_eq!(package_for(range), "nodejs_22", "{range:?}");
         }
-        assert_eq!(default_image(&ProjectFacts::default()), "node:22");
+        // Pinned to a line older than the oldest one listed: none of the
+        // packages satisfies it
+        for range in [
+            "20.x",
+            "^18",
+            ">=18 <21",
+            "<22",
+            "<=20",
+            "16 - 20.5",
+            "~16.20.2",
+            "^16 || ^18",
+        ] {
+            assert_eq!(package_for(range), "nodejs_22", "{range:?}");
+        }
+        assert_eq!(default_package(&ProjectFacts::default()), "nodejs_22");
     }
 
-    /// Every node job runs on the admitted image, and bun keeps its own
+    /// Every node job runs on the admitted package, and bun keeps its own
     #[test]
-    fn test_jobs_use_the_admitted_image() {
+    fn test_jobs_use_the_admitted_package() {
         let facts = facts_with(&[
             (
                 "package.json",
-                r#"{"engines": {"node": "20.x"}, "scripts": {"test": "jest"}}"#,
+                r#"{"engines": {"node": "24.x"}, "scripts": {"test": "jest"}}"#,
             ),
             ("yarn.lock", "# yarn lockfile v1\n"),
         ]);
         let rules: [&dyn Rule; 4] = [&NodeTest::default(), &NodeLint, &NodeTypecheck, &NodeFmt];
         for rule in rules {
             for job in rule.jobs(&facts) {
-                assert_eq!(job.image.as_deref(), Some("node:20"), "{}", job.id);
+                assert_eq!(job.image.as_deref(), Some(CIBOX_IMAGE), "{}", job.id);
+                let shell = job.shell.as_ref().unwrap();
+                assert_eq!(shell.packages, ["nodejs_24"], "{}", job.id);
             }
         }
 
         let facts = facts_with(&[
-            ("package.json", r#"{"engines": {"node": "20.x"}}"#),
+            ("package.json", r#"{"engines": {"node": "24.x"}}"#),
             ("bun.lock", ""),
         ]);
-        assert_eq!(default_image(&facts), "oven/bun:1");
+        assert_eq!(default_package(&facts), "bun");
+        for rule in rules {
+            for job in rule.jobs(&facts) {
+                assert_eq!(job.image.as_deref(), Some(CIBOX_IMAGE), "{}", job.id);
+                assert_eq!(job.shell, Some(Shell::new(&["bun"])), "{}", job.id);
+            }
+        }
     }
 
     #[test]
@@ -793,10 +878,11 @@ mod tests {
             ("bun.lockb", ""),
         ]);
         let rule = NodeTest {
-            versions: vec!["20".to_string(), "22".to_string()],
+            versions: vec!["22".to_string(), "24".to_string()],
         };
         let jobs = rule.jobs(&facts);
-        assert_eq!(jobs[0].image.as_deref(), Some("oven/bun:1"));
+        assert_eq!(jobs[0].image.as_deref(), Some(CIBOX_IMAGE));
+        assert_eq!(jobs[0].shell, Some(Shell::new(&["bun"])));
         assert_eq!(jobs[0].matrix, None);
     }
 
@@ -993,7 +1079,9 @@ mod tests {
     }
 
     /// pnpm and yarn come from corepack, which Node stopped shipping with 25:
-    /// the step installs it where the image lacks it before enabling it
+    /// the step installs it where the job's node has none before enabling
+    /// it. Neither can be written next to a node in the nix store, so both
+    /// go to a directory under $HOME.
     #[test]
     fn test_pnpm_and_yarn_enable_corepack() {
         for lockfile in ["pnpm-lock.yaml", "yarn.lock"] {
@@ -1009,7 +1097,10 @@ mod tests {
                 .collect();
             assert_eq!(
                 commands[0],
-                "command -v corepack >/dev/null || npm install -g corepack; corepack enable",
+                "mkdir -p \"$HOME/.cibox-corepack/bin\" && \
+                 { command -v corepack >/dev/null || \
+                 npm install --global --prefix \"$HOME/.cibox-corepack\" corepack; } && \
+                 corepack enable --install-directory \"$HOME/.cibox-corepack/bin\"",
                 "{lockfile}"
             );
         }
@@ -1019,6 +1110,95 @@ mod tests {
             s,
             Step::Run { command, .. } if command.contains("corepack")
         )));
+    }
+
+    /// The directory the corepack step fills is only of use on the PATH, and
+    /// the shell hook is what puts it there for the steps that follow. The
+    /// two have to name the same place: npm puts the programs of a
+    /// `--prefix` install in its `bin`, which is also where the shims go.
+    #[test]
+    fn test_corepack_directory_is_on_the_path_of_yarn_and_pnpm_jobs() {
+        let rules: [&dyn Rule; 4] = [&NodeTest::default(), &NodeLint, &NodeTypecheck, &NodeFmt];
+        for lockfile in ["pnpm-lock.yaml", "yarn.lock"] {
+            let facts = facts_with(&[("package.json", "{}"), (lockfile, "")]);
+            for rule in rules {
+                let job = &rule.jobs(&facts)[0];
+                let hook = job.shell.as_ref().unwrap().hook.as_deref();
+                assert_eq!(
+                    hook,
+                    Some("export PATH=\"$HOME/.cibox-corepack/bin:$PATH\""),
+                    "{lockfile}: {}",
+                    job.id
+                );
+                let bin = hook
+                    .and_then(|hook| hook.strip_prefix("export PATH=\""))
+                    .and_then(|hook| hook.strip_suffix(":$PATH\""))
+                    .unwrap();
+                let prefix = bin.strip_suffix("/bin").unwrap();
+                let enable = job
+                    .steps
+                    .iter()
+                    .find_map(|s| match s {
+                        Step::Run { name, command } if name == "Enable corepack" => {
+                            Some(command.as_str())
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                assert!(
+                    enable.contains(&format!(
+                        "npm install --global --prefix \"{prefix}\" corepack"
+                    )),
+                    "{lockfile}: {enable}"
+                );
+                assert!(
+                    enable.ends_with(&format!("corepack enable --install-directory \"{bin}\"")),
+                    "{lockfile}: {enable}"
+                );
+            }
+
+            // A configured version swaps the node and keeps the hook
+            let rule = NodeTest {
+                versions: vec!["24".to_string()],
+            };
+            let pinned = rule.jobs(&facts)[0].shell.clone().unwrap();
+            assert_eq!(pinned.packages, ["nodejs_24"], "{lockfile}");
+            let rule = NodeTest {
+                versions: vec!["22".to_string(), "lts".to_string()],
+            };
+            let legs = rule.jobs(&facts)[0].matrix.clone().unwrap();
+            for shell in legs.iter().map(|leg| &leg.shell).chain([&pinned]) {
+                assert_eq!(
+                    shell.hook.as_deref(),
+                    Some("export PATH=\"$HOME/.cibox-corepack/bin:$PATH\""),
+                    "{lockfile}: {:?}",
+                    shell.packages
+                );
+            }
+        }
+
+        // npm comes with node and bun is its own package manager: nothing
+        // to enable, and nothing to add to the PATH
+        for lockfile in ["package-lock.json", "bun.lockb"] {
+            let facts = facts_with(&[("package.json", "{}"), (lockfile, "")]);
+            for rule in rules {
+                let job = &rule.jobs(&facts)[0];
+                assert_eq!(
+                    job.shell.as_ref().unwrap().hook,
+                    None,
+                    "{lockfile}: {}",
+                    job.id
+                );
+                assert!(
+                    !job.steps.iter().any(|s| matches!(
+                        s,
+                        Step::Run { command, .. } if command.contains("corepack")
+                    )),
+                    "{lockfile}: {}",
+                    job.id
+                );
+            }
+        }
     }
 
     #[test]
