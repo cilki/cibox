@@ -55,6 +55,24 @@ pub fn is_valid_reference(reference: &str) -> bool {
     path.split('/').all(is_valid_path_component)
 }
 
+/// Whether `reference` names an image a job can run in: a reference as
+/// [`is_valid_reference`] takes it, optionally pinned to a digest
+/// (`@sha256:` and 64 lowercase hex digits). A digest is no build target, but
+/// it is how a job image is pinned against a tag that moves, and every
+/// platform pulls by one.
+pub fn is_valid_pull_reference(reference: &str) -> bool {
+    match reference.split_once('@') {
+        Some((name, digest)) => is_valid_reference(name) && is_valid_digest(digest),
+        None => is_valid_reference(reference),
+    }
+}
+
+fn is_valid_digest(digest: &str) -> bool {
+    digest.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
 /// The valid reference closest to `raw`: `raw` itself when it already is
 /// one, otherwise a sanitized form — lowercased, with everything a reference
 /// cannot hold replaced by `-` and the leftovers trimmed. Falls back to
@@ -262,6 +280,33 @@ mod tests {
         ] {
             assert!(!is_valid_reference(reference), "{reference}");
         }
+    }
+
+    #[test]
+    fn test_pull_references_may_be_pinned_to_a_digest() {
+        let digest = format!("sha256:{}", "0123456789abcdef".repeat(4));
+        for reference in [
+            "cilki/cibox:1".to_string(),
+            format!("cilki/cibox@{digest}"),
+            format!("cilki/cibox:1@{digest}"),
+            format!("registry.example.com:5000/mirror/cibox:1@{digest}"),
+        ] {
+            assert!(is_valid_pull_reference(&reference), "{reference}");
+        }
+        for reference in [
+            "cilki/cibox@".to_string(),
+            "cilki/cibox@sha256:ab".to_string(),
+            format!("cilki/cibox@{}", digest.to_uppercase()),
+            format!("cilki/cibox@md5:{}", "0".repeat(64)),
+            format!("cilki/cibox@{digest}@{digest}"),
+            format!("@{digest}"),
+            format!("Not An Image@{digest}"),
+            format!("cilki/cibox@{digest}; id"),
+        ] {
+            assert!(!is_valid_pull_reference(&reference), "{reference}");
+        }
+        // Still no build target
+        assert!(!is_valid_reference(&format!("cilki/cibox@{digest}")));
     }
 
     #[test]

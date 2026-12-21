@@ -338,7 +338,7 @@ pub fn resolve(facts: &ProjectFacts, config: &CiboxConfig) -> Vec<ResolvedRule> 
         .nix
         .image
         .clone()
-        .filter(|image| crate::config::image::is_valid_reference(image));
+        .filter(|image| crate::config::image::is_valid_pull_reference(image));
 
     rules
         .into_iter()
@@ -442,17 +442,14 @@ mod tests {
             "pkg-config".to_string(),
         ]);
         config.nix.shell = Some("import ./shell.nix { }".to_string());
-        config.nix.image = Some("registry.example.com/mirror/cibox:1".to_string());
+        // Pinned to a digest, as a mirror would be
+        let image = format!("registry.example.com/mirror/cibox:1@sha256:{}", "ab".repeat(32));
+        config.nix.image = Some(image.clone());
 
         let mut jobs = all_jobs(&facts, &config);
         let mut shells = 0;
         for job in jobs.iter_mut().filter(|job| job.uses_shell()) {
-            assert_eq!(
-                job.image.as_deref(),
-                Some("registry.example.com/mirror/cibox:1"),
-                "{}",
-                job.id
-            );
+            assert_eq!(job.image.as_deref(), Some(image.as_str()), "{}", job.id);
             let id = job.id.clone();
             for shell in job.shells_mut() {
                 shells += 1;

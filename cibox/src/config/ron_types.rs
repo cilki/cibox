@@ -158,7 +158,7 @@ pub struct NixConfig {
     pub shell: Option<String>,
     /// The image the jobs run in, in place of the published cibox image:
     /// a mirror, or a build of your own from the `image/` directory of the
-    /// cibox repository.
+    /// cibox repository. A digest pins it: "cilki/cibox:1@sha256:...".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
 }
@@ -531,7 +531,15 @@ fn validate_nix(config: &CiboxConfig) -> Result<()> {
             );
         }
     }
-    validate_image_name("nix", "image", config.nix.image.as_deref())
+    match config.nix.image.as_deref() {
+        Some(image) if !crate::config::image::is_valid_pull_reference(image) => anyhow::bail!(
+            "nix.image {image:?} is not a valid docker image reference. Repository \
+             names are lowercase alphanumerics separated by `.`, `-` or `_`, \
+             optionally prefixed with a registry host and followed by a `:tag`, \
+             an `@sha256:` digest, or both, e.g. \"ghcr.io/owner/cibox:1\"."
+        ),
+        _ => Ok(()),
+    }
 }
 
 /// Image names are interpolated into `docker build -t <image> .` in the
@@ -980,6 +988,11 @@ mod tests {
         let ron_str = serialize_config(&config).unwrap();
         assert_eq!(parse_config(&ron_str).unwrap(), config);
         assert!(!serialize_config(&CiboxConfig::default()).unwrap().contains("nix"));
+
+        // The job image can be pinned to a digest
+        let pinned = format!("cilki/cibox:1@sha256:{}", "0123456789abcdef".repeat(4));
+        let config = parse_config(&format!("(nix: (image: {pinned:?}))")).unwrap();
+        assert_eq!(config.nix.image.as_deref(), Some(pinned.as_str()));
     }
 
     #[test]
@@ -992,6 +1005,7 @@ mod tests {
             // GitHub would evaluate the expression and paste the secret in
             (r#"(nix: (shell: "mkShell { X = ''${{ secrets.TOKEN }}''; }"))"#, "nix.shell"),
             (r#"(nix: (image: "Not An Image"))"#, "nix.image"),
+            (r#"(nix: (image: "cilki/cibox@sha256:abc"))"#, "nix.image"),
         ] {
             let err = parse_config(ron).unwrap_err().to_string();
             assert!(err.contains(field), "{ron}: {err}");

@@ -259,7 +259,10 @@ its job didn't name. `shell` is a dev shell of the project's own, as a nix expre
 that every job builds on (`inputsFrom`): its packages and shell hook are
 taken over, and the job's tools are added on top. Variables set as plain
 attributes of that shell are not taken over. `image` replaces the cibox image
-with a mirror or a build of one's own. `cibox validate` rejects a package
+with a mirror or a build of one's own, and may pin it to a digest
+(`cilki/cibox:1@sha256:<64 hex digits>`), which every platform pulls by.
+Unlike the docker rules' `image_name`, which is a build target, it is never
+passed to `docker build -t`. `cibox validate` rejects a package
 that isn't a dotted nix identifier and a shell containing `${{`, which GitHub
 and Gitea would evaluate as a workflow expression.
 
