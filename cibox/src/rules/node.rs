@@ -2,6 +2,7 @@ use super::{with_versions, Rule};
 use crate::config::Platform;
 use crate::detection::{NodeFacts, NodePackageManager, ProjectFacts};
 use crate::ir::{Job, Shell, Stage, Step};
+use nodejs_semver::Range;
 
 /// The Node.js lines to choose from and their nixpkgs attributes, oldest
 /// first: the long-term-support majors nixpkgs carries
@@ -74,142 +75,13 @@ fn package(n: &NodeFacts) -> &'static str {
         .unwrap_or_else(default)
 }
 
-type Version = [u64; 3];
-
-/// One side of an interval: the version, and a flag ordered so that the
-/// tighter of two bounds at the same version compares as the narrower one —
-/// "excluded" for a lower bound (taken with `max`), "included" for an upper
-/// bound (taken with `min`)
-type Bound = (Version, bool);
-
 /// Whether the node-semver range `range` admits some release of Node
-/// `major`, or `None` when it can't be read (pre-release tags, build
-/// metadata, anything that isn't a comparator). `nodejs_N` follows the
-/// major's releases, so it stands for the whole `N.x` line.
+/// `major`, or `None` when it can't be read. `nodejs_N` follows the major's
+/// releases, so it stands for the whole `N.x` line.
 fn allows(range: &str, major: u64) -> Option<bool> {
-    let mut admitted = false;
-    for set in range.split("||") {
-        admitted |= set_allows(set, major)?;
-    }
-    Some(admitted)
-}
-
-/// One `||`-separated comparator set: every comparator in it must hold
-fn set_allows(set: &str, major: u64) -> Option<bool> {
-    // The line's own bounds, narrowed by each comparator in turn
-    let mut lo: Bound = ([major, 0, 0], false);
-    let mut hi: Bound = ([major + 1, 0, 0], false);
-
-    // `>= 18` is as valid as `>=18`: glue a bare operator to its version
-    let mut tokens: Vec<String> = Vec::new();
-    let mut pending = String::new();
-    for token in set.split_whitespace() {
-        if token != "-" && token.chars().all(|c| "<>=~^".contains(c)) {
-            pending.push_str(token);
-        } else {
-            tokens.push(std::mem::take(&mut pending) + token);
-        }
-    }
-    if !pending.is_empty() {
-        return None;
-    }
-
-    let mut constraints = Vec::new();
-    let mut i = 0;
-    while i < tokens.len() {
-        // Hyphen range `A - B`: `>=A` and `<=B`
-        if tokens.get(i + 1).is_some_and(|t| t == "-") {
-            let from = partial(tokens[i].as_str())?;
-            let to = partial(tokens.get(i + 2)?)?;
-            constraints.extend(desugar(">=", &from)?);
-            constraints.extend(desugar("<=", &to)?);
-            i += 3;
-            continue;
-        }
-        let token = tokens[i].as_str();
-        let op = [">=", "<=", "~>", ">", "<", "~", "^", "="]
-            .into_iter()
-            .find(|op| token.starts_with(op))
-            .unwrap_or("");
-        constraints.extend(desugar(op, &partial(&token[op.len()..])?)?);
-        i += 1;
-    }
-
-    for (op, v) in constraints {
-        match op {
-            ">=" => lo = lo.max((v, false)),
-            ">" => lo = lo.max((v, true)),
-            "<=" => hi = hi.min((v, true)),
-            "<" => hi = hi.min((v, false)),
-            _ => unreachable!("desugar only emits these four"),
-        }
-    }
-    Some(lo.0 < hi.0 || (lo.0 == hi.0 && !lo.1 && hi.1))
-}
-
-/// A possibly partial version (`18`, `18.2`, `v18.2.1`, `18.x`), as the
-/// components given before any wildcard
-fn partial(version: &str) -> Option<Vec<u64>> {
-    let version = version.strip_prefix('v').unwrap_or(version);
-    let mut parts = Vec::new();
-    if version.is_empty() {
-        return Some(parts);
-    }
-    let mut wildcard = false;
-    for part in version.split('.') {
-        if matches!(part, "x" | "X" | "*") {
-            wildcard = true;
-        } else if wildcard {
-            return None;
-        } else {
-            parts.push(part.parse().ok()?);
-        }
-    }
-    (parts.len() <= 3 && version.split('.').count() <= 3).then_some(parts)
-}
-
-/// node-semver's desugaring of `op` applied to a partial version, as plain
-/// `>=`/`>`/`<=`/`<` comparators on full versions
-fn desugar(op: &str, p: &[u64]) -> Option<Vec<(&'static str, Version)>> {
-    let fill = [
-        p.first().copied().unwrap_or(0),
-        p.get(1).copied().unwrap_or(0),
-        p.get(2).copied().unwrap_or(0),
-    ];
-    // The first version past everything `p` matches: `18` -> 19.0.0
-    let bump = || match p.len() {
-        1 => [p[0] + 1, 0, 0],
-        2 => [p[0], p[1] + 1, 0],
-        _ => [p[0], p[1], p[2] + 1],
-    };
-    Some(match (op, p.len()) {
-        // `*`, `>=*`, `<=*`, `~*`, `^*`: anything
-        ("" | "=" | ">=" | "<=" | "~" | "~>" | "^", 0) => vec![],
-        // `>*` and `<*` match nothing; leave such a range unread
-        (">" | "<", 0) => return None,
-        ("" | "=", 3) => vec![(">=", fill), ("<=", fill)],
-        ("" | "=", _) => vec![(">=", fill), ("<", bump())],
-        (">=", _) => vec![(">=", fill)],
-        (">", 3) => vec![(">", fill)],
-        (">", _) => vec![(">=", bump())],
-        ("<", _) => vec![("<", fill)],
-        ("<=", 3) => vec![("<=", fill)],
-        ("<=", _) => vec![("<", bump())],
-        ("~" | "~>", 1) => vec![(">=", fill), ("<", [p[0] + 1, 0, 0])],
-        ("~" | "~>", _) => vec![(">=", fill), ("<", [p[0], p[1] + 1, 0])],
-        ("^", _) => {
-            // Everything up to the next change of the first non-zero part
-            let upper = if p[0] > 0 || p.len() == 1 {
-                [p[0] + 1, 0, 0]
-            } else if p[1] > 0 || p.len() == 2 {
-                [0, p[1] + 1, 0]
-            } else {
-                [0, 0, p[2] + 1]
-            };
-            vec![(">=", fill), ("<", upper)]
-        }
-        _ => return None,
-    })
+    let range = Range::parse(range).ok()?;
+    let line = Range::parse(format!("{major}.x")).ok()?;
+    Some(range.intersect(&line).is_some())
 }
 
 /// Put the project's yarn or pnpm on the PATH through corepack.
