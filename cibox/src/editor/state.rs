@@ -1,4 +1,5 @@
 use crate::config::docker_platform;
+use crate::config::ron_edit::update_document;
 use crate::config::{serialize_config, target_platforms, CiboxConfig};
 use crate::detection::ProjectFacts;
 use crate::editor::ui::PreviewDiff;
@@ -817,8 +818,13 @@ impl EditorState {
             return;
         }
         let path = self.working_dir.join("cibox.ron");
-        let written = serialize_config(&self.config)
-            .and_then(|ron_str| std::fs::write(&path, ron_str).map_err(Into::into));
+        // Only the overrides that changed are rewritten, so the user's
+        // comments and layout survive the save
+        let written = match std::fs::read_to_string(&path) {
+            Ok(original) => update_document(&original, &self.config),
+            Err(_) => serialize_config(&self.config),
+        }
+        .and_then(|ron_str| std::fs::write(&path, ron_str).map_err(Into::into));
         match written {
             Ok(()) => {
                 self.has_ron_file = true;
@@ -1003,6 +1009,38 @@ mod tests {
         let row = rule_row(&state, "rust-test");
         assert!(row.detected);
         assert!(!row.enabled);
+    }
+
+    /// A toggle rewrites the override it changed, not the user's comments
+    /// and the other overrides around it
+    #[test]
+    fn test_toggle_keeps_the_comments_in_cibox_ron() {
+        let dir = rust_dir();
+        let original = r#"(
+    // the audit job is flaky on our mirror
+    rust_audit: (enabled: false),
+    nix: (
+        packages: ["openssl"],
+        // shell: "import ./shell.nix { }",
+    ),
+)
+"#;
+        fs::write(dir.path().join("cibox.ron"), original).unwrap();
+        let mut state = state_for(dir.path());
+
+        state.cursor = rule_index(&state, "rust-fmt");
+        state.activate_current();
+        let ron_str = fs::read_to_string(dir.path().join("cibox.ron")).unwrap();
+        assert!(
+            ron_str.starts_with(&original[..original.len() - 2]),
+            "{ron_str}"
+        );
+        assert!(ron_str.contains("rust_fmt"), "{ron_str}");
+
+        // Toggling back leaves the file as it was
+        state.activate_current();
+        let ron_str = fs::read_to_string(dir.path().join("cibox.ron")).unwrap();
+        assert_eq!(ron_str, original);
     }
 
     #[test]

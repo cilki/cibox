@@ -5,6 +5,7 @@ pub mod image;
 pub mod infer;
 pub mod nix;
 pub mod platform;
+pub mod ron_edit;
 pub mod ron_types;
 pub mod shellcheck;
 

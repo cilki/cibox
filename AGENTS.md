@@ -42,7 +42,9 @@ auto-enabled by detection and individually overridable in `cibox.ron`.
   runs and parsing them. Missing/empty files and `--force` get the full
   `generator::render_file` output. What happens to each file is decided by
   `generator::pending_updates`, which writes nothing.
-- The editor TUI (`cibox/src/editor/`) only ever writes `cibox.ron`. Its
+- The editor TUI (`cibox/src/editor/`) only ever writes `cibox.ron`, and
+  `config::ron_edit` rewrites only the top-level fields an edit changed, so
+  the user's comments and layout survive a save. Its
   preview pane diffs `generator::pending_updates` against the files on disk.
   That is the same decision `cibox update` makes, so the preview can't
   drift from the command. Files update would create show as all-added, and
