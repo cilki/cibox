@@ -142,6 +142,10 @@ pub struct Counts {
 /// turned back to CRLF as a whole. The file's first line ending decides, so
 /// a file an earlier merge left mixed comes out all CRLF the next time a
 /// merge changes it.
+///
+/// A last line without a line ending is given one the same way. New jobs and
+/// workflow entries are inserted as whole lines, often at the very end of the
+/// text, where they would otherwise continue the user's last line.
 pub fn merge_file(
     platform: Platform,
     file: &PlannedFile,
@@ -151,12 +155,15 @@ pub fn merge_file(
     let crlf = existing
         .find('\n')
         .is_some_and(|i| existing[..i].ends_with('\r'));
-    if !crlf {
-        return merge_lf(platform, file, filter, existing);
+    let mut lf = match crlf {
+        true => Cow::Owned(existing.replace("\r\n", "\n")),
+        false => Cow::Borrowed(existing),
+    };
+    if !lf.ends_with('\n') {
+        lf.to_mut().push('\n');
     }
-    let lf = existing.replace("\r\n", "\n");
     Ok(match merge_lf(platform, file, filter, &lf)? {
-        MergeOutcome::Merged { content, counts } => MergeOutcome::Merged {
+        MergeOutcome::Merged { content, counts } if crlf => MergeOutcome::Merged {
             content: content.replace('\n', "\r\n"),
             counts,
         },
@@ -164,7 +171,7 @@ pub fn merge_file(
     })
 }
 
-/// [`merge_file`] on text with LF line endings
+/// [`merge_file`] on text whose every line ends in LF, the last one included
 fn merge_lf(
     platform: Platform,
     file: &PlannedFile,
@@ -2007,6 +2014,44 @@ jobs:
                 );
                 // The same merge as on the LF file, line endings aside
                 assert_eq!(content, crlf(&lf), "{label}");
+            }
+        }
+    }
+
+    /// A re-added job used to continue the last line of a file saved without
+    /// a final newline: `timeout: 30mrust-test:`
+    #[test]
+    fn test_merge_into_a_file_without_a_final_newline() {
+        let facts = full_facts();
+        let resolved = resolve(&facts, &CiboxConfig::default());
+        let filter = no_selection(&resolved);
+        for platform in Platform::all() {
+            for file in plan(&facts, &resolved, platform).unwrap() {
+                let label = format!("{platform:?} {}", file.path.display());
+
+                // Nothing to do is still nothing to do
+                let canonical = render_file(platform, &file).unwrap();
+                assert!(
+                    matches!(
+                        merge_file(platform, &file, &filter, canonical.trim_end()).unwrap(),
+                        MergeOutcome::Unchanged
+                    ),
+                    "{label}: canonical output not idempotent"
+                );
+
+                // The user deleted the first job
+                let mut without_first = file.clone();
+                let readded = without_first.jobs.remove(0).id;
+                let existing = render_file(platform, &without_first).unwrap();
+                let (expected, _) =
+                    merged(merge_file(platform, &file, &filter, &existing).unwrap());
+                assert!(expected.contains(&format!("{readded}:\n")), "{label}");
+                for existing in [existing.clone(), existing.replace('\n', "\r\n")] {
+                    let (content, _) = merged(
+                        merge_file(platform, &file, &filter, existing.trim_end()).unwrap(),
+                    );
+                    assert_eq!(content.replace("\r\n", "\n"), expected, "{label}");
+                }
             }
         }
     }
