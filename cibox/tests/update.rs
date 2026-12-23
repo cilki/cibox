@@ -708,3 +708,25 @@ fn test_update_from_a_subdirectory_works_at_the_repository_root() {
     assert!(!ci.contains("rust-fmt"), "root cibox.ron: {ci}");
     assert!(dir.path().join(RELEASE_YML).is_file());
 }
+
+/// A pipeline that isn't UTF-8 used to count as a missing one, so update
+/// replaced it with a fresh pipeline and the user's own jobs were gone
+#[test]
+fn test_unreadable_pipeline_is_refused_instead_of_replaced() {
+    let dir = project();
+    let ci = dir.path().join(CI_YML);
+    fs::create_dir_all(ci.parent().unwrap()).unwrap();
+    // "Déploiement" in Latin-1
+    let existing = b"# D\xe9ploiement\non: push\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n    steps:\n    - run: ./deploy.sh\n";
+    fs::write(&ci, existing).unwrap();
+
+    update(dir.path())
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(CI_YML).and(predicate::str::contains("--force")));
+    assert_eq!(fs::read(&ci).unwrap(), existing);
+    assert!(!dir.path().join(RELEASE_YML).exists());
+
+    update(dir.path()).arg("--force").assert().success();
+    assert!(read_yaml(&ci)["jobs"]["rust-test"].is_mapping());
+}

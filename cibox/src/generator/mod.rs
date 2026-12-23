@@ -14,7 +14,7 @@ use crate::platforms::github::lower::lower_github;
 pub use crate::platforms::github::lower::WorkflowKind;
 use crate::platforms::gitlab::lower::lower_gitlab;
 use crate::rules::{enabled_jobs, ResolvedRule};
-use anyhow::bail;
+use anyhow::{bail, Context};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -194,7 +194,8 @@ pub(crate) fn reconcile_required_variables(platform: Platform, jobs: &[Job], con
 pub struct FileUpdate {
     /// Relative to the working directory
     pub path: PathBuf,
-    /// The file's current content; `None` when it doesn't exist yet
+    /// The file's current content; `None` when it doesn't exist yet, or when
+    /// `force` overwrites one that can't be read
     pub existing: Option<String>,
     pub change: FileChange,
 }
@@ -249,7 +250,20 @@ pub fn pending_updates(
 
     let mut updates = Vec::new();
     for (platform, file) in &planned {
-        let existing = std::fs::read_to_string(working_dir.join(&file.path)).ok();
+        let existing = match std::fs::read_to_string(working_dir.join(&file.path)) {
+            Ok(text) => Some(text),
+            Err(e) if force || e.kind() == std::io::ErrorKind::NotFound => None,
+            // Not a missing file: writing a fresh one would discard the jobs
+            // the user has in it
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "Failed to read {}; use --force to overwrite it",
+                        file.path.display()
+                    )
+                })
+            }
+        };
         let change = match existing.as_deref() {
             Some(text) if !force && !text.trim().is_empty() => {
                 match merge_file(*platform, file, filter, text)? {
