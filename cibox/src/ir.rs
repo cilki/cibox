@@ -71,7 +71,17 @@ pub struct Shell {
     /// A nix expression for a shell of the user's own, whose inputs and hook
     /// this one takes over (`inputsFrom`)
     pub base: Option<String>,
+    /// Put [`PREBUILT_LIBS`] on `LD_LIBRARY_PATH`
+    pub prebuilt_libs: bool,
 }
+
+/// The shared libraries prebuilt extension modules (wheels, Node-API addons)
+/// expect any Linux system to have, as nixpkgs attributes. The image's nix-ld
+/// only helps executables: a module is loaded by the interpreter's own
+/// loader, and a nixpkgs interpreter's looks nowhere outside the nix store.
+/// Kept to these two because `LD_LIBRARY_PATH` also reaches the image's own
+/// programs (git, curl), which were built against another nixpkgs.
+const PREBUILT_LIBS: [&str; 2] = ["stdenv.cc.cc", "zlib"];
 
 impl Shell {
     pub fn new(packages: &[&str]) -> Self {
@@ -91,6 +101,13 @@ impl Shell {
         self
     }
 
+    /// For a runtime from nixpkgs that loads extension modules built
+    /// elsewhere
+    pub fn with_prebuilt_libs(mut self) -> Self {
+        self.prebuilt_libs = true;
+        self
+    }
+
     /// The nix expression of this shell, evaluated by `cibox-env` with
     /// nixpkgs in scope
     pub fn expr(&self) -> String {
@@ -100,6 +117,12 @@ impl Shell {
         }
         if !self.packages.is_empty() {
             attrs.push(format!("packages = [ {} ];", self.packages.join(" ")));
+        }
+        if self.prebuilt_libs {
+            attrs.push(format!(
+                "LD_LIBRARY_PATH = lib.makeLibraryPath [ {} ];",
+                PREBUILT_LIBS.join(" ")
+            ));
         }
         for (key, value) in &self.env {
             attrs.push(format!("{key} = {};", nix_string(value)));
@@ -379,6 +402,11 @@ mod tests {
         assert_eq!(
             Shell::new(&["rustup", "pkg-config"]).expr(),
             "mkShell { packages = [ rustup pkg-config ]; }"
+        );
+        assert_eq!(
+            Shell::new(&["bun"]).with_prebuilt_libs().expr(),
+            "mkShell { packages = [ bun ]; \
+             LD_LIBRARY_PATH = lib.makeLibraryPath [ stdenv.cc.cc zlib ]; }"
         );
         let mut shell = Shell::new(&["python313"])
             .with_env("RUSTUP_TOOLCHAIN", "1.85")

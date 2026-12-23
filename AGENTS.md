@@ -227,6 +227,10 @@ What the shells hold:
 - Python jobs that install with pip get the interpreter and a shell hook
   that creates and activates a virtualenv in `$HOME`, because pip can't
   install into the read-only nix store. The ruff jobs get `ruff` alone.
+- Jobs that install with pip or run on `bun` also get libstdc++ and zlib on
+  `LD_LIBRARY_PATH`. Prebuilt wheels (numpy) and Node-API addons (sharp)
+  expect the system to have them, and nix-ld doesn't cover a library loaded
+  into a nixpkgs interpreter. Node.js links libstdc++ itself.
 - Node jobs get `nodejs_N`, or `bun`. yarn and pnpm come from corepack,
   enabled into a directory in `$HOME` that the shell hook puts on PATH.
 - The default Python and Node.js follow the project (`requires-python`,

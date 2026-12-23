@@ -20,9 +20,12 @@ const VENV_HOOK: &str = "[ -d \"$HOME/.cibox-venv\" ] || python -m venv \"$HOME/
                          . \"$HOME/.cibox-venv/bin/activate\"";
 
 /// The dev shell of a job that installs with pip, on the interpreter
-/// `package`
+/// `package`. What pip installs is mostly prebuilt wheels, and numpy's (like
+/// any with C++ in it) can't be imported without libstdc++.
 fn shell(package: &str) -> Shell {
-    Shell::new(&[package]).with_hook(VENV_HOOK)
+    Shell::new(&[package])
+        .with_prebuilt_libs()
+        .with_hook(VENV_HOOK)
 }
 
 /// The dev shell of the ruff jobs. ruff is a single program built by
@@ -834,7 +837,11 @@ mod tests {
             );
             assert_eq!(
                 job.shell,
-                Some(Shell::new(&["python312"]).with_hook(HOOK)),
+                Some(
+                    Shell::new(&["python312"])
+                        .with_prebuilt_libs()
+                        .with_hook(HOOK)
+                ),
                 "{}",
                 job.id
             );
@@ -846,7 +853,11 @@ mod tests {
         };
         assert_eq!(
             rule.jobs(&facts)[0].shell,
-            Some(Shell::new(&["python313"]).with_hook(HOOK))
+            Some(
+                Shell::new(&["python313"])
+                    .with_prebuilt_libs()
+                    .with_hook(HOOK)
+            )
         );
         let rule = PythonTest {
             versions: vec!["3.11".to_string(), "3.14".to_string()],

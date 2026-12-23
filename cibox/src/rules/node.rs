@@ -36,7 +36,10 @@ fn shell(n: &NodeFacts, package: &str) -> Shell {
         NodePackageManager::Yarn | NodePackageManager::Pnpm => {
             shell.with_hook(format!("export PATH=\"{COREPACK_DIR}/bin:$PATH\""))
         }
-        NodePackageManager::Npm | NodePackageManager::Bun => shell,
+        // Node links libstdc++ itself, so the addons it loads find it there.
+        // bun has it built in, where they can't.
+        NodePackageManager::Bun => shell.with_prebuilt_libs(),
+        NodePackageManager::Npm => shell,
     }
 }
 
@@ -564,7 +567,10 @@ mod tests {
         ]);
         let jobs = NodeTest::default().jobs(&facts);
         assert_eq!(jobs[0].image.as_deref(), Some(CIBOX_IMAGE));
-        assert_eq!(jobs[0].shell, Some(Shell::new(&["bun"])));
+        assert_eq!(
+            jobs[0].shell,
+            Some(Shell::new(&["bun"]).with_prebuilt_libs())
+        );
         assert!(jobs[0].steps.iter().any(|s| matches!(
             s,
             Step::Run { command, .. } if command == "bun install --frozen-lockfile"
@@ -738,7 +744,12 @@ mod tests {
         for rule in rules {
             for job in rule.jobs(&facts) {
                 assert_eq!(job.image.as_deref(), Some(CIBOX_IMAGE), "{}", job.id);
-                assert_eq!(job.shell, Some(Shell::new(&["bun"])), "{}", job.id);
+                assert_eq!(
+                    job.shell,
+                    Some(Shell::new(&["bun"]).with_prebuilt_libs()),
+                    "{}",
+                    job.id
+                );
             }
         }
     }
@@ -754,7 +765,10 @@ mod tests {
         };
         let jobs = rule.jobs(&facts);
         assert_eq!(jobs[0].image.as_deref(), Some(CIBOX_IMAGE));
-        assert_eq!(jobs[0].shell, Some(Shell::new(&["bun"])));
+        assert_eq!(
+            jobs[0].shell,
+            Some(Shell::new(&["bun"]).with_prebuilt_libs())
+        );
         assert_eq!(jobs[0].matrix, None);
     }
 
