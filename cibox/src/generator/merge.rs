@@ -343,10 +343,6 @@ impl Split {
     fn kept(&self) -> Vec<Job> {
         self.active.iter().chain(&self.disabled).cloned().collect()
     }
-
-    fn active_ids(&self) -> Vec<String> {
-        self.active.iter().map(|j| j.id.clone()).collect()
-    }
 }
 
 fn split_plan(
@@ -482,12 +478,15 @@ fn canonical_job_mapping(canonical: &Value) -> serde_yaml::Mapping {
         .unwrap_or_default()
 }
 
+/// A mapping of the one entry `key: value`
+fn nest(key: &str, value: Value) -> Value {
+    Value::Mapping(serde_yaml::Mapping::from_iter([(Value::from(key), value)]))
+}
+
 /// Canonical YAML text for one `key: value` mapping entry at column 0 — a
 /// job under its id, or a top-level key under its own.
 fn render_entry(key: &str, value: &Value) -> Result<String> {
-    let mut map = serde_yaml::Mapping::new();
-    map.insert(Value::from(key), value.clone());
-    Ok(serde_yaml::to_string(&Value::Mapping(map))?)
+    Ok(serde_yaml::to_string(&nest(key, value.clone()))?)
 }
 
 /// [`render_entry`] parsed back as a value node, ready to splice into the
@@ -703,15 +702,20 @@ fn apply_edits(text: &str, mut edits: Vec<Edit>) -> Option<String> {
 fn jobs_line_end(text: &str) -> Option<usize> {
     let mut offset = 0;
     for line in text.split_inclusive('\n') {
-        let rest = line.trim_end().strip_prefix("jobs:");
-        if let Some(rest) = rest {
-            if rest.trim_start().is_empty() || rest.trim_start().starts_with('#') {
-                return Some(offset + line.len());
-            }
-        }
         offset += line.len();
+        if is_bare_jobs_key(line) {
+            return Some(offset);
+        }
     }
     None
+}
+
+/// Whether a line is `jobs:` with nothing but a comment after it
+fn is_bare_jobs_key(line: &str) -> bool {
+    line.strip_prefix("jobs:").is_some_and(|rest| {
+        let rest = rest.trim_start();
+        rest.is_empty() || rest.starts_with('#')
+    })
 }
 
 fn indent_by(text: &str, indent: usize) -> String {
@@ -1231,26 +1235,6 @@ pub(crate) fn entry_id(entry: &Value) -> Option<String> {
     }
 }
 
-/// Parse a canonically rendered sequence so it can replace a `jobs:` value
-/// wholesale. (yaml-edit's per-item sequence operations mis-indent block
-/// mapping entries, so whole-value replacement through the parent mapping is
-/// the only tree-level edit used on sequences.)
-fn sequence_fragment(entries: &[Value]) -> Result<(Document, yaml_edit::Sequence)> {
-    let text = serde_yaml::to_string(&Value::Sequence(entries.to_vec()))?;
-    let doc = Document::from_str(&text)
-        .map_err(|e| anyhow!("canonical workflow entries did not reparse: {e}"))?;
-    let seq = doc
-        .as_sequence()
-        .context("canonical workflow entries did not round-trip")?;
-    Ok((doc, seq))
-}
-
-enum EntryOp {
-    Keep,
-    Remove,
-    Replace(Vec<Value>),
-}
-
 /// The canonical invocation entries of one job. A matrix job is invoked once
 /// per leg, so an id can map to several entries; a job that is no longer
 /// generated maps to none.
@@ -1262,109 +1246,91 @@ fn legs_of(canonical_entries: &[Value], id: &str) -> Vec<Value> {
         .collect()
 }
 
-/// Decide the fate of each invocation entry in one workflow and the list it
-/// adds up to. A matrix job is invoked once per leg, so one id can map to
-/// several canonical entries: the first existing entry expands to all of
-/// them, later ones with the same id are dropped. Returns the final list,
-/// the per-entry ops, and the managed ids that stay invoked.
+/// One workflow's `jobs` list, and what the merge makes of it
+struct Invocations<'a> {
+    workflow: &'a str,
+    /// The entries as the file has them
+    entries: &'a [Value],
+    /// What each of them becomes (see [`conform_entries`])
+    conformed: Vec<Vec<Value>>,
+}
+
+/// What each invocation entry of one workflow becomes: itself when it is the
+/// user's or already canonical, its job's canonical entries when it is stale,
+/// nothing when its job is commented out or no longer generated. A matrix job
+/// is invoked once per leg, so the first entry with its id expands to all of
+/// them and later ones with the same id are dropped.
 fn conform_entries(
     entries: &[Value],
     canonical_entries: &[Value],
     disabled_ids: &[String],
     filter: &JobFilter,
-) -> (Vec<Value>, Vec<EntryOp>, Vec<String>) {
+) -> Vec<Vec<Value>> {
     let mut seen: Vec<String> = Vec::new();
-    let mut desired: Vec<Value> = Vec::new();
-    let mut ops: Vec<EntryOp> = Vec::new();
-    for entry in entries {
-        match entry_id(entry) {
+    entries
+        .iter()
+        .map(|entry| match entry_id(entry) {
             Some(id) if filter.managed(&id) => {
                 if disabled_ids.contains(&id) || seen.contains(&id) {
-                    ops.push(EntryOp::Remove);
-                    continue;
+                    return Vec::new();
                 }
                 let legs = legs_of(canonical_entries, &id);
-                if legs.is_empty() {
-                    ops.push(EntryOp::Remove);
-                    continue;
-                }
                 seen.push(id);
-                desired.extend(legs.iter().cloned());
-                if legs.len() == 1 && legs[0] == *entry {
-                    ops.push(EntryOp::Keep);
-                } else {
-                    ops.push(EntryOp::Replace(legs));
-                }
+                legs
             }
-            _ => {
-                desired.push(entry.clone());
-                ops.push(EntryOp::Keep);
-            }
-        }
-    }
-    (desired, ops, seen)
+            _ => vec![entry.clone()],
+        })
+        .collect()
 }
 
-/// Where one workflow's invocation entries live in the source text
-struct WorkflowSpans {
-    /// Whole-line byte span of each entry, in order (block style only)
+/// Canonical YAML text for invocation entries, one block item each
+fn render_entries(entries: &[Value]) -> Result<String> {
+    if entries.is_empty() {
+        return Ok(String::new()); // not `[]`
+    }
+    Ok(serde_yaml::to_string(entries)?)
+}
+
+/// Where the text of a workflow's invocation list can be edited
+struct EntryLines {
+    /// Whole-line byte span of each entry, in order
     items: Vec<Range<usize>>,
-    flow: bool,
-    /// Offset just past the workflow's `jobs:` line, for appends when the
-    /// list holds no entries
-    jobs_line_end: Option<usize>,
+    /// Where further entries go, and the column they sit at
+    append_at: (usize, usize),
 }
 
-fn workflow_spans(existing: &str, parsed: &YamlFile, name: &str) -> WorkflowSpans {
-    let mut spans = WorkflowSpans {
-        items: Vec::new(),
-        flow: false,
-        jobs_line_end: None,
-    };
-    let Some(doc) = parsed.document() else {
-        return spans;
-    };
-    let Some(workflow) = doc
-        .as_mapping()
-        .and_then(|r| r.get_mapping("workflows"))
-        .and_then(|w| w.get_mapping(name))
-    else {
-        return spans;
-    };
-    match workflow.get_sequence("jobs") {
-        Some(seq) => {
-            spans.flow = seq.is_flow_style();
-            for value in seq.values() {
-                if let Some(node) = value.as_node() {
-                    let range = node.text_range();
-                    spans.items.push(disabled::line_span(
-                        existing,
-                        &(usize::from(range.start())..usize::from(range.end())),
-                    ));
-                }
-            }
+/// Find the lines of a workflow's `count` invocation entries. `None` when the
+/// list can't be edited item by item: it is written in flow style, its items
+/// don't line up with the entries, or the workflow has no `jobs:` at all.
+fn entry_lines(text: &str, workflow: &Mapping, count: usize) -> Option<EntryLines> {
+    if let Some(seq) = workflow.get_sequence("jobs") {
+        let items: Vec<Range<usize>> = seq
+            .values()
+            .filter_map(|value| Some(value.as_node()?.text_range().into()))
+            .map(|range| disabled::line_span(text, &range))
+            .collect();
+        if seq.is_flow_style() || items.len() != count {
+            return None;
         }
-        None => {
-            // `jobs:` may hold nothing (all entries commented out); find its
-            // line within the workflow for appends
-            if let Some(node) = workflow.as_node() {
-                let range = node.text_range();
-                let span = disabled::line_span(
-                    existing,
-                    &(usize::from(range.start())..usize::from(range.end())),
-                );
-                let mut offset = span.start;
-                for line in existing[span].split_inclusive('\n') {
-                    if line.trim_end().ends_with("jobs:") {
-                        spans.jobs_line_end = Some(offset + line.len());
-                        break;
-                    }
-                    offset += line.len();
-                }
-            }
+        let last = items.last()?;
+        let append_at = (last.end, line_indent(text, last.start));
+        return Some(EntryLines { items, append_at });
+    }
+    // `jobs:` holds nothing, or only comments: entries go right below it, at
+    // its own column like the canonical ones
+    let span = disabled::line_span(text, &workflow.as_node()?.text_range().into());
+    let mut offset = span.start;
+    for line in text[span].split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+        if is_bare_jobs_key(line.trim_start()) {
+            return Some(EntryLines {
+                items: Vec::new(),
+                append_at: (offset, line_indent(text, start)),
+            });
         }
     }
-    spans
+    None
 }
 
 fn line_indent(text: &str, offset: usize) -> usize {
@@ -1422,119 +1388,86 @@ fn merge_circleci(
         if expected == run.entries {
             continue;
         }
-        if expected.is_empty() {
-            edits.push((run.span.clone(), String::new()));
-            continue;
-        }
-        let rendered = serde_yaml::to_string(&Value::Sequence(expected))?;
+        let rendered = render_entries(&expected)?;
         edits.push((run.span.clone(), disabled::comment_out(&rendered, run.indent)));
     }
 
     // A job also appears as an entry in a workflow's `jobs` list — conform
-    // or drop those entries to match, leaving custom entries alone. The
-    // lists are edited textually, item by item (spans from the syntax
-    // tree), so comments between entries survive; flow-style lists are
-    // replaced wholesale on the tree instead.
-    let active_ids = split.active_ids();
-    let mut invoked: Vec<String> = Vec::new();
-    let mut drop_workflows: Vec<String> = Vec::new();
-    let mut wholesale: Vec<(String, Vec<Value>)> = Vec::new();
-    let mut main_append_at: Option<(usize, usize)> = None;
-    // What `main` should end up invoking, when it has a list at all
-    let mut main_desired: Option<Vec<Value>> = None;
-    if let Some(Value::Mapping(workflows)) = get(original, "workflows") {
-        for (name, workflow) in workflows {
-            let Some(name) = name.as_str() else { continue };
-            let Some(entries) = workflow.get("jobs").and_then(Value::as_sequence) else {
-                if name == "main" {
-                    let spans = workflow_spans(existing, &parse.tree, name);
-                    main_append_at = spans
-                        .jobs_line_end
-                        .map(|at| (at, line_indent(existing, at - 1)));
-                }
-                continue;
-            };
-            let (desired, ops, seen) =
-                conform_entries(entries, &canonical_entries, &split.disabled_ids, filter);
-            invoked.extend(seen);
-            let spans = workflow_spans(existing, &parse.tree, name);
-            // Editing the list item by item needs the parse's items to line
-            // up with the entries, and a flow-style list has no lines of its
-            // own to edit
-            let addressable = !spans.flow && spans.items.len() == entries.len();
-            if name == "main" {
-                // A block entry appended below a flow-style list would not be
-                // YAML at all, so a list the text can't address item by item
-                // can't be appended to either — the whole list is rewritten
-                // on the tree instead, below
-                main_append_at = addressable
-                    .then(|| {
-                        spans
-                            .items
-                            .last()
-                            .map(|span| (span.end, line_indent(existing, span.start)))
-                    })
-                    .flatten();
-                main_desired = Some(desired.clone());
-            }
-            if desired == *entries {
-                continue;
-            }
-            // CircleCI rejects a workflow with no jobs — drop it, unless
-            // commented entries still live inside it
-            if desired.is_empty()
-                && !entries.is_empty()
-                && !scan.entries.iter().any(|r| r.workflow == name)
-            {
-                drop_workflows.push(name.to_string());
-                continue;
-            }
-            if !addressable {
-                wholesale.push((name.to_string(), desired));
-                continue;
-            }
-            for (op, span) in ops.iter().zip(&spans.items) {
-                match op {
-                    EntryOp::Keep => {}
-                    EntryOp::Remove => edits.push((span.clone(), String::new())),
-                    EntryOp::Replace(legs) => {
-                        let rendered = serde_yaml::to_string(&Value::Sequence(legs.clone()))?;
-                        edits.push((
-                            span.clone(),
-                            indent_by(&rendered, line_indent(existing, span.start)),
-                        ));
-                    }
-                }
-            }
-        }
+    // or drop those entries to match, leaving custom entries alone
+    let workflows = get(original, "workflows").and_then(Value::as_mapping);
+    let mut lists: Vec<Invocations> = Vec::new();
+    for (name, workflow) in workflows.into_iter().flatten() {
+        let (Some(name), true) = (name.as_str(), workflow.is_mapping()) else {
+            continue;
+        };
+        let entries = workflow
+            .get("jobs")
+            .and_then(Value::as_sequence)
+            .map_or(&[][..], Vec::as_slice);
+        lists.push(Invocations {
+            workflow: name,
+            entries,
+            conformed: conform_entries(entries, &canonical_entries, &split.disabled_ids, filter),
+        });
     }
 
     // Every active managed job needs an invocation somewhere; route the
     // missing ones to the `main` workflow (re-adds and user-deleted entries
     // alike)
-    let missing_entries: Vec<Value> = active_ids
+    let invoked: Vec<String> = lists
         .iter()
-        .filter(|id| !invoked.contains(id))
-        .flat_map(|id| legs_of(&canonical_entries, id))
+        .flat_map(|list| list.conformed.iter().flatten())
+        .filter_map(entry_id)
         .collect();
-    let mut build_main = false;
-    if !missing_entries.is_empty() {
-        if let Some((_, desired)) = wholesale.iter_mut().find(|(name, _)| name == "main") {
-            desired.extend(missing_entries.iter().cloned());
-        } else if let Some((at, indent)) = main_append_at {
-            let rendered = serde_yaml::to_string(&Value::Sequence(missing_entries.clone()))?;
-            edits.push((at..at, indent_by(&rendered, indent)));
-        } else if let Some(mut desired) = main_desired {
-            // `main` has a list, but not one the text can append to: rewrite
-            // it whole, with the missing invocations in it
-            desired.extend(missing_entries.iter().cloned());
-            wholesale.push(("main".to_string(), desired));
-        } else {
-            build_main = true;
+    let missing: Vec<Value> = split
+        .active
+        .iter()
+        .filter(|job| !invoked.contains(&job.id))
+        .flat_map(|job| legs_of(&canonical_entries, &job.id))
+        .collect();
+
+    // The lists are edited textually, item by item (spans from the syntax
+    // tree), so comments between entries survive; one the text can't address
+    // is replaced wholesale on the tree instead
+    let workflow_nodes = parse.root()?.get_mapping("workflows");
+    let mut drop_workflows: Vec<&str> = Vec::new();
+    let mut wholesale: Vec<(&str, Vec<Value>)> = Vec::new();
+    for Invocations { workflow: name, entries, conformed } in &lists {
+        let added: &[Value] = if *name == "main" { &missing } else { &[] };
+        let desired: Vec<Value> = conformed.iter().flatten().chain(added).cloned().collect();
+        if desired == *entries {
+            continue;
+        }
+        // CircleCI rejects a workflow with no jobs — drop it, unless
+        // commented entries still live inside it
+        if desired.is_empty() && !scan.entries.iter().any(|r| r.workflow == *name) {
+            drop_workflows.push(name);
+            continue;
+        }
+        let lines = workflow_nodes
+            .as_ref()
+            .and_then(|w| w.get_mapping(*name))
+            .and_then(|w| entry_lines(existing, &w, entries.len()));
+        let Some(EntryLines { items, append_at }) = lines else {
+            wholesale.push((name, desired));
+            continue;
+        };
+        for ((entry, new), span) in entries.iter().zip(conformed).zip(items) {
+            if new.as_slice() != std::slice::from_ref(entry) {
+                let indent = line_indent(existing, span.start);
+                edits.push((span, indent_by(&render_entries(new)?, indent)));
+            }
+        }
+        if !added.is_empty() {
+            let (at, indent) = append_at;
+            edits.push((at..at, indent_by(&render_entries(added)?, indent)));
         }
     }
+    if !missing.is_empty() && !lists.iter().any(|list| list.workflow == "main") {
+        wholesale.push(("main", missing));
+    }
 
-    let root_work = !drop_workflows.is_empty() || !wholesale.is_empty() || build_main;
+    let root_work = !drop_workflows.is_empty() || !wholesale.is_empty();
     let mut content = phase.finish(
         existing,
         parse,
@@ -1542,32 +1475,25 @@ fn merge_circleci(
         &plan,
         root_work,
         |root, changes| {
-            if let Some(workflows_node) = root.get_mapping("workflows") {
-                for name in &drop_workflows {
-                    changes.remove(&workflows_node, name.as_str());
-                }
-                for (name, desired) in &wholesale {
-                    if let Some(workflow) = workflows_node.get_mapping(name) {
-                        let (_doc, seq) = sequence_fragment(desired)?;
-                        changes.set(&workflow, "jobs", seq);
-                    }
+            let workflows = root.get_mapping("workflows");
+            for name in drop_workflows {
+                if let Some(workflows) = &workflows {
+                    changes.remove(workflows, name);
                 }
             }
-            if build_main {
-                let mut main = serde_yaml::Mapping::new();
-                main.insert(Value::from("jobs"), Value::Sequence(missing_entries));
-                match root.get_mapping("workflows") {
-                    Some(workflows_node) => {
-                        let (_doc, node) = fragment("main", &Value::Mapping(main))?;
-                        changes.set(&workflows_node, "main", node);
-                    }
-                    None => {
-                        let mut workflows = serde_yaml::Mapping::new();
-                        workflows.insert(Value::from("main"), Value::Mapping(main));
-                        let (_doc, node) = fragment("workflows", &Value::Mapping(workflows))?;
-                        changes.set(root, "workflows", node);
-                    }
-                }
+            // Whole-value replacement, because yaml-edit's per-item sequence
+            // operations mis-indent block mapping entries. What encloses the
+            // list is only written where it is missing.
+            for (name, desired) in wholesale {
+                let jobs = Value::Sequence(desired);
+                let workflow = workflows.as_ref().and_then(|w| w.get_mapping(name));
+                let (parent, key, value) = match (&workflows, &workflow) {
+                    (_, Some(workflow)) => (workflow, "jobs", jobs),
+                    (Some(workflows), None) => (workflows, name, nest("jobs", jobs)),
+                    (None, None) => (root, "workflows", nest(name, nest("jobs", jobs))),
+                };
+                let (_doc, node) = fragment(key, &value)?;
+                changes.set(parent, key, node);
             }
             Ok(())
         },
@@ -1581,14 +1507,10 @@ fn merge_circleci(
     // CircleCI refuses a config whose workflows run nothing, but a workflow
     // can run an orb's jobs, which have no entry under `jobs:` — any
     // invocation cibox doesn't manage keeps the pipeline alive
-    let invokes_foreign_jobs = match get(original, "workflows") {
-        Some(Value::Mapping(workflows)) => workflows
-            .values()
-            .filter_map(|w| w.get("jobs").and_then(Value::as_sequence))
-            .flatten()
-            .any(|entry| entry_id(entry).is_some_and(|id| !filter.managed(&id))),
-        _ => false,
-    };
+    let invokes_foreign_jobs = lists
+        .iter()
+        .flat_map(|list| list.entries)
+        .any(|entry| entry_id(entry).is_some_and(|id| !filter.managed(&id)));
     if !invokes_foreign_jobs
         && strips_every_job(&region, filter, &canonical_jobs, &split.adds, &counts)
     {
@@ -3271,6 +3193,64 @@ workflows:
             merge_file(Platform::CircleCI, &file, &filter, &content).unwrap(),
             MergeOutcome::Unchanged
         ));
+    }
+
+    /// Whatever state `main` is in, a merge leaves it invoking every
+    /// generated job, and leaves the rest of the workflow alone
+    #[test]
+    fn test_circleci_main_gains_the_missing_invocations() {
+        let facts = full_facts();
+        let resolved = resolve(&facts, &CiboxConfig::default());
+        let file = planned_file(Platform::CircleCI, &resolved, 0);
+        let filter = no_selection(&resolved);
+        assert!(!file.jobs.iter().any(|j| j.id == "rust-msrv"), "fixture rot");
+
+        let canonical = render_file(Platform::CircleCI, &file).unwrap();
+        let jobs = &canonical[..canonical.find("workflows:").unwrap()];
+        for workflows in [
+            // Its only invocation is of a job no longer generated
+            "  main:\n    jobs:\n    - rust-msrv\n",
+            "  main:\n    jobs: [rust-msrv]\n",
+            // Its list is empty, in each way that can be written
+            "  main:\n    jobs:\n",
+            "  main:\n    jobs: # none yet\n",
+            "  main:\n    jobs: []\n",
+            "  main:\n    jobs:\n    # nothing here\n",
+            "  main:\n    jobs:\n  other:\n    jobs:\n    - rust-test\n",
+            // It has settings but no list
+            "  main:\n    when: << pipeline.parameters.run >>\n",
+            // There is no `main`
+            "  other:\n    jobs:\n    - rust-test\n",
+        ] {
+            let existing = format!("{jobs}workflows:\n{workflows}");
+            let (content, _) =
+                merged(merge_file(Platform::CircleCI, &file, &filter, &existing).unwrap());
+            let doc: Value = serde_yaml::from_str(&content)
+                .unwrap_or_else(|e| panic!("not YAML: {e}\n{workflows}\n{content}"));
+            let after = &content[content.find("workflows:").unwrap()..];
+            let invoked: Vec<String> = doc["workflows"]
+                .as_mapping()
+                .unwrap_or_else(|| panic!("no workflows for\n{workflows}\n{after}"))
+                .values()
+                .filter_map(|w| w["jobs"].as_sequence())
+                .flatten()
+                .filter_map(entry_id)
+                .collect();
+            for job in &file.jobs {
+                assert!(invoked.contains(&job.id), "{} for\n{workflows}\n{after}", job.id);
+            }
+            assert!(!after.contains("rust-msrv"), "{after}");
+            for kept in ["when:", "# none yet", "# nothing here"] {
+                assert_eq!(after.contains(kept), workflows.contains(kept), "{kept}: {after}");
+            }
+            assert!(
+                matches!(
+                    merge_file(Platform::CircleCI, &file, &filter, &content).unwrap(),
+                    MergeOutcome::Unchanged
+                ),
+                "not idempotent:\n{after}"
+            );
+        }
     }
 
     /// The `concurrency:` block of a canonical `ci.yml`, key line included
