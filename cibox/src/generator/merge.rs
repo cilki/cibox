@@ -1006,23 +1006,6 @@ fn gitlab_job_keys(map: &serde_yaml::Mapping) -> Vec<String> {
         .collect()
 }
 
-/// What a GitLab merge does to the pipeline's `stages:` list
-enum StagesEdit {
-    /// Leave it as the user wrote it
-    Leave,
-    Remove,
-    /// Edit the declared list in place: drop the entries at `drop` (indices
-    /// into the list as declared), then insert each of `insert` at its index
-    /// in the final list. In place, not replaced wholesale, so the list
-    /// keeps the user's flow or block style, item indentation and comments.
-    Edit {
-        drop: Vec<usize>,
-        insert: Vec<(usize, String)>,
-    },
-    /// There is no list to edit: write this one
-    Set(Vec<Value>),
-}
-
 fn merge_gitlab(
     file: &PlannedFile,
     filter: &JobFilter,
@@ -1054,39 +1037,29 @@ fn merge_gitlab(
     // no tree edits to make skip parsing that output at all.
     let current_map = parse.values()?;
 
-    // Conform `stages` to what the final jobs reference. Canonical stages
-    // cover the disabled jobs too, so a commented job's stage stays and
-    // uncommenting it works without another update.
+    // Conform `stages` to what the final jobs reference. The canonical stages
+    // cover every managed job, commented-out ones included, so a commented
+    // job's stage stays where the user declared it and uncommenting the job
+    // works without another update. What is left to look at is the entries
+    // cibox doesn't manage.
     //
     // Every root entry that isn't configuration counts, hidden
     // `.`-prefixed templates included: a job reaches a template's `stage`
     // through `extends` or a merge key without naming it itself, and GitLab
     // rejects the whole pipeline ("chosen stage does not exist") when a job
     // lands in a stage the final `stages:` doesn't declare.
-    let mut final_jobs: Vec<&Value> = Vec::new();
-    for (key, value) in current_map {
-        let Some(key) = key.as_str() else { continue };
-        if GITLAB_RESERVED.contains(&key) {
-            continue;
-        }
-        match filter.managed(key) {
-            true => final_jobs.extend(get(canonical_map, key)),
-            false => final_jobs.push(value),
-        }
-    }
-    for id in &split.adds {
-        if let Some(canonical) = get(canonical_map, id) {
-            final_jobs.push(canonical);
-        }
-    }
-    let referenced: Vec<&str> = final_jobs
+    let user_stages: Vec<&Value> = current_map
         .iter()
-        .filter_map(|v| v.get("stage").and_then(Value::as_str))
+        .filter(|(key, _)| {
+            key.as_str()
+                .is_some_and(|key| !GITLAB_RESERVED.contains(&key) && !filter.managed(key))
+        })
+        .filter_map(|(_, entry)| entry.get("stage"))
         .collect();
-    let existing_stages: Vec<Value> = get(current_map, "stages")
+    let declared = get(current_map, "stages");
+    let existing_stages: &[Value] = declared
         .and_then(Value::as_sequence)
-        .cloned()
-        .unwrap_or_default();
+        .map_or(&[], Vec::as_slice);
     // An `include:`d file contributes jobs this document never shows, so
     // there is no telling which of the declared stages they land in. Keep
     // the list as it is and only append what cibox's own jobs need.
@@ -1094,21 +1067,8 @@ fn merge_gitlab(
     let canonical_stages: &[Value] = get(canonical_map, "stages")
         .and_then(Value::as_sequence)
         .map_or(&[], Vec::as_slice);
-    // A stage only a commented-out managed job lands in is not referenced by
-    // any parsed job, but the canonical stages cover it: it stays where the
-    // user declared it rather than being pruned and re-inserted elsewhere,
-    // which would reorder it against the user's own stages
-    let keep = |s: &Value| {
-        !prune
-            || canonical_stages.contains(s)
-            || s.as_str().is_some_and(|s| referenced.contains(&s))
-    };
-    let drop: Vec<usize> = (0..existing_stages.len())
-        .filter(|&i| !keep(&existing_stages[i]))
-        .collect();
-    let mut stages: Vec<Value> = existing_stages.iter().filter(|s| keep(s)).cloned().collect();
-    // Which of `stages` cibox inserts, as opposed to keeping from the list
-    let mut inserted: Vec<bool> = vec![false; stages.len()];
+    let mut stages = existing_stages.to_vec();
+    stages.retain(|s| !prune || canonical_stages.contains(s) || user_stages.contains(&s));
     // GitLab runs stages in the order they are declared, so a stage cibox
     // adds goes before the first declared one that canonically follows it.
     // Appended instead, re-enabling `rust-audit` would put `security` after
@@ -1130,29 +1090,10 @@ fn merge_gitlab(
                 .position(|s| rank(s).is_some_and(|r| Some(r) > at))
                 .unwrap_or(stages.len());
             stages.insert(pos, stage.clone());
-            inserted.insert(pos, true);
         }
     }
-    let declared = get(current_map, "stages");
-    let stages = match &stages[..] {
-        // An empty list is no list: GitLab rejects `stages: []`
-        [] => match declared.is_some() {
-            true => StagesEdit::Remove,
-            false => StagesEdit::Leave,
-        },
-        _ if stages == existing_stages => StagesEdit::Leave,
-        _ if declared.is_some_and(Value::is_sequence) => StagesEdit::Edit {
-            drop,
-            insert: stages
-                .iter()
-                .zip(&inserted)
-                .enumerate()
-                .filter(|(_, (_, new))| **new)
-                .filter_map(|(at, (stage, _))| Some((at, stage.as_str()?.to_string())))
-                .collect(),
-        },
-        _ => StagesEdit::Set(stages),
-    };
+    // An empty list is no list: GitLab rejects `stages: []`
+    let stages_work = stages != existing_stages || (stages.is_empty() && declared.is_some());
 
     // `workflow` is scaffolded like the GitHub preamble: written when the
     // pipeline has none, never edited once it does. A user's own block is
@@ -1170,7 +1111,7 @@ fn merge_gitlab(
         .take_while(|key| GITLAB_RESERVED.contains(key))
         .last();
 
-    let root_work = !matches!(stages, StagesEdit::Leave) || workflow.is_some();
+    let root_work = stages_work || workflow.is_some();
     let mut content = phase.finish(
         existing,
         parse,
@@ -1185,24 +1126,30 @@ fn merge_gitlab(
                     None => changes.set(root, "workflow", node),
                 }
             }
-            match stages {
-                StagesEdit::Leave => {}
-                StagesEdit::Remove => changes.remove(root, "stages"),
-                StagesEdit::Edit { drop, insert } => {
-                    let seq = root
-                        .get_sequence("stages")
-                        .context("`stages` parsed as a list but has no list node")?;
-                    for &at in drop.iter().rev() {
+            if !stages_work {
+                return Ok(());
+            }
+            if stages.is_empty() {
+                changes.remove(root, "stages");
+            } else if declared.is_some_and(Value::is_sequence) {
+                // In place, not replaced wholesale, so the list keeps the
+                // user's flow or block style, item indentation and comments
+                let seq = root
+                    .get_sequence("stages")
+                    .context("`stages` parsed as a list but has no list node")?;
+                for (at, stage) in existing_stages.iter().enumerate().rev() {
+                    if !stages.contains(stage) {
                         changes.remove_item(&seq, at);
                     }
-                    for (at, stage) in &insert {
-                        changes.insert_item(&seq, *at, stage.as_str());
+                }
+                for (at, stage) in stages.iter().enumerate() {
+                    if let (false, Some(name)) = (existing_stages.contains(stage), stage.as_str()) {
+                        changes.insert_item(&seq, at, name);
                     }
                 }
-                StagesEdit::Set(stages) => {
-                    let (_doc, node) = fragment("stages", &Value::Sequence(stages))?;
-                    changes.set(root, "stages", node);
-                }
+            } else {
+                let (_doc, node) = fragment("stages", &Value::Sequence(stages))?;
+                changes.set(root, "stages", node);
             }
             Ok(())
         },
