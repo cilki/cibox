@@ -232,7 +232,10 @@ What the shells hold:
   expect the system to have them, and nix-ld doesn't cover a library loaded
   into a nixpkgs interpreter. Node.js links libstdc++ itself.
 - Node jobs get `nodejs_N`, or `bun`. yarn and pnpm come from corepack,
-  enabled into a directory in `$HOME` that the shell hook puts on PATH.
+  enabled into a directory in `$HOME` that the shell hook puts on PATH. It
+  runs the version package.json names (`packageManager`), or else the newest,
+  except that a pnpm lockfile the newest can't read gets the major that can:
+  pnpm 7 for format 5.x, pnpm 8 for 6.x.
 - The default Python and Node.js follow the project (`requires-python`,
   `.python-version`, `engines.node`) among the releases cibox lists:
   Python 3.11 to 3.14 and Node.js 22, 24 and 26. zig follows

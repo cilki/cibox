@@ -45,6 +45,9 @@ pub struct NodeFacts {
     /// project declares it runs on. pnpm and Yarn Classic refuse to install a
     /// project whose own `engines` excludes the running Node.
     pub engines_node: Option<String>,
+    /// The pnpm major to install the project with, when its lockfile needs
+    /// one older than the newest and package.json doesn't name a version
+    pub pnpm_major: Option<u32>,
 }
 
 pub(super) fn gather(path: &Path) -> Option<NodeFacts> {
@@ -78,6 +81,9 @@ pub(super) fn gather(path: &Path) -> Option<NodeFacts> {
             .and_then(|e| e.get("node"))
             .and_then(|v| v.as_str())
             .map(str::to_string),
+        pnpm_major: (package_manager == NodePackageManager::Pnpm)
+            .then(|| pnpm_major(path, &manifest))
+            .flatten(),
     })
 }
 
@@ -167,6 +173,37 @@ fn is_yarn_berry(path: &Path, manifest: &serde_json::Value) -> bool {
 
     fs::read_to_string(path.join("yarn.lock"))
         .is_ok_and(|lock| lock.lines().any(|line| line.trim_end() == "__metadata:"))
+}
+
+/// The pnpm major that reads the project's `pnpm-lock.yaml`, for a lockfile
+/// the newest pnpm doesn't.
+///
+/// Corepack runs the version package.json names, and the newest pnpm for a
+/// project that names none. pnpm 9 dropped the 5.x lockfiles of pnpm 7 and
+/// older, and pnpm 10 the 6.x ones of pnpm 8, so there a frozen install fails.
+/// Format 9.0 is what every pnpm since 9 writes: it doesn't tell them apart,
+/// and the newest reads it.
+fn pnpm_major(path: &Path, manifest: &serde_json::Value) -> Option<u32> {
+    let names_a_version = manifest.get("packageManager").is_some()
+        || manifest
+            .get("devEngines")
+            .and_then(|engines| engines.get("packageManager"))
+            .is_some();
+    if names_a_version {
+        return None;
+    }
+    let lock = fs::read_to_string(path.join("pnpm-lock.yaml")).ok()?;
+    // `lockfileVersion: 5.4`, or quoted (`'6.0'`) since pnpm 8
+    let version = lock
+        .lines()
+        .find_map(|line| line.strip_prefix("lockfileVersion:"))?
+        .trim()
+        .trim_start_matches(['\'', '"']);
+    match version.split('.').next()? {
+        "5" => Some(7),
+        "6" => Some(8),
+        _ => None,
+    }
 }
 
 /// Every config file name Prettier itself resolves (prettier.io/docs/configuration).
@@ -364,6 +401,35 @@ mod tests {
         let facts = gather(dir.path()).unwrap();
         assert_eq!(facts.package_manager, NodePackageManager::Pnpm);
         assert!(!facts.yarn_berry);
+    }
+
+    #[test]
+    fn test_pnpm_major_from_lockfile_version() {
+        let major = |manifest: &str, lock: &str| {
+            let dir = tempdir().unwrap();
+            fs::write(dir.path().join("package.json"), manifest).unwrap();
+            fs::write(dir.path().join("pnpm-lock.yaml"), lock).unwrap();
+            gather(dir.path()).unwrap().pnpm_major
+        };
+        for (lock, expected) in [
+            ("lockfileVersion: 5.4\n\nspecifiers:\n", Some(7)),
+            ("lockfileVersion: 5.4-inlineSpecifiers\n", Some(7)),
+            ("lockfileVersion: '6.0'\n\nsettings:\n", Some(8)),
+            ("lockfileVersion: \"6.1\"\r\n", Some(8)),
+            // Written by 9 and everything after it
+            ("lockfileVersion: '9.0'\n", None),
+            ("", None),
+        ] {
+            assert_eq!(major("{}", lock), expected, "{lock:?}");
+        }
+
+        // A version the project names is the one corepack runs
+        for manifest in [
+            r#"{"packageManager": "pnpm@8.15.9"}"#,
+            r#"{"devEngines": {"packageManager": {"name": "pnpm", "version": "8.15.9"}}}"#,
+        ] {
+            assert_eq!(major(manifest, "lockfileVersion: '6.0'\n"), None, "{manifest}");
+        }
     }
 
     #[test]

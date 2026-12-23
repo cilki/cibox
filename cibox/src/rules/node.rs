@@ -95,13 +95,20 @@ fn allows(range: &str, major: u64) -> Option<bool> {
 /// the install and the shims go to [`COREPACK_DIR`], which the job's shell
 /// has on its PATH. The shims then run on the job's own node, which is the
 /// one the package manager checks `engines.node` against.
-fn enable_corepack() -> Step {
+///
+/// What the shims run is the version package.json names, or else corepack's
+/// global default: the newest, unless the lockfile needs an older pnpm.
+fn enable_corepack(n: &NodeFacts) -> Step {
+    let default = match n.pnpm_major {
+        Some(major) => format!(" && corepack install --global pnpm@{major}"),
+        None => String::new(),
+    };
     Step::run(
         "Enable corepack",
         format!(
             "mkdir -p \"{COREPACK_DIR}/bin\" && \
              {{ command -v corepack >/dev/null || npm install --global --prefix \"{COREPACK_DIR}\" corepack; }} && \
-             corepack enable --install-directory \"{COREPACK_DIR}/bin\""
+             corepack enable --install-directory \"{COREPACK_DIR}/bin\"{default}"
         ),
     )
 }
@@ -117,7 +124,7 @@ fn install_steps(n: &NodeFacts) -> Vec<Step> {
             },
         )],
         NodePackageManager::Yarn => vec![
-            enable_corepack(),
+            enable_corepack(n),
             Step::run(
                 "Install dependencies",
                 if n.yarn_berry {
@@ -129,7 +136,7 @@ fn install_steps(n: &NodeFacts) -> Vec<Step> {
             ),
         ],
         NodePackageManager::Pnpm => vec![
-            enable_corepack(),
+            enable_corepack(n),
             Step::run(
                 "Install dependencies",
                 "pnpm install --frozen-lockfile --store-dir .pnpm-store",
@@ -996,6 +1003,30 @@ mod tests {
             s,
             Step::Run { command, .. } if command.contains("corepack")
         )));
+    }
+
+    /// Corepack's default is the newest pnpm, which rejects the lockfile of an
+    /// old one. The major that reads it has to be in place before the install.
+    #[test]
+    fn test_old_pnpm_lockfile_is_installed_with_the_pnpm_that_reads_it() {
+        for (lock, install) in [
+            ("lockfileVersion: 5.4\n", Some("pnpm@7")),
+            ("lockfileVersion: '6.0'\n", Some("pnpm@8")),
+            ("lockfileVersion: '9.0'\n", None),
+        ] {
+            let facts = facts_with(&[("package.json", "{}"), ("pnpm-lock.yaml", lock)]);
+            let steps = install_steps(facts.node.as_ref().unwrap());
+            let Step::Run { command, .. } = &steps[0] else {
+                panic!("{lock}: not a command");
+            };
+            match install {
+                Some(spec) => assert!(
+                    command.ends_with(&format!(" && corepack install --global {spec}")),
+                    "{lock}: {command}"
+                ),
+                None => assert!(!command.contains("corepack install"), "{command}"),
+            }
+        }
     }
 
     /// The directory the corepack step fills is only of use on the PATH, and
