@@ -28,6 +28,7 @@ crossterm = "0.29.0"
 similar = "3.2"
 yaml-edit = "0.3.5"
 nodejs-semver = "8"
+pep440_rs = { version = "0.7", features = ["version-ranges"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

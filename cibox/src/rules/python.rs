@@ -1,6 +1,7 @@
 use super::{with_versions, Rule};
 use crate::detection::ProjectFacts;
 use crate::ir::{Job, Shell, Stage, Step};
+use pep440_rs::{release_specifiers_to_ranges, VersionSpecifier, VersionSpecifiers};
 
 /// The nixpkgs attributes of the Python releases to choose from, oldest
 /// first: the ones nixpkgs carries. `PACKAGES[i]` is Python
@@ -83,56 +84,21 @@ pub(crate) fn package(facts: &ProjectFacts) -> &'static str {
     PACKAGES[(minor - FIRST_MINOR) as usize]
 }
 
-/// Whether the PEP 440 specifier `spec` admits Python 3.<minor>,
-/// or `None` when it can't be read (pre-releases, `===`, environment
-/// markers). The package follows the minor's patch releases, so it stands
-/// for the whole 3.<minor> series: a clause holds when some patch release
-/// satisfies it — `<=3.11` and `==3.11` admit 3.11, `>=3.12.4` admits 3.12.
+/// Whether the PEP 440 specifier `spec` admits Python 3.<minor>, or `None`
+/// when it can't be read. The package follows the minor's patch releases, so
+/// it stands for the whole 3.<minor> series and is admitted when some release
+/// in it is: `<=3.11` and `==3.11` admit 3.11, `>=3.12.4` admits 3.12.
 fn allows(spec: &str, minor: u64) -> Option<bool> {
-    use std::cmp::Ordering::{Greater, Less};
-    // The series' bounds: its first and (any) last patch release
-    let (first, last) = ([3, minor, 0], [3, minor, u64::MAX]);
-    let cmp = |series: &[u64; 3], v: &[u64]| {
-        let at = |s: &[u64], i: usize| s.get(i).copied().unwrap_or(0);
-        (0..v.len().max(3))
-            .map(|i| at(series, i).cmp(&at(v, i)))
-            .find(|o| o.is_ne())
-            .unwrap_or(std::cmp::Ordering::Equal)
-    };
-    // Some release in the series starts with `v`'s segments
-    let within = |v: &[u64]| v.len() <= 3 && first.iter().zip(v).take(2).all(|(a, b)| a == b);
-
-    let mut admitted = true;
-    for clause in spec.split(',').map(str::trim).filter(|c| !c.is_empty()) {
-        let (op, version) = ["~=", "===", "==", "!=", ">=", "<=", ">", "<"]
-            .into_iter()
-            .find_map(|op| Some((op, clause.strip_prefix(op)?.trim())))?;
-        let (version, wildcard) = match version.strip_suffix(".*") {
-            Some(v) => (v, true),
-            None => (version, false),
-        };
-        let v: Vec<u64> = version
-            .split('.')
-            .map(|s| s.parse().ok())
-            .collect::<Option<_>>()?;
-        if wildcard && !matches!(op, "==" | "!=") {
-            return None;
-        }
-        admitted &= match op {
-            ">=" => cmp(&last, &v) != Less,
-            ">" => cmp(&last, &v) == Greater,
-            "<=" => cmp(&first, &v) != Greater,
-            "<" => cmp(&first, &v) == Less,
-            "==" => within(&v),
-            // Excluding a single release leaves the series' other releases;
-            // only a wildcard can exclude all of it
-            "!=" => !(wildcard && v.len() <= 2 && within(&v)),
-            // `~=X.Y.Z` is `>=X.Y.Z, ==X.Y.*`
-            "~=" if v.len() >= 2 => cmp(&last, &v) != Less && within(&v[..v.len() - 1]),
-            _ => return None,
-        };
-    }
-    Some(admitted)
+    let series = format!("==3.{minor}.*");
+    let clauses = spec
+        .split(',')
+        // pip allows a trailing comma, which pep440_rs doesn't
+        .filter(|clause| !clause.trim().is_empty())
+        .chain([series.as_str()])
+        .map(str::parse::<VersionSpecifier>)
+        .collect::<Result<VersionSpecifiers, _>>()
+        .ok()?;
+    Some(!release_specifiers_to_ranges(clauses).is_empty())
 }
 
 /// Whether the Poetry constraint `spec` (`[tool.poetry.dependencies] python`)
@@ -711,6 +677,8 @@ mod tests {
         assert_eq!(package_for(">3.13"), "python313");
         assert_eq!(package_for(">=3.14"), "python314");
         assert_eq!(package_for("~=3.13.1"), "python313");
+        assert_eq!(package_for(">=3.13rc1"), "python313");
+        assert_eq!(package_for("===3.13"), "python313");
         // Too new for it: the newest one it allows
         assert_eq!(package_for(">=3.8,<3.12"), "python311");
         assert_eq!(package_for("<=3.11"), "python311");
@@ -719,6 +687,8 @@ mod tests {
         assert_eq!(package_for(">=3.8, !=3.12.*"), "python313");
         // Excluding one release leaves the rest of its series
         assert_eq!(package_for("!=3.12.0"), "python312");
+        // A trailing comma is fine by pip
+        assert_eq!(package_for(">=3.13,"), "python313");
     }
 
     fn poetry_package_for(python: &str) -> &'static str {
@@ -945,9 +915,8 @@ mod tests {
     fn test_package_falls_back_to_default() {
         for spec in [
             "",
-            ">=3.13rc1",
-            "===3.13",
             "3.13",
+            ">=3.13; os_name == 'posix'",
             ">=4",
             "<3.8",
             ">=3.13,<3.12",
@@ -1016,7 +985,7 @@ mod tests {
         assert_eq!(pinned("3.13\n", Some(POETRY)), "python311");
         // ...and a bound that can't be read, or that none of the packages
         // meets, leaves the pin in charge
-        const UNREADABLE: &str = "[project]\nname = \"p\"\nrequires-python = \"===3.11\"\n";
+        const UNREADABLE: &str = "[project]\nname = \"p\"\nrequires-python = \"3.11\"\n";
         assert_eq!(pinned("3.13\n", Some(UNREADABLE)), "python313");
         const TOO_OLD: &str = "[project]\nname = \"p\"\nrequires-python = \"<3.11\"\n";
         assert_eq!(pinned("3.13\n", Some(TOO_OLD)), "python313");
