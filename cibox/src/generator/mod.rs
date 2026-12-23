@@ -164,29 +164,32 @@ pub(crate) fn required_variables_line(platform: Platform, jobs: &[Job]) -> Optio
     Some(format!("{REQUIRED_VARIABLES_PREFIX}{names}\n"))
 }
 
-/// Bring the leading secrets header of `content` in line with what the jobs
-/// require: replace a stale one, drop an obsolete one, add a missing one.
+/// Bring the secrets header of `content` in line with what the jobs require:
+/// replace a stale one, drop an obsolete one, add a missing one at the top.
 ///
 /// GitLab and CircleCI read secrets from ambient CI variables rather than
-/// naming them in the pipeline, so what the jobs expect is listed at the top
-/// of the file to make setup discoverable. A no-op on the other platforms,
-/// whose lowered jobs reference their secrets inline.
+/// naming them in the pipeline, so what the jobs expect is listed in the file
+/// to make setup discoverable. A no-op on the other platforms, whose lowered
+/// jobs reference their secrets inline.
 ///
 /// Freshly rendered output carries no header yet, so for [`render_file`] this
-/// is a plain prepend; a merged document keeps its existing text, header
-/// included, and is the case that needs reconciling.
+/// is a plain prepend. In a merged document the header may no longer be the
+/// first line: the user can put a license comment or an `include:` above it.
+/// It is updated where it stands, and any further copy is dropped.
 pub(crate) fn reconcile_required_variables(platform: Platform, jobs: &[Job], content: &mut String) {
-    let desired = required_variables_line(platform, jobs);
-    if content.starts_with(REQUIRED_VARIABLES_PREFIX) {
-        let end = content.find('\n').map_or(content.len(), |i| i + 1);
-        if content[..end] == *desired.as_deref().unwrap_or("") {
-            return;
+    let mut desired = required_variables_line(platform, jobs);
+    let mut reconciled = String::with_capacity(content.len());
+    for line in content.split_inclusive('\n') {
+        if line.starts_with(REQUIRED_VARIABLES_PREFIX) {
+            reconciled.extend(desired.take());
+        } else {
+            reconciled.push_str(line);
         }
-        content.replace_range(..end, "");
     }
     if let Some(line) = desired {
-        content.insert_str(0, &line);
+        reconciled.insert_str(0, &line);
     }
+    *content = reconciled;
 }
 
 /// What `cibox update` would do to one managed file
@@ -435,6 +438,42 @@ mod tests {
                 outputs[0].1.contains("Required CI variables"),
                 "{platform:?} should list required secrets"
             );
+        }
+    }
+
+    /// The user may put lines of their own above the secrets header. It stays
+    /// the one header of the file, and follows the jobs where it stands
+    #[test]
+    fn test_required_variables_header_below_the_users_lines() {
+        let facts = full_facts();
+        let resolved = resolve(&facts, &CiboxConfig::default());
+        let config = crate::config::ron_types::parse_config(
+            "(docker_release: (enabled: false), rust_release: (enabled: false))",
+        )
+        .unwrap();
+        let without_releases = resolve(&facts, &config);
+
+        for platform in [Platform::GitLab, Platform::CircleCI] {
+            let file = plan(&facts, &resolved, platform).unwrap().swap_remove(0);
+            let header = required_variables_line(platform, &file.jobs).unwrap();
+            let canonical = render_file(platform, &file).unwrap();
+
+            for above in ["# Copyright Example\n", "---\n", "# yaml-language-server: x\n\n"] {
+                let edited = format!("{above}{canonical}");
+                let update = |content: &str, header_is: &str| {
+                    let mut content = content.to_string();
+                    reconcile_required_variables(platform, &file.jobs, &mut content);
+                    assert_eq!(content, edited, "{platform:?}: {header_is}");
+                };
+                update(&edited, "current");
+                update(&edited.replace(&header, "# Required CI variables: OLD\n"), "stale");
+                update(&edited.replace(&header, &header.repeat(2)), "doubled");
+
+                let file = plan(&facts, &without_releases, platform).unwrap().swap_remove(0);
+                let mut content = edited.clone();
+                reconcile_required_variables(platform, &file.jobs, &mut content);
+                assert_eq!(content, edited.replace(&header, ""), "{platform:?}: obsolete");
+            }
         }
     }
 
