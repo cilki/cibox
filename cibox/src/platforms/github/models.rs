@@ -114,3 +114,29 @@ pub struct GitHubStep {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub with: Option<BTreeMap<String, serde_yaml::Value>>,
 }
+
+impl GitHubStep {
+    /// A step running a shell command
+    pub fn run(name: &str, command: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            uses: None,
+            run: Some(command.to_string()),
+            with: None,
+        }
+    }
+
+    /// A step running a published action with the given inputs
+    pub fn uses<'a>(
+        name: &str,
+        action: &str,
+        with: impl IntoIterator<Item = (&'a str, serde_yaml::Value)>,
+    ) -> Self {
+        Self {
+            name: name.to_string(),
+            uses: Some(action.to_string()),
+            run: None,
+            with: Some(with.into_iter().map(|(k, v)| (k.to_string(), v)).collect()),
+        }
+    }
+}

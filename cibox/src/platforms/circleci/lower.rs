@@ -39,40 +39,34 @@ pub fn lower_circleci(jobs: &[Job]) -> CircleCIConfig {
             }),
         });
 
+        let invocation = |name, params| CircleCIWorkflowJob::Detailed {
+            job: BTreeMap::from([(
+                job.id.clone(),
+                CircleCIWorkflowJobDetail {
+                    name,
+                    requires: (!job.needs.is_empty()).then(|| job.needs.clone()),
+                    filters: filters.clone(),
+                    params,
+                },
+            )]),
+        };
         if let Some(entries) = &job.matrix {
             // One invocation per matrix leg: CircleCI's `matrix:` keyword
             // cross-products parameters, which is wrong for paired
             // version/image values
-            for entry in entries {
-                workflow_jobs.push(CircleCIWorkflowJob::Detailed {
-                    job: BTreeMap::from([(
-                        job.id.clone(),
-                        CircleCIWorkflowJobDetail {
-                            name: Some(format!("{}-{}", job.id, entry.version)),
-                            requires: (!job.needs.is_empty()).then(|| job.needs.clone()),
-                            filters: filters.clone(),
-                            params: BTreeMap::from([
-                                ("version".to_string(), entry.version.clone()),
-                                ("shell".to_string(), literal(&entry.shell.expr())),
-                            ]),
-                        },
-                    )]),
-                });
-            }
+            workflow_jobs.extend(entries.iter().map(|entry| {
+                invocation(
+                    Some(format!("{}-{}", job.id, entry.version)),
+                    BTreeMap::from([
+                        ("version".to_string(), entry.version.clone()),
+                        ("shell".to_string(), literal(&entry.shell.expr())),
+                    ]),
+                )
+            }));
         } else if job.needs.is_empty() && filters.is_none() {
             workflow_jobs.push(CircleCIWorkflowJob::Simple(job.id.clone()));
         } else {
-            workflow_jobs.push(CircleCIWorkflowJob::Detailed {
-                job: BTreeMap::from([(
-                    job.id.clone(),
-                    CircleCIWorkflowJobDetail {
-                        name: None,
-                        requires: (!job.needs.is_empty()).then(|| job.needs.clone()),
-                        filters,
-                        params: BTreeMap::new(),
-                    },
-                )]),
-            });
+            workflow_jobs.push(invocation(None, BTreeMap::new()));
         }
     }
 
@@ -112,12 +106,13 @@ fn lower_job(job: &Job) -> CircleCIJob {
     // Before the first command that needs the job's tools, and after the
     // checkout: a shell may read files from the repository
     let mut shell_pending = job.uses_shell();
-    let shell_setup = || CircleCIStep::Command {
+    let run = |name: &str, command: &str| CircleCIStep::Command {
         run: CircleCIRun {
-            name: "Set up environment".to_string(),
-            command: SHELL_SETUP.to_string(),
+            name: name.to_string(),
+            command: command.to_string(),
         },
     };
+    let shell_setup = || run("Set up environment", SHELL_SETUP);
     for step in &job.steps {
         match step {
             // CircleCI clones full history by default
@@ -141,12 +136,7 @@ fn lower_job(job: &Job) -> CircleCIJob {
                 if std::mem::take(&mut shell_pending) {
                     steps.push(shell_setup());
                 }
-                steps.push(CircleCIStep::Command {
-                    run: CircleCIRun {
-                        name: name.clone(),
-                        command: command.clone(),
-                    },
-                });
+                steps.push(run(name, command));
             }
         }
     }

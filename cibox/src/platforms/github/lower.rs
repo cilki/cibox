@@ -66,39 +66,24 @@ impl TagGate {
 /// a `v*` tag push anyway; a wrong [`TagGate::Workflow`] takes the gate off a
 /// job that publishes releases.
 pub fn tag_gate(on: &serde_yaml::Value) -> TagGate {
-    // `on: [push]` and `on: push` name triggers without configuring them,
-    // so neither can carry a tag filter
-    let Some(triggers) = on.as_mapping() else {
-        return TagGate::Job;
+    // The value under `key`, when that is all the mapping holds: an event
+    // beside `push`, or a filter beside `tags` (`branches`, `paths`, anything
+    // unrecognized), opens the workflow. So do `on: [push]` and `on: push`,
+    // which aren't mappings and can't carry a tag filter.
+    let only = |value: &serde_yaml::Value, key: &str| {
+        let map = value.as_mapping().filter(|map| map.len() == 1)?;
+        map.get(key).cloned()
     };
-    let mut triggers = triggers.iter();
-    let (Some((event, push)), None) = (triggers.next(), triggers.next()) else {
-        return TagGate::Job;
+    let is_version = |pattern: &serde_yaml::Value| {
+        pattern.as_str().is_some_and(|pattern| pattern.starts_with('v'))
     };
-    if event.as_str() != Some("push") {
-        return TagGate::Job;
-    }
-    let Some(push) = push.as_mapping() else {
-        return TagGate::Job;
-    };
-    let mut tags = None;
-    for (key, value) in push {
-        match key.as_str() {
-            Some("tags") => tags = Some(value),
-            // `branches`, `paths`, `tags-ignore`, anything unrecognized
-            _ => return TagGate::Job,
-        }
-    }
-    let gated = match tags {
-        // A lone pattern may be written as a string
-        Some(serde_yaml::Value::String(pattern)) => pattern.starts_with('v'),
+    let gated = match only(on, "push").and_then(|push| only(&push, "tags")) {
         Some(serde_yaml::Value::Sequence(patterns)) => {
-            !patterns.is_empty()
-                && patterns
-                    .iter()
-                    .all(|p| p.as_str().is_some_and(|p| p.starts_with('v')))
+            !patterns.is_empty() && patterns.iter().all(is_version)
         }
-        _ => false,
+        // A lone pattern may be written as a string
+        Some(pattern) => is_version(&pattern),
+        None => false,
     };
     if gated {
         TagGate::Workflow
@@ -354,12 +339,7 @@ fn lower_job(job: &Job, gate: TagGate, platform: Platform) -> GitHubJob {
     let mut steps = Vec::new();
     // Before the first command that needs the job's tools
     let mut shell_pending = job.uses_shell();
-    let shell_setup = || GitHubStep {
-        name: "Set up environment".to_string(),
-        uses: None,
-        run: Some(SHELL_SETUP.to_string()),
-        with: None,
-    };
+    let shell_setup = || GitHubStep::run("Set up environment", SHELL_SETUP);
 
     for step in &job.steps {
         match step {
@@ -372,29 +352,13 @@ fn lower_job(job: &Job, gate: TagGate, platform: Platform) -> GitHubJob {
                 // minimum read access to a private repository, and whatever
                 // the job's extra scopes grant (e.g. `packages: write` on a
                 // ghcr.io push).
-                let mut with = BTreeMap::from([(
-                    "persist-credentials".to_string(),
-                    serde_yaml::Value::Bool(false),
-                )]);
+                let mut with = vec![("persist-credentials", false.into())];
                 if *full_history {
-                    with.insert(
-                        "fetch-depth".to_string(),
-                        serde_yaml::Value::Number(0.into()),
-                    );
+                    with.push(("fetch-depth", 0.into()));
                 }
-                steps.push(GitHubStep {
-                    name: "Checkout code".to_string(),
-                    uses: Some("actions/checkout@v4".to_string()),
-                    run: None,
-                    with: Some(with),
-                });
+                steps.push(GitHubStep::uses("Checkout code", "actions/checkout@v4", with));
                 if container.is_some() {
-                    steps.push(GitHubStep {
-                        name: "Trust the checkout".to_string(),
-                        uses: None,
-                        run: Some(SAFE_DIRECTORY.to_string()),
-                        with: None,
-                    });
+                    steps.push(GitHubStep::run("Trust the checkout", SAFE_DIRECTORY));
                 }
                 if std::mem::take(&mut shell_pending) {
                     steps.push(shell_setup());
@@ -415,56 +379,35 @@ fn lower_job(job: &Job, gate: TagGate, platform: Platform) -> GitHubJob {
                     // job's `rust-cache-run` from matching a matrix leg's
                     // `rust-cache-1.85-run…`.
                     let prefix = format!("{base}-run");
-                    steps.push(GitHubStep {
-                        name: "Cache".to_string(),
-                        uses: Some("actions/cache@v4".to_string()),
-                        run: None,
-                        with: Some(BTreeMap::from([
-                            (
-                                "path".to_string(),
-                                serde_yaml::Value::String(cache.paths.join("\n")),
-                            ),
-                            (
-                                "key".to_string(),
-                                serde_yaml::Value::String(format!(
-                                    "{prefix}${{{{ github.run_id }}}}"
-                                )),
-                            ),
-                            (
-                                "restore-keys".to_string(),
-                                serde_yaml::Value::String(prefix),
-                            ),
-                        ])),
-                    });
+                    steps.push(GitHubStep::uses(
+                        "Cache",
+                        "actions/cache@v4",
+                        [
+                            ("path", cache.paths.join("\n").into()),
+                            ("key", format!("{prefix}${{{{ github.run_id }}}}").into()),
+                            ("restore-keys", prefix.into()),
+                        ],
+                    ));
                 }
             }
             Step::Run { name, command } => {
                 if std::mem::take(&mut shell_pending) {
                     steps.push(shell_setup());
                 }
-                steps.push(GitHubStep {
-                    name: name.clone(),
-                    uses: None,
-                    run: Some(command.clone()),
-                    with: None,
-                });
+                steps.push(GitHubStep::run(name, command));
             }
         }
     }
 
     for path in &job.artifacts {
-        steps.push(GitHubStep {
-            name: "Upload artifacts".to_string(),
-            uses: Some("actions/upload-artifact@v4".to_string()),
-            run: None,
-            with: Some(BTreeMap::from([
-                (
-                    "name".to_string(),
-                    serde_yaml::Value::String(format!("{}-artifacts", job.id)),
-                ),
-                ("path".to_string(), serde_yaml::Value::String(path.clone())),
-            ])),
-        });
+        steps.push(GitHubStep::uses(
+            "Upload artifacts",
+            "actions/upload-artifact@v4",
+            [
+                ("name", format!("{}-artifacts", job.id).into()),
+                ("path", path.as_str().into()),
+            ],
+        ));
     }
 
     // Before the first action, which on Gitea needs the container's own node
@@ -474,15 +417,7 @@ fn lower_job(job: &Job, gate: TagGate, platform: Platform) -> GitHubJob {
         && !ships_node(job)
         && steps.iter().any(|s| s.uses.is_some())
     {
-        steps.insert(
-            0,
-            GitHubStep {
-                name: "Set up Node".to_string(),
-                uses: None,
-                run: Some(NODE_SETUP.to_string()),
-                with: None,
-            },
-        );
+        steps.insert(0, GitHubStep::run("Set up Node", NODE_SETUP));
     }
 
     // Tools before the checkout that needs node; the daemon before any
@@ -491,18 +426,8 @@ fn lower_job(job: &Job, gate: TagGate, platform: Platform) -> GitHubJob {
         steps.splice(
             0..0,
             [
-                GitHubStep {
-                    name: "Set up job tools".to_string(),
-                    uses: None,
-                    run: Some(DIND_TOOLS.to_string()),
-                    with: None,
-                },
-                GitHubStep {
-                    name: "Start Docker".to_string(),
-                    uses: None,
-                    run: Some(DOCKERD_START.to_string()),
-                    with: None,
-                },
+                GitHubStep::run("Set up job tools", DIND_TOOLS),
+                GitHubStep::run("Start Docker", DOCKERD_START),
             ],
         );
     }
