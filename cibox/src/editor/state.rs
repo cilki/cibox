@@ -76,7 +76,7 @@ pub enum Row {
 pub enum TextKnob {
     /// The docker rules' `image_name`. One knob behind two rows: setting it
     /// on either rule applies to both, so all the row records is which
-    /// field an edit writes to.
+    /// field an edit writes to when cibox.ron doesn't name the image yet.
     ImageName { release: bool },
     /// docker-release's `platforms`
     DockerPlatforms,
@@ -288,20 +288,20 @@ impl EditorState {
     /// the value in effect — the facts-derived default when there is none.
     fn knob_values(&self, knob: TextKnob) -> (Option<String>, String) {
         let joined = |list: &Option<Vec<String>>| list.as_ref().map(|items| items.join(", "));
-        // An override is the effective value for every knob but image_name,
-        // which is shared: a name set on either docker rule feeds both rows
+        // For the knobs whose override is the effective value as it stands
         let from_override = |override_value: Option<String>, default: String| {
             let effective = override_value.clone().unwrap_or(default);
             (override_value, effective)
         };
         let android = &self.config.android_build;
         match knob {
-            TextKnob::ImageName { release } => (
-                if release {
-                    self.config.docker_release.image_name.clone()
-                } else {
-                    self.config.docker_build.image_name.clone()
-                },
+            // Shared: a name set on either docker rule feeds both rows
+            TextKnob::ImageName { .. } => (
+                self.config
+                    .docker_build
+                    .image_name
+                    .clone()
+                    .or_else(|| self.config.docker_release.image_name.clone()),
                 crate::rules::docker_image(&self.facts, &self.config),
             ),
             TextKnob::DockerPlatforms => {
@@ -344,10 +344,22 @@ impl EditorState {
                 let override_value = (!value.is_empty())
                     .then(|| crate::config::image::coerce_reference(value))
                     .filter(|value| *value != self.default_image());
-                if release {
-                    self.config.docker_release.image_name = override_value;
-                } else {
-                    self.config.docker_build.image_name = override_value;
+                // Replace the name wherever cibox.ron already sets it, not
+                // just on this row's rule: the other rule's name could win
+                // over the one typed here, or outlive it being cleared
+                let build = &mut self.config.docker_build.image_name;
+                let on_release = &mut self.config.docker_release.image_name;
+                match (build.is_some(), on_release.is_some()) {
+                    (false, false) if release => *on_release = override_value,
+                    (false, false) => *build = override_value,
+                    (in_build, in_release) => {
+                        if in_build {
+                            *build = override_value.clone();
+                        }
+                        if in_release {
+                            *on_release = override_value;
+                        }
+                    }
                 }
             }
             // Entries buildx couldn't take are dropped; the default list, or
@@ -1648,9 +1660,9 @@ mod tests {
         }
     }
 
-    /// Each knob row writes to its own field and to nothing else, including
-    /// the two rows of the shared image_name knob, which write to different
-    /// rules
+    /// Each knob row writes to its own field and to nothing else. The two rows
+    /// of the shared image_name knob are the exception: the second one edits
+    /// the name the first one set.
     #[test]
     fn test_each_knob_row_writes_only_its_own_field() {
         let dir = android_dir();
@@ -1700,12 +1712,9 @@ mod tests {
 
         assert_eq!(
             state.config.docker_build.image_name.as_deref(),
-            Some("owner/build")
-        );
-        assert_eq!(
-            state.config.docker_release.image_name.as_deref(),
             Some("owner/release")
         );
+        assert_eq!(state.config.docker_release.image_name, None);
         assert_eq!(
             state.config.docker_release.platforms,
             Some(vec!["linux/riscv64".to_string()])
@@ -1722,6 +1731,76 @@ mod tests {
         assert_eq!(android.dir.as_deref(), Some("other/dir"));
         assert_eq!(android.apt_packages, Some(vec!["llvm".to_string()]));
         assert_eq!(android.rust_toolchain.as_deref(), Some("nightly"));
+    }
+
+    /// The docker rules share one image name, so an edit on either row has to
+    /// take effect whichever rule cibox.ron sets it on, and clearing it has to
+    /// bring the default back
+    #[test]
+    fn test_image_name_edit_applies_wherever_the_name_is_set() {
+        let build = r#"docker_build: (image_name: "me/build")"#;
+        let release = r#"docker_release: (image_name: "me/release")"#;
+        for (ron, in_build, in_release) in [
+            (String::new(), false, false),
+            (build.to_string(), true, false),
+            (release.to_string(), false, true),
+            (format!("{build}, {release}"), true, true),
+        ] {
+            for id in ["docker-build", "docker-release"] {
+                let dir = docker_dir();
+                let path = dir.path().join("cibox.ron");
+                fs::write(&path, format!("({ron})")).unwrap();
+                let mut state = state_for(dir.path());
+                let default = state.default_image();
+                state.cursor = rule_index(&state, id);
+                state.expand_current();
+                state.cursor += 1;
+
+                for (typed, expected) in [("me/typed", "me/typed"), ("", default.as_str())] {
+                    state.activate_current();
+                    clear_input(&mut state);
+                    for c in typed.chars() {
+                        state.input_push(c);
+                    }
+                    state.commit_input();
+
+                    let case = format!("{typed:?} on {id} with ({ron})");
+                    let Some(Row::TextKnob {
+                        override_value,
+                        effective,
+                        ..
+                    }) = state.current_row()
+                    else {
+                        panic!("{case}: {:?}", state.current_row());
+                    };
+                    assert_eq!(effective, expected, "{case}");
+                    assert_eq!(override_value.is_some(), !typed.is_empty(), "{case}");
+                    let saved =
+                        crate::config::parse_config(&fs::read_to_string(&path).unwrap()).unwrap();
+                    assert_eq!(
+                        crate::rules::docker_image(&state.facts, &saved),
+                        expected,
+                        "{case}"
+                    );
+                    // The name stays on the rule the user put it on, or goes
+                    // to the row's own when there was none
+                    if !typed.is_empty() {
+                        let unset = !in_build && !in_release;
+                        assert_eq!(
+                            (
+                                saved.docker_build.image_name.is_some(),
+                                saved.docker_release.image_name.is_some(),
+                            ),
+                            (
+                                in_build || unset && id == "docker-build",
+                                in_release || unset && id == "docker-release",
+                            ),
+                            "{case}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
