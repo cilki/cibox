@@ -1,7 +1,7 @@
 use crate::config::android::is_toolchain_version;
 use cargo_toml::Manifest;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Facts about a Rust project (root Cargo.toml)
 #[derive(Debug, Clone, Default)]
@@ -83,100 +83,42 @@ fn package_has_binaries(manifest: &Manifest, path: &Path) -> bool {
 
 /// Whether a plain `cargo build` at the root of this virtual workspace builds
 /// a binary: one of its `default-members`, or of its `members` if it names no
-/// defaults, has a binary target. Whatever can't be told for sure — a member
-/// manifest that is missing or unreadable, a glob beyond `*` and `?` — counts
-/// as a binary, which keeps the build job rather than dropping one that
-/// would have had something to upload.
+/// defaults, has a binary target. Entries are expanded with the crate cargo
+/// itself uses for them. Whatever can't be told for sure — an entry that
+/// matches no manifest, a manifest that is unreadable — counts as a binary,
+/// which keeps the build job rather than dropping one that would have had
+/// something to upload.
 fn workspace_has_binaries(root: &Path, workspace: &cargo_toml::Workspace) -> bool {
     let patterns = if workspace.default_members.is_empty() {
         &workspace.members
     } else {
         &workspace.default_members
     };
-    let excluded = |member: &Path| {
+    let excluded = |manifest: &Path| {
         workspace
             .exclude
             .iter()
-            .any(|e| member.starts_with(root.join(e.trim_start_matches("./"))))
+            .any(|e| manifest.starts_with(root.join(e.trim_start_matches("./"))))
     };
+    // The project's own path is not part of the pattern
+    let escaped_root = PathBuf::from(glob::Pattern::escape(&root.to_string_lossy()));
     patterns.iter().any(|pattern| {
-        let Some(members) = expand_member(root, pattern) else {
-            return true;
-        };
-        members.iter().filter(|m| !excluded(m)).any(|member| {
-            fs::read_to_string(member.join("Cargo.toml"))
-                .ok()
-                .and_then(|contents| Manifest::from_str(&contents).ok())
-                .is_none_or(|manifest| package_has_binaries(&manifest, member))
-        })
+        let pattern = escaped_root.join(pattern).join("Cargo.toml");
+        let manifests: Vec<PathBuf> = glob::glob(&pattern.to_string_lossy())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .collect();
+        manifests.is_empty()
+            || manifests.iter().filter(|m| !excluded(m)).any(|path| {
+                fs::read_to_string(path)
+                    .ok()
+                    .and_then(|contents| Manifest::from_str(&contents).ok())
+                    .is_none_or(|manifest| {
+                        package_has_binaries(&manifest, path.parent().unwrap_or(root))
+                    })
+            })
     })
-}
-
-/// The member directories a `members` entry names, the way cargo expands it:
-/// a plain path is the member itself (present or not, so a missing one isn't
-/// mistaken for an absent one), a glob is every matching directory that holds
-/// a `Cargo.toml`. `None` for glob syntax this doesn't implement.
-fn expand_member(root: &Path, pattern: &str) -> Option<Vec<std::path::PathBuf>> {
-    if !pattern.contains(['*', '?']) {
-        return Some(vec![root.join(pattern)]);
-    }
-    if pattern.contains(['[', ']', '{', '}', '\\']) || pattern.contains("**") {
-        return None;
-    }
-    let mut dirs = vec![root.to_path_buf()];
-    for segment in pattern.split('/').filter(|s| !s.is_empty() && *s != ".") {
-        dirs = if segment.contains(['*', '?']) {
-            dirs.iter()
-                .filter_map(|dir| fs::read_dir(dir).ok())
-                .flat_map(|entries| entries.flatten())
-                .filter(|entry| {
-                    entry
-                        .file_name()
-                        .to_str()
-                        .is_some_and(|name| wildcard_match(segment, name))
-                })
-                .map(|entry| entry.path())
-                .filter(|path| path.is_dir())
-                .collect()
-        } else {
-            dirs.iter().map(|dir| dir.join(segment)).collect()
-        };
-    }
-    Some(
-        dirs.into_iter()
-            .filter(|dir| dir.join("Cargo.toml").is_file())
-            .collect(),
-    )
-}
-
-/// `*` matches any run of characters and `?` any one character
-fn wildcard_match(pattern: &str, name: &str) -> bool {
-    let pattern: Vec<char> = pattern.chars().collect();
-    let name: Vec<char> = name.chars().collect();
-    let (mut p, mut n) = (0, 0);
-    // Where the last `*` was, and how much of `name` it has taken so far
-    let mut star: Option<(usize, usize)> = None;
-    while n < name.len() {
-        match pattern.get(p) {
-            Some('*') => {
-                star = Some((p, n));
-                p += 1;
-            }
-            Some(&c) if c == '?' || c == name[n] => {
-                p += 1;
-                n += 1;
-            }
-            _ => match star {
-                Some((sp, sn)) => {
-                    star = Some((sp, sn + 1));
-                    p = sp + 1;
-                    n = sn + 1;
-                }
-                None => return false,
-            },
-        }
-    }
-    pattern[p..].iter().all(|&c| c == '*')
 }
 
 pub(super) fn gather(path: &Path) -> Option<RustFacts> {
@@ -576,6 +518,10 @@ mod tests {
         assert!(has_binaries(r#"members = ["crates/*"]"#, &mixed));
         assert!(has_binaries(r#"members = ["crates/c?i"]"#, &mixed));
         assert!(!has_binaries(r#"members = ["crates/a*"]"#, &mixed));
+        assert!(has_binaries(r#"members = ["crates/[a-c]*"]"#, &mixed));
+        assert!(!has_binaries(r#"members = ["crates/[ab]"]"#, &mixed));
+        assert!(has_binaries(r#"members = ["**/cli"]"#, &mixed));
+        assert!(!has_binaries(r#"members = ["**/a"]"#, &mixed));
         let bin_dir = [("tools/x", "src/bin/x.rs")];
         assert!(has_binaries(r#"members = ["./tools/*/"]"#, &bin_dir));
 
@@ -592,7 +538,8 @@ mod tests {
         assert!(!gather(dir.path()).unwrap().has_binaries);
 
         // What can't be told counts as a binary: a member that isn't there,
-        // a manifest that doesn't parse, glob syntax beyond `*` and `?`
+        // a pattern that is invalid or matches nothing, a manifest that
+        // doesn't parse
         assert!(has_binaries(
             r#"members = ["crates/a", "crates/gone"]"#,
             &libs
@@ -600,8 +547,28 @@ mod tests {
         let dir = workspace(r#"members = ["crates/*"]"#, &libs);
         fs::write(dir.path().join("crates/b/Cargo.toml"), "not toml [").unwrap();
         assert!(gather(dir.path()).unwrap().has_binaries);
-        assert!(has_binaries(r#"members = ["crates/[ab]"]"#, &libs));
-        assert!(has_binaries(r#"members = ["**/a"]"#, &libs));
+        assert!(has_binaries(r#"members = ["crates/[ab"]"#, &libs));
+        assert!(has_binaries(r#"members = ["gone/*"]"#, &libs));
+    }
+
+    #[test]
+    fn test_project_path_is_not_part_of_the_member_glob() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("app [v2]*");
+        fs::create_dir_all(root.join("crates/a/src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/a/Cargo.toml"),
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(root.join("crates/a/src/lib.rs"), "").unwrap();
+        // An unmatched root would leave the entry empty, which counts as one
+        assert!(!gather(&root).unwrap().has_binaries);
     }
 
     #[test]
@@ -613,26 +580,6 @@ mod tests {
         fs::create_dir(dir.path().join("src")).unwrap();
         fs::write(dir.path().join("src/lib.rs"), "").unwrap();
         assert!(!gather(dir.path()).unwrap().has_binaries);
-    }
-
-    #[test]
-    fn test_wildcard_match() {
-        for (pattern, name, matches) in [
-            ("*", "anything", true),
-            ("*", "", true),
-            ("a*", "abc", true),
-            ("a*", "ba", false),
-            ("*-cli", "app-cli", true),
-            ("*-cli", "app-cli-x", false),
-            ("a*b*c", "axxbyyc", true),
-            ("a*b*c", "axxbyy", false),
-            ("a?c", "abc", true),
-            ("a?c", "ac", false),
-            ("abc", "abc", true),
-            ("abc", "abd", false),
-        ] {
-            assert_eq!(wildcard_match(pattern, name), matches, "{pattern} {name}");
-        }
     }
 
     #[test]
