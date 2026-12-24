@@ -1,4 +1,4 @@
-use super::{with_versions, Rule};
+use super::{nearest_package, with_versions, Rule};
 use crate::config::Platform;
 use crate::detection::{NodeFacts, NodePackageManager, ProjectFacts};
 use crate::ir::{Job, Shell, Stage, Step};
@@ -50,32 +50,16 @@ fn shell(n: &NodeFacts, package: &str) -> Shell {
 /// `engine-strict` is set), so a fixed default fails every job's install step
 /// for a project that needs a newer line (`"engines": {"node": ">=24"}`) or
 /// names one exactly (`26.x`). The default stands whenever the project
-/// allows it; otherwise the nearest major it does allow is used, the newer on
-/// a tie. A range this can't read, or one no listed major satisfies, keeps
-/// the default — the package manager will report it more clearly than a
-/// guess would.
+/// allows it; otherwise [`nearest_package`] picks among the majors it does
+/// allow.
 fn package(n: &NodeFacts) -> &'static str {
     if n.package_manager == NodePackageManager::Bun {
         return BUN_PACKAGE;
     }
-    let default = || {
-        PACKAGES
-            .iter()
-            .find(|(major, _)| *major == DEFAULT_MAJOR)
-            .map(|(_, package)| *package)
-            .expect("the default major has a package")
-    };
-    let Some(range) = n.engines_node.as_deref() else {
-        return default();
-    };
-    let mut nearest = PACKAGES.to_vec();
-    nearest.sort_by_key(|&(major, _)| (major.abs_diff(DEFAULT_MAJOR), std::cmp::Reverse(major)));
-    nearest
-        .into_iter()
-        .map(|(major, package)| allows(range, major).map(|ok| ok.then_some(package)))
-        .collect::<Option<Vec<_>>>()
-        .and_then(|admitted| admitted.into_iter().flatten().next())
-        .unwrap_or_else(default)
+    let range = n.engines_node.as_deref();
+    nearest_package(&PACKAGES, DEFAULT_MAJOR, |major| {
+        range.is_none_or(|range| allows(range, major) == Some(true))
+    })
 }
 
 /// Whether the node-semver range `range` admits some release of Node

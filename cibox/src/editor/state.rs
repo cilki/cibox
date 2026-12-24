@@ -5,7 +5,7 @@ use crate::detection::ProjectFacts;
 use crate::editor::ui::PreviewDiff;
 use crate::error::Result;
 use crate::generator::JobFilter;
-use crate::rules::{clean_versions, resolve, ResolvedRule};
+use crate::rules::{clean_list, resolve, ResolvedRule};
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -369,24 +369,20 @@ impl EditorState {
                 {
                     Some(Vec::new())
                 } else {
-                    let platforms = comma_list(value, docker_platform::coerce_platform);
-                    (!platforms.is_empty())
-                        .then_some(platforms)
+                    comma_list(value, docker_platform::coerce_platform)
                         .filter(|platforms| *platforms != docker_platform::default_platforms())
                 };
             }
             TextKnob::AurPackages => {
-                let packages = comma_list(value, |name| {
+                self.config.aur_release.packages = comma_list(value, |name| {
                     Some(crate::config::aur::coerce_package_name(name))
-                });
-                self.config.aur_release.packages = (!packages.is_empty())
-                    .then_some(packages)
-                    .filter(|packages| *packages != self.default_aur_packages());
+                })
+                .filter(|packages| *packages != self.default_aur_packages());
             }
             // `2086` and `sc2086` become `SC2086`; anything else is dropped
             TextKnob::ShellcheckExclude => {
-                let codes = comma_list(value, crate::config::shellcheck::coerce_code);
-                self.config.shellcheck.exclude = (!codes.is_empty()).then_some(codes);
+                self.config.shellcheck.exclude =
+                    comma_list(value, crate::config::shellcheck::coerce_code);
             }
             // A path cannot be coerced into a different one that still
             // exists, so an invalid dir clears the override instead
@@ -397,11 +393,10 @@ impl EditorState {
                     .filter(|v| *v != self.default_android_dir());
             }
             TextKnob::AndroidAptPackages => {
-                let packages = comma_list(value, |name| {
+                self.config.android_build.apt_packages = comma_list(value, |name| {
                     let name = name.to_ascii_lowercase();
                     crate::config::android::is_valid_apt_package(&name).then_some(name)
                 });
-                self.config.android_build.apt_packages = (!packages.is_empty()).then_some(packages);
             }
             TextKnob::AndroidToolchain => {
                 self.config.android_build.rust_toolchain = Some(value.to_string())
@@ -715,7 +710,7 @@ impl EditorState {
                 // An entry parse_config would reject is dropped the same
                 // way, so the editor never saves a cibox.ron that `cibox
                 // update` then refuses to read.
-                let mut versions = clean_versions(Some(&versions));
+                let mut versions = clean_list(&versions);
                 versions.retain(|v| crate::config::is_valid_version(rule_id, v));
                 self.config
                     .set_versions_override(rule_id, (!versions.is_empty()).then_some(versions));
@@ -853,15 +848,11 @@ impl EditorState {
 /// `entry`, which returns the value to store or `None` to drop it, and the
 /// result is normalized exactly as `rules::resolve` would — empties dropped,
 /// duplicates collapsed — so what the preview shows is what the saved file
-/// means.
-fn comma_list(value: &str, entry: impl Fn(&str) -> Option<String>) -> Vec<String> {
-    let entries: Vec<String> = value
-        .split(',')
-        .map(str::trim)
-        .filter(|raw| !raw.is_empty())
-        .filter_map(entry)
-        .collect();
-    clean_versions(Some(&entries))
+/// means. `None` when nothing is left, which removes the override.
+fn comma_list(value: &str, entry: impl Fn(&str) -> Option<String>) -> Option<Vec<String>> {
+    let raw = value.split(',').map(str::trim).filter(|raw| !raw.is_empty());
+    let entries = clean_list(raw.filter_map(entry));
+    (!entries.is_empty()).then_some(entries)
 }
 
 #[cfg(test)]

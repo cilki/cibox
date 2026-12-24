@@ -1,4 +1,4 @@
-use super::Rule;
+use super::{clean_list, Rule};
 use crate::config::image::{registry_host, with_tag_suffix};
 use crate::config::docker_platform;
 use crate::detection::ProjectFacts;
@@ -311,7 +311,7 @@ impl Rule for DockerRelease {
 
     fn jobs(&self, facts: &ProjectFacts) -> Vec<Job> {
         let (windows, linux): (Vec<String>, Vec<String>) =
-            docker_platform::normalize(&self.platforms)
+            clean_list(&self.platforms)
                 .into_iter()
                 .partition(|p| docker_platform::is_windows(p));
 

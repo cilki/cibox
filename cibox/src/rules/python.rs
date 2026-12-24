@@ -1,13 +1,12 @@
-use super::{with_versions, Rule};
+use super::{nearest_package, with_versions, Rule};
 use crate::detection::ProjectFacts;
 use crate::ir::{Job, Shell, Stage, Step};
 use pep440_rs::{release_specifiers_to_ranges, VersionSpecifier, VersionSpecifiers};
 
-/// The nixpkgs attributes of the Python releases to choose from, oldest
-/// first: the ones nixpkgs carries. `PACKAGES[i]` is Python
-/// 3.`(FIRST_MINOR + i)`
-const PACKAGES: [&str; 4] = ["python311", "python312", "python313", "python314"];
-const FIRST_MINOR: u64 = 11;
+/// The Python 3 minors to choose from and their nixpkgs attributes, oldest
+/// first: the ones nixpkgs carries
+const PACKAGES: [(u64, &str); 4] =
+    [(11, "python311"), (12, "python312"), (13, "python313"), (14, "python314")];
 /// The minor used whenever the project doesn't rule it out
 const DEFAULT_MINOR: u64 = 12;
 
@@ -51,37 +50,24 @@ fn is_python(facts: &ProjectFacts) -> bool {
 /// before it reads a single other dependency.
 ///
 /// The minor aimed for is the one `.python-version` pins, else the default.
-/// It stands whenever the project allows it; otherwise the nearest minor it
-/// does allow is used, the newer on a tie. A pin outside the listed releases
-/// gets the nearest one listed. A specifier this can't read, or one no
-/// listed release satisfies, keeps the minor aimed for — pip will report it
-/// more clearly than a guess would.
+/// It stands whenever the project allows it; otherwise [`nearest_package`]
+/// picks among the minors it does allow. A pin outside the listed releases
+/// gets the nearest one listed.
 pub(crate) fn package(facts: &ProjectFacts) -> &'static str {
     let py = facts.python.as_ref();
-    // The specifier and the grammar it is written in. `[project]
-    // requires-python` first: Poetry 2 itself reads it before the legacy
-    // dependency when a project carries both
-    type Admits = fn(&str, u64) -> Option<bool>;
-    let spec: Option<(&str, Admits)> =
-        py.and_then(|py| match (&py.requires_python, &py.poetry_python) {
-            (Some(spec), _) => Some((spec.as_str(), allows as Admits)),
-            (None, Some(spec)) => Some((spec.as_str(), poetry_allows as Admits)),
-            (None, None) => None,
-        });
+    let requires_python = py.and_then(|py| py.requires_python.as_deref());
+    let poetry_python = py.and_then(|py| py.poetry_python.as_deref());
     let target = py.and_then(|py| py.pinned_minor).unwrap_or(DEFAULT_MINOR);
-    let mut nearest: Vec<u64> = (FIRST_MINOR..FIRST_MINOR + PACKAGES.len() as u64).collect();
-    nearest.sort_by_key(|&m| (m.abs_diff(target), std::cmp::Reverse(m)));
-    let fallback = nearest[0];
-    let minor = match spec {
-        None => fallback,
-        Some((spec, admits)) => nearest
-            .into_iter()
-            .map(|m| admits(spec, m).map(|ok| ok.then_some(m)))
-            .collect::<Option<Vec<_>>>()
-            .and_then(|admitted| admitted.into_iter().flatten().next())
-            .unwrap_or(fallback),
-    };
-    PACKAGES[(minor - FIRST_MINOR) as usize]
+    nearest_package(&PACKAGES, target, |minor| {
+        // `[project] requires-python` first: Poetry 2 itself reads it before
+        // the legacy dependency when a project carries both
+        let admitted = match (requires_python, poetry_python) {
+            (Some(spec), _) => allows(spec, minor),
+            (None, Some(spec)) => poetry_allows(spec, minor),
+            (None, None) => Some(true),
+        };
+        admitted == Some(true)
+    })
 }
 
 /// Whether the PEP 440 specifier `spec` admits Python 3.<minor>, or `None`

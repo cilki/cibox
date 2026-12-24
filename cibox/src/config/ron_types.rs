@@ -449,7 +449,7 @@ pub fn parse_config(ron_str: &str) -> Result<CiboxConfig> {
 /// Whether `version` is an entry the `versions` knob of the test rule
 /// `rule_id` can turn into a dev shell: for rust-test a toolchain rustup
 /// installs by that name, for the others a version that names a nixpkgs
-/// attribute. Blank entries are dropped by [`crate::rules::clean_versions`]
+/// attribute. Blank entries are dropped by [`crate::rules::clean_list`]
 /// and so are accepted.
 pub fn is_valid_version(rule_id: &str, version: &str) -> bool {
     use crate::config::nix;

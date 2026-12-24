@@ -78,17 +78,36 @@ pub struct ResolvedRule {
     pub enabled: bool,
 }
 
-/// Normalize a configured versions list: trim, drop empties, dedupe
-/// preserving order. Duplicate matrix legs would waste CI time.
-pub(crate) fn clean_versions(versions: Option<&Vec<String>>) -> Vec<String> {
+/// Normalize a configured list: trim, drop empties, dedupe preserving order.
+/// Duplicate matrix legs or release jobs would waste CI time.
+pub(crate) fn clean_list<S: AsRef<str>>(items: impl IntoIterator<Item = S>) -> Vec<String> {
     let mut cleaned: Vec<String> = Vec::new();
-    for v in versions.into_iter().flatten() {
-        let v = v.trim();
-        if !v.is_empty() && !cleaned.iter().any(|c| c == v) {
-            cleaned.push(v.to_string());
+    for item in items {
+        let item = item.as_ref().trim();
+        if !item.is_empty() && !cleaned.iter().any(|c| c == item) {
+            cleaned.push(item.to_string());
         }
     }
     cleaned
+}
+
+/// The package of the release to run a project on, out of `packages` as
+/// (release, nixpkgs attribute) pairs: the one nearest to `target` that the
+/// project `admits`, the newer on a tie. When it admits none of them, or
+/// states a range that can't be read, the nearest one is used regardless: the
+/// package manager will report the problem more clearly than a guess would.
+pub(crate) fn nearest_package(
+    packages: &[(u64, &'static str)],
+    target: u64,
+    admits: impl Fn(u64) -> bool,
+) -> &'static str {
+    let mut nearest = packages.to_vec();
+    nearest.sort_by_key(|&(release, _)| (release.abs_diff(target), std::cmp::Reverse(release)));
+    nearest
+        .iter()
+        .find(|&&(release, _)| admits(release))
+        .unwrap_or(&nearest[0])
+        .1
 }
 
 /// Apply a rule's toolchain-version knob to the job it emits: no versions
@@ -166,15 +185,8 @@ impl Rule for WithNix {
 /// name that isn't one is dropped rather than pasted in; `parse_config` has
 /// already rejected any the user wrote.
 pub fn nix_packages(config: &CiboxConfig) -> Vec<String> {
-    let names: Vec<String> = config
-        .nix
-        .packages
-        .iter()
-        .flatten()
-        .filter(|name| crate::config::nix::is_valid_package(name.trim()))
-        .cloned()
-        .collect();
-    clean_versions(Some(&names))
+    let names = config.nix.packages.iter().flatten();
+    clean_list(names.filter(|name| crate::config::nix::is_valid_package(name.trim())))
 }
 
 /// The image name the docker rules build and push, in effect for this
@@ -229,7 +241,7 @@ fn docker_hub_path(slug: &str) -> String {
 /// outright; anything that still gets this far is sanitized rather than
 /// pasted into a command.
 pub fn aur_packages(facts: &ProjectFacts, config: &CiboxConfig) -> Vec<String> {
-    let configured = clean_versions(config.aur_release.packages.as_ref());
+    let configured = clean_list(config.aur_release.packages.iter().flatten());
     if !configured.is_empty() {
         return configured
             .iter()
@@ -250,14 +262,8 @@ pub fn aur_packages(facts: &ProjectFacts, config: &CiboxConfig) -> Vec<String> {
 /// is dropped rather than pasted in — `parse_config` has already rejected
 /// any the user wrote, so only a config built in memory gets that far.
 pub fn shellcheck_exclude(config: &CiboxConfig) -> Vec<String> {
-    let codes: Vec<String> = config
-        .shellcheck
-        .exclude
-        .iter()
-        .flatten()
-        .filter_map(|code| crate::config::shellcheck::coerce_code(code))
-        .collect();
-    clean_versions(Some(&codes))
+    let codes = config.shellcheck.exclude.iter().flatten();
+    clean_list(codes.filter_map(|code| crate::config::shellcheck::coerce_code(code)))
 }
 
 /// Build every rule with its knobs resolved (facts-derived defaults overlaid
@@ -267,7 +273,7 @@ pub fn resolve(facts: &ProjectFacts, config: &CiboxConfig) -> Vec<ResolvedRule> 
 
     let rules: Vec<Box<dyn Rule>> = vec![
         Box::new(RustTest {
-            versions: clean_versions(config.rust_test.versions.as_ref()),
+            versions: clean_list(config.rust_test.versions.iter().flatten()),
         }),
         Box::new(RustFmt),
         Box::new(RustClippy),
@@ -279,19 +285,19 @@ pub fn resolve(facts: &ProjectFacts, config: &CiboxConfig) -> Vec<ResolvedRule> 
         Box::new(RustBuild),
         Box::new(RustRelease),
         Box::new(PythonTest {
-            versions: clean_versions(config.python_test.versions.as_ref()),
+            versions: clean_list(config.python_test.versions.iter().flatten()),
         }),
         Box::new(PythonLint),
         Box::new(PythonFmt),
         Box::new(PythonRelease),
         Box::new(GoTest {
-            versions: clean_versions(config.go_test.versions.as_ref()),
+            versions: clean_list(config.go_test.versions.iter().flatten()),
         }),
         Box::new(GoBuild),
         Box::new(GoLint),
         Box::new(GoAudit),
         Box::new(NodeTest {
-            versions: clean_versions(config.node_test.versions.as_ref()),
+            versions: clean_list(config.node_test.versions.iter().flatten()),
         }),
         Box::new(NodeLint),
         Box::new(NodeTypecheck),
@@ -323,7 +329,7 @@ pub fn resolve(facts: &ProjectFacts, config: &CiboxConfig) -> Vec<ResolvedRule> 
         }),
         Box::new(AndroidBuild {
             dir: config.android_build.dir.clone(),
-            apt_packages: clean_versions(config.android_build.apt_packages.as_ref()),
+            apt_packages: clean_list(config.android_build.apt_packages.iter().flatten()),
             rust_toolchain: config.android_build.rust_toolchain.clone(),
         }),
     ];

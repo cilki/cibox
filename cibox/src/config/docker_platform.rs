@@ -56,17 +56,6 @@ pub fn coerce_platform(raw: &str) -> Option<String> {
     is_valid_platform(&platform).then_some(platform)
 }
 
-/// `platforms` without duplicates, in the order first written
-pub fn normalize(platforms: &[String]) -> Vec<String> {
-    let mut seen = Vec::with_capacity(platforms.len());
-    for platform in platforms {
-        if !seen.contains(platform) {
-            seen.push(platform.clone());
-        }
-    }
-    seen
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -125,13 +114,11 @@ mod tests {
     }
 
     #[test]
-    fn test_coerce_and_normalize() {
+    fn test_coerce_platform() {
         assert_eq!(
             coerce_platform(" Linux/ARM64 ").as_deref(),
             Some("linux/arm64")
         );
         assert_eq!(coerce_platform("linux arm64"), None);
-        let list = ["linux/arm64", "linux/amd64", "linux/arm64"].map(String::from);
-        assert_eq!(normalize(&list), ["linux/arm64", "linux/amd64"]);
     }
 }
