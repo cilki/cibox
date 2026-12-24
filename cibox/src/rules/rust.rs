@@ -43,6 +43,22 @@ fn install_toolchain(components: &[&str]) -> Step {
     )
 }
 
+/// Like [`install_toolchain`], for a job that has to run on the toolchain its
+/// shell names even though the project's rust-toolchain.toml pins another.
+/// rustup ranks a directory override above that file, and downloads the
+/// toolchain when it is set.
+fn override_toolchain() -> Step {
+    Step::run(
+        "Install Rust",
+        format!("rustup set profile minimal && rustup override set \"${TOOLCHAIN_VAR}\""),
+    )
+}
+
+/// The channel the project's rust-toolchain.toml pins, if any
+fn pinned_channel(facts: &ProjectFacts) -> Option<&str> {
+    facts.rust.as_ref()?.pinned_channel.as_deref()
+}
+
 /// Where cargo keeps its registry/git downloads and `cargo install` binaries.
 /// By default that is `~/.cargo`, which no backend can cache: GitLab rejects
 /// cache paths outside the project directory, and the others would need an
@@ -106,7 +122,14 @@ impl Rule for RustTest {
         is_rust(facts)
     }
 
-    fn jobs(&self, _facts: &ProjectFacts) -> Vec<Job> {
+    fn jobs(&self, facts: &ProjectFacts) -> Vec<Job> {
+        // With a pinned toolchain in effect, every configured version would
+        // test on that one
+        let install = if !self.versions.is_empty() && pinned_channel(facts).is_some() {
+            override_toolchain()
+        } else {
+            install_toolchain(&[])
+        };
         let job = with_cargo_cache(
             Job::new(self.id(), self.name(), Stage::Test)
                 .with_shell(shell(DEFAULT_TOOLCHAIN))
@@ -116,7 +139,7 @@ impl Rule for RustTest {
         )
         .with_steps(vec![
             Step::checkout(),
-            install_toolchain(&[]),
+            install,
             Step::run("Run tests", "cargo test --all-features"),
         ]);
         vec![with_versions(job, &self.versions, shell)]
@@ -247,7 +270,13 @@ impl Rule for RustDoc {
         is_rust(facts)
     }
 
-    fn jobs(&self, _facts: &ProjectFacts) -> Vec<Job> {
+    fn jobs(&self, facts: &ProjectFacts) -> Vec<Job> {
+        // A nightly the project pins does as well as the newest, and comes
+        // with the targets and components its toolchain file lists
+        let install = match pinned_channel(facts) {
+            Some(channel) if !channel.starts_with("nightly") => override_toolchain(),
+            _ => install_toolchain(&[]),
+        };
         vec![with_cargo_cache(
             Job::new(self.id(), self.name(), Stage::Lint)
                 // docsrs cfg (e.g. doc_cfg annotations) needs a nightly
@@ -261,7 +290,7 @@ impl Rule for RustDoc {
         )
         .with_steps(vec![
             Step::checkout(),
-            install_toolchain(&[]),
+            install,
             Step::run("Build docs", "cargo doc --no-deps --all-features"),
         ])]
     }
@@ -1023,6 +1052,38 @@ mod tests {
                 assert!(!shell.env.iter().any(|(k, _)| k == "RUSTUP_TOOLCHAIN"), "{id}");
             }
             assert!(shells > 0, "{id}");
+        }
+    }
+
+    /// A rust-toolchain.toml decides the toolchain of every job except the
+    /// ones that name their own: rust-doc, which only works on a nightly, and
+    /// rust-test with `versions` configured
+    #[test]
+    fn test_jobs_that_need_their_own_toolchain_override_a_pinned_one() {
+        let default = install_toolchain(&[]);
+        let forced = Step::run(
+            "Install Rust",
+            "rustup set profile minimal && rustup override set \"$CIBOX_RUST_TOOLCHAIN\"",
+        );
+        let versions = RustTest {
+            versions: vec!["1.85".to_string(), "beta".to_string()],
+        };
+        for (channel, doc, matrix) in [
+            (None, &default, &default),
+            (Some("1.88"), &forced, &forced),
+            (Some("nightly-2026-01-01"), &default, &forced),
+        ] {
+            let facts = ProjectFacts {
+                rust: Some(crate::detection::RustFacts {
+                    pinned_channel: channel.map(str::to_string),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert_eq!(&RustDoc.jobs(&facts)[0].steps[1], doc, "{channel:?}");
+            assert_eq!(&versions.jobs(&facts)[0].steps[1], matrix, "{channel:?}");
+            assert_eq!(RustTest::default().jobs(&facts)[0].steps[1], default, "{channel:?}");
+            assert_eq!(RustBuild.jobs(&facts)[0].steps[1], default, "{channel:?}");
         }
     }
 

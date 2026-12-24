@@ -224,6 +224,9 @@ What the shells hold:
 - Rust jobs get `rustup`, not a rustc from nixpkgs, which lags stable. The
   "Install Rust" step makes the shell's toolchain rustup's default. It is a
   default, not an override, so a project's `rust-toolchain.toml` still wins.
+  Two jobs override a channel pinned there (`rustup override set`), because
+  they name a toolchain of their own: `rust-test` with `versions` configured,
+  and `rust-doc`, which needs a nightly, unless the pinned one is a nightly.
 - Python jobs that install with pip get the interpreter and a shell hook
   that creates and activates a virtualenv in `$HOME`, because pip can't
   install into the read-only nix store. The ruff jobs get `ruff` alone.

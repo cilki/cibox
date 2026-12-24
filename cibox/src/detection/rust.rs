@@ -27,6 +27,31 @@ pub struct RustFacts {
     /// under `src/bin/`. A crate is commonly both: a library with a thin
     /// `src/main.rs` over it still builds an executable.
     pub has_binaries: bool,
+    /// The channel the project's rust-toolchain.toml pins, verbatim, see
+    /// [`pinned_channel`]
+    pub pinned_channel: Option<String>,
+}
+
+/// The toolchain channel ("1.88", "nightly-2026-01-01") pinned by the
+/// project's toolchain file, which rustup prefers over its default toolchain
+/// for every cargo run in the project. Like rustup, this reads
+/// `rust-toolchain` before `rust-toolchain.toml` and takes a bare channel on
+/// a line of its own in the former. A file that only lists components or
+/// targets pins nothing.
+fn pinned_channel(path: &Path) -> Option<String> {
+    let bare = fs::read_to_string(path.join("rust-toolchain")).ok();
+    if let Some(channel) = bare.as_deref().map(str::trim) {
+        if !channel.is_empty() && channel.lines().count() == 1 {
+            return Some(channel.to_string());
+        }
+    }
+    bare.or_else(|| fs::read_to_string(path.join("rust-toolchain.toml")).ok())?
+        .parse::<toml::Table>()
+        .ok()?
+        .get("toolchain")?
+        .get("channel")?
+        .as_str()
+        .map(str::to_string)
 }
 
 /// Whether `src/bin/` holds an auto-discovered binary target: a `.rs` file,
@@ -119,6 +144,7 @@ pub(super) fn gather(path: &Path) -> Option<RustFacts> {
         has_features: !manifest.features.is_empty(),
         is_library: manifest.lib.is_some() || path.join("src/lib.rs").is_file(),
         has_binaries,
+        pinned_channel: pinned_channel(path),
     })
 }
 
@@ -253,6 +279,47 @@ mod tests {
             .unwrap();
             assert_eq!(facts.msrv, None, "rust-version {rust_version:?}");
             assert_eq!(facts.package_name.as_deref(), Some("lib"));
+        }
+    }
+
+    #[test]
+    fn test_pinned_channel_from_the_toolchain_file() {
+        let toml = |channel: &str| format!("[toolchain]\nchannel = \"{channel}\"\n");
+        for (files, expected) in [
+            (vec![], None),
+            (vec![("rust-toolchain.toml", toml("1.88"))], Some("1.88")),
+            // The older name takes either format
+            (vec![("rust-toolchain", toml("beta"))], Some("beta")),
+            (vec![("rust-toolchain", "1.88.0\n".to_string())], Some("1.88.0")),
+            // and is the one rustup reads when both are there
+            (
+                vec![
+                    ("rust-toolchain", "1.88.0\n".to_string()),
+                    ("rust-toolchain.toml", toml("nightly")),
+                ],
+                Some("1.88.0"),
+            ),
+            // Components alone leave the default toolchain in effect
+            (
+                vec![(
+                    "rust-toolchain.toml",
+                    "[toolchain]\ncomponents = [\"clippy\"]\n".to_string(),
+                )],
+                None,
+            ),
+            (vec![("rust-toolchain.toml", "not toml".to_string())], None),
+        ] {
+            let dir = tempdir().unwrap();
+            fs::write(
+                dir.path().join("Cargo.toml"),
+                "[package]\nname = \"a\"\nversion = \"0.1.0\"\n",
+            )
+            .unwrap();
+            for (name, contents) in &files {
+                fs::write(dir.path().join(name), contents).unwrap();
+            }
+            let facts = gather(dir.path()).unwrap();
+            assert_eq!(facts.pinned_channel.as_deref(), expected, "{files:?}");
         }
     }
 
