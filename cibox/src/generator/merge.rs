@@ -25,7 +25,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::path::Path;
 use std::str::FromStr;
-use yaml_edit::{AsYaml, Document, Mapping, YamlFile, YamlNode};
+use yaml_edit::{AsYaml, Document, Mapping, SyntaxKind, YamlFile, YamlNode};
 
 /// One replacement the text phase makes: the byte span it covers in the
 /// pipeline's text, and what goes there instead
@@ -640,6 +640,34 @@ fn body_span(jobs: &Mapping, text: &str, key: &str) -> Option<(Range<usize>, usi
     Some((line_start..body_end, start - line_start))
 }
 
+/// Whether an alias outside of a job's value refers to an anchor inside it,
+/// as in a user's own job sharing the `cache: &cache` of a managed one.
+/// Rewriting the body's lines would drop the anchor and leave the alias
+/// undefined, which makes the whole file invalid YAML.
+fn lends_anchor(jobs: &Mapping, key: &str) -> bool {
+    let value = jobs.get(key);
+    let Some(value) = value.as_ref().and_then(YamlNode::as_node) else {
+        return false;
+    };
+    let anchors: Vec<String> = value
+        .descendants_with_tokens()
+        .filter_map(|element| element.into_token())
+        .filter(|token| token.kind() == SyntaxKind::ANCHOR)
+        .map(|token| token.text().replacen('&', "*", 1))
+        .collect();
+    if anchors.is_empty() {
+        return false;
+    }
+    let document = value.ancestors().last().expect("a node is its own ancestor");
+    let lent = document
+        .descendants_with_tokens()
+        .filter_map(|element| element.into_token())
+        .filter(|token| token.kind() == SyntaxKind::REFERENCE)
+        .filter(|token| !value.text_range().contains_range(token.text_range()))
+        .any(|token| anchors.iter().any(|anchor| anchor == token.text()));
+    lent
+}
+
 /// Decide the fate of every job in the region: a text replacement where the
 /// job's body is a block the text can address, an entry in [`JobOps`] for
 /// the tree phase otherwise. Also counts the jobs cibox leaves alone.
@@ -653,6 +681,10 @@ fn body_span(jobs: &Mapping, text: &str, key: &str) -> Option<(Range<usize>, usi
 /// and conforming one whose body is not a block of its own (a `job: {…}`
 /// one-liner, say), is the tree's work; so is the whole region when the user
 /// wrote it in flow style, which the tree phase then refuses outright.
+///
+/// So is a job with an anchor that is used outside of it ([`lends_anchor`]):
+/// replacing or removing a value on the tree hands the anchored content on to
+/// the first alias that needs it, which outweighs the lost blank line.
 fn conform_jobs(
     region: &JobsRegion,
     text: &str,
@@ -677,7 +709,8 @@ fn conform_jobs(
         if get(&region.values, key) == Some(canonical) {
             continue;
         }
-        match addressable.and_then(|jobs| body_span(jobs, text, key)) {
+        let rewritable = addressable.filter(|jobs| !lends_anchor(jobs, key));
+        match rewritable.and_then(|jobs| body_span(jobs, text, key)) {
             Some((span, indent)) => {
                 edits.push((span, indent_by(&serde_yaml::to_string(canonical)?, indent)))
             }
@@ -2172,6 +2205,69 @@ jobs:
         assert_eq!((counts.conformed, counts.disabled), (1, 1), "{}", content);
         assert!(content.contains("\n  # rust-fmt:\n"), "{}", content);
         assert!(!content.contains("\n# rust-fmt:\n"), "{}", content);
+    }
+
+    /// A user's job may share part of a managed one through a YAML anchor.
+    /// Conforming the managed job drops the anchor, and an alias left without
+    /// one makes the file invalid, so the user's job gets the content itself.
+    #[test]
+    fn test_conform_keeps_aliases_into_the_job_resolving() {
+        let facts = cargo_facts();
+        let resolved = resolve(&facts, &CiboxConfig::default());
+        let filter = no_selection(&resolved);
+        let values = |text: &str| -> Value { serde_yaml::from_str(text).unwrap() };
+
+        let github = r#"name: CI
+on: [push]
+jobs:
+  rust-test:
+    runs-on: ubuntu-latest
+    env: &env
+      STALE: "1"
+    steps:
+      - &checkout
+        uses: actions/checkout@v3
+      - run: echo stale
+  mine:
+    runs-on: ubuntu-latest
+    env: *env
+    steps:
+      - *checkout
+      - run: echo mine
+"#;
+        let gitlab = r#"stages: [test]
+rust-test:
+  stage: test
+  cache: &cache
+    key: stale
+    paths: [target/]
+  script:
+  - echo stale
+mine:
+  stage: test
+  cache: *cache
+  script:
+  - echo mine
+"#;
+        for (platform, existing) in [(Platform::GitHub, github), (Platform::GitLab, gitlab)] {
+            let file = plan(&facts, &resolved, platform).unwrap().swap_remove(0);
+            let (content, counts) =
+                merged(merge_file(platform, &file, &filter, existing).unwrap());
+            assert_eq!((counts.conformed, counts.preserved), (1, 1), "{content}");
+            assert!(!content.contains("echo stale"), "{content}");
+
+            let (before, after) = (values(existing), values(&content));
+            let mine = |doc: &Value| match platform {
+                Platform::GitLab => doc["mine"].clone(),
+                _ => doc["jobs"]["mine"].clone(),
+            };
+            assert!(mine(&before).is_mapping(), "fixture rot");
+            assert_eq!(mine(&after), mine(&before), "{content}");
+            assert!(matches!(
+                merge_file(platform, &file, &filter, &content).unwrap(),
+                MergeOutcome::Unchanged
+            ));
+        }
     }
 
     #[test]
