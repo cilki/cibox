@@ -26,7 +26,7 @@ use crate::ir::{Job, MatrixEntry, Shell};
 pub use android::AndroidBuild;
 pub use aur::AurRelease;
 pub use cmake::{CmakeBuild, CmakeFmt, CmakeTest};
-pub use docker::{DockerBuild, DockerRelease};
+pub use docker::{DockerBuild, DockerImage, DockerRelease};
 pub use gitleaks::Gitleaks;
 pub use go::{GoAudit, GoBuild, GoLint, GoTest};
 pub use node::{NodeFmt, NodeLint, NodeTest, NodeTypecheck};
@@ -203,11 +203,6 @@ pub fn nix_packages(config: &CiboxConfig) -> Vec<String> {
 /// malformed knob outright; anything that still gets this far is sanitized
 /// rather than pasted into a command.
 pub fn docker_image(facts: &ProjectFacts, config: &CiboxConfig) -> String {
-    let configured = config
-        .docker_build
-        .image_name
-        .as_deref()
-        .or(config.docker_release.image_name.as_deref());
     let derived = || {
         facts
             .repo_slug
@@ -215,8 +210,39 @@ pub fn docker_image(facts: &ProjectFacts, config: &CiboxConfig) -> String {
             .map(docker_hub_path)
             .unwrap_or_else(|| facts.dir_name.clone())
     };
-    let raw = configured.map(str::to_string).unwrap_or_else(derived);
+    let raw = config
+        .docker_image_name()
+        .map(str::to_string)
+        .unwrap_or_else(derived);
     crate::config::image::coerce_reference(&raw)
+}
+
+/// Every image the docker rules build from the Dockerfile: the default one,
+/// from the last stage, then one per `targets` entry. A target with the
+/// default image's name says which stage that image is, instead of building
+/// it twice.
+///
+/// Like the image names, the stages end up in shell commands: one that isn't
+/// a stage name is dropped, though `parse_config` has already rejected any
+/// the user wrote.
+pub fn docker_images(facts: &ProjectFacts, config: &CiboxConfig) -> Vec<DockerImage> {
+    let mut images = vec![DockerImage {
+        name: docker_image(facts, config),
+        stage: None,
+    }];
+    for (stage, name) in config.docker_targets().into_iter().flatten() {
+        if !crate::config::image::is_valid_stage(stage) {
+            continue;
+        }
+        let name = crate::config::image::coerce_reference(name);
+        let stage = Some(stage.clone());
+        if name == images[0].name {
+            images[0].stage = stage;
+        } else {
+            images.push(DockerImage { name, stage });
+        }
+    }
+    images
 }
 
 /// The Docker Hub repository a remote slug maps to. A derived name carries
@@ -271,7 +297,7 @@ pub fn shellcheck_exclude(config: &CiboxConfig) -> Vec<String> {
 /// Build every rule with its knobs resolved (facts-derived defaults overlaid
 /// with config overrides) and compute its enabled state.
 pub fn resolve(facts: &ProjectFacts, config: &CiboxConfig) -> Vec<ResolvedRule> {
-    let docker_image = docker_image(facts, config);
+    let docker_images = docker_images(facts, config);
 
     let rules: Vec<Box<dyn Rule>> = vec![
         Box::new(RustTest {
@@ -311,10 +337,10 @@ pub fn resolve(facts: &ProjectFacts, config: &CiboxConfig) -> Vec<ResolvedRule> 
         Box::new(CmakeBuild),
         Box::new(CmakeFmt),
         Box::new(DockerBuild {
-            image: docker_image.clone(),
+            images: docker_images.clone(),
         }),
         Box::new(DockerRelease {
-            image: docker_image,
+            images: docker_images,
             platforms: config
                 .docker_release
                 .platforms
@@ -749,6 +775,53 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn test_docker_targets_flow_into_both_rules() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("Dockerfile"), "FROM alpine\n").unwrap();
+        let facts = crate::detection::gather_facts(dir.path());
+        let targets = |entries: &[(&str, &str)]| {
+            let own = |(stage, name): &(&str, &str)| (stage.to_string(), name.to_string());
+            Some(entries.iter().map(own).collect())
+        };
+
+        // Set on one rule, it applies to both
+        for on_release in [false, true] {
+            let mut config = CiboxConfig::default();
+            config.docker_build.image_name = Some("a/app".to_string());
+            let entries = targets(&[("server", "a/server"), ("bad; id", "a/bad")]);
+            if on_release {
+                config.docker_release.targets = entries;
+            } else {
+                config.docker_build.targets = entries;
+            }
+            let commands = docker_commands(&facts, &config);
+            for expected in [
+                "docker build -t a/app .",
+                "docker build --target server -t a/server .",
+                "--target server -t a/server:latest",
+            ] {
+                assert!(
+                    commands.iter().any(|c| c.contains(expected)),
+                    "{expected}: {commands:#?}"
+                );
+            }
+            assert!(!commands.iter().any(|c| c.contains("a/bad")), "{commands:#?}");
+        }
+
+        // A target named like the default image picks that image's stage
+        let mut config = CiboxConfig::default();
+        config.docker_build.image_name = Some("a/app".to_string());
+        config.docker_build.targets = targets(&[("runtime", "a/app")]);
+        assert_eq!(
+            docker_images(&facts, &config),
+            vec![DockerImage {
+                name: "a/app".to_string(),
+                stage: Some("runtime".to_string()),
+            }]
+        );
     }
 
     #[test]

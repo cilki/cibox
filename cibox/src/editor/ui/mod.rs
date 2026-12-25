@@ -371,8 +371,10 @@ fn panel_border(focused: bool, color: Color) -> Style {
 
 fn render_info_bar(f: &mut Frame, area: Rect, state: &EditorState) {
     // A save that failed takes the bar over: the toggle it belongs to is
-    // already drawn as applied, so this is the only place the loss shows
-    let (text, color, title) = match &state.save_error {
+    // already drawn as applied, so this is the only place the loss shows.
+    // So does the reason an edit was undone.
+    let error = state.save_error.as_ref().or(state.edit_error.as_ref());
+    let (text, color, title) = match error {
         Some(error) => (error.clone(), Color::Red, " Error "),
         None => {
             let description = state.current_description();
@@ -777,7 +779,7 @@ mod tests {
             line.trim_start_matches('│').to_string()
         };
 
-        for knob in ["image_name:", "sync_readme", "platforms:", "add version…"] {
+        for knob in ["image_name:", "targets:", "sync_readme", "platforms:", "add version…"] {
             let row = row(knob);
             assert!(row.starts_with("       "), "{knob}: {row:?}");
             assert!(!row.starts_with("        "), "{knob}: {row:?}");

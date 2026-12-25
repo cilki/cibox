@@ -472,9 +472,41 @@ is the image's owner (`example` for `ghcr.io/example/app`), and `GITHUB_TOKEN`
 is a personal access token the user adds as a project CI variable.
 
 `sync_readme` additionally pushes `README.md` to the Docker Hub repository
-description once the image is released, reusing the same two secrets. It is
-Docker Hub only — `ghcr.io` has no description API — and like the login it is
-skipped when the credentials aren't configured or there is no `README.md`.
+description of every image once it is released, reusing the same two secrets.
+It is Docker Hub only — `ghcr.io` has no description API — and like the login it
+is skipped when the credentials aren't configured or there is no `README.md`.
+
+#### Several images from one Dockerfile
+
+`targets` builds more images from the same Dockerfile, as a map from stage to
+image name:
+
+```ron
+(
+    docker_build: (
+        image_name: "example/app",
+        targets: {"server": "example/app-server"},
+    ),
+)
+```
+
+`image_name` stays the image of the Dockerfile's last stage, built without
+`--target`. A target with that same name builds it from the target's stage
+instead. Like `image_name`, `targets` applies to both docker rules whichever one
+sets it, and `docker_build` wins when both do. Stages are never detected: a
+`test` stage looks no different from an image, and a wrong guess would publish
+it.
+
+Every image is a step of the same job, not a job of its own, because such a
+Dockerfile usually shares an expensive build stage: within a job the later
+builds take it from the layer cache. The plain build pushes nothing until every
+image has built. A buildx build pushes each image as it finishes, so a failure
+can leave the earlier ones released; running the job again pushes them all.
+
+`cibox validate` checks the stage and image names, and rejects two targets with
+one name. It also rejects images on different registries, since the job has the
+credentials for one. The editor undoes an edit that would end up there and says
+why.
 
 #### Multi-arch images
 

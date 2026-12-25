@@ -9,6 +9,8 @@
 
 <hr>
 
+CI isn't dead, but writing CI pipelines by hand is.
+
 **cibox** is a tool that generates CI/CD configurations for popular platforms
 like Github Actions and Gitlab CI. Imagine Terraform, but for CI pipelines.
 
@@ -34,11 +36,11 @@ another CI platform.
 ## How it works
 
 cibox is built around **rules**: small, opinionated units of CI configuration
-like `rust-test`, `rust-release`, or `docker-build`. Rules turn on
-automatically based on what's in your project — a `Cargo.toml` enables the Rust
-rules, a `Dockerfile` enables the Docker rules — and each one contributes jobs
-to the generated pipeline. Build rules run on every push and upload their
-outputs as artifacts; release rules run when you push a `v*` git tag.
+like `rust-test`, `rust-release`, or `docker-build`. Rules turn on automatically
+based on what's in your project — a `Cargo.toml` enables the Rust rules, a
+`Dockerfile` enables the Docker rules — and each one contributes jobs to the
+generated pipeline. Build rules run on every push and upload their outputs as
+artifacts; release rules run when you push a `v*` git tag.
 
 Running `cibox update` in a project with no configuration at all produces a
 working pipeline:
@@ -57,13 +59,13 @@ comments, formatting, and any jobs you added are kept, and only the jobs cibox
 manages are brought up to date.
 
 Jobs get their tools from [nix](https://nixos.org): each one runs in the cibox
-image and builds a dev shell holding what it needs (the Rust toolchain, a
-given Python, `shellcheck`, ...) when it starts. The same job is generated for
-every platform, and nothing is installed with `apt-get` or downloaded by hand.
+image and builds a dev shell holding what it needs (the Rust toolchain, a given
+Python, `shellcheck`, ...) when it starts. The same job is generated for every
+platform, and nothing is installed with `apt-get` or downloaded by hand.
 
 Generated pipelines are locked down by default: CI tokens get read-only access
-unless a job needs more, and publishing credentials are only ever read from
-your CI platform's secrets.
+unless a job needs more, and publishing credentials are only ever read from your
+CI platform's secrets.
 
 ## Configuration
 
@@ -86,8 +88,9 @@ needed until you want to change something:
 )
 ```
 
-Beyond the basics, rules cover things like multi-arch Docker images and
-publishing packages to the [AUR](https://aur.archlinux.org).
+Beyond the basics, rules cover things like multi-arch Docker images, several
+images from one Dockerfile, and publishing packages to the
+[AUR](https://aur.archlinux.org).
 
 You can use our TUI interface to edit this file or any editor with LSP support.
 Configure your editor to use `cibox lsp` as an LSP and you'll get inline

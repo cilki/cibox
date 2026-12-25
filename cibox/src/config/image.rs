@@ -130,6 +130,23 @@ pub fn registry_host(reference: &str) -> Option<&str> {
     }
 }
 
+/// The registry `reference` is pushed to, Docker Hub when it names none. Unlike
+/// [`registry_host`], this treats a spelled-out `docker.io/` the same as no
+/// host at all.
+pub fn registry(reference: &str) -> &str {
+    registry_host(reference).unwrap_or("docker.io")
+}
+
+/// Whether `stage` can name a Dockerfile stage (`FROM ... AS <stage>`): a
+/// letter followed by alphanumerics and `_.-`. It is interpolated into
+/// `docker build --target <stage>` in the generated pipeline.
+pub fn is_valid_stage(stage: &str) -> bool {
+    stage.starts_with(|c: char| c.is_ascii_alphabetic())
+        && stage
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
 /// Split a trailing `:tag` off a reference. A colon ahead of a `/` belongs to
 /// a registry port, not a tag.
 fn split_tag(reference: &str) -> (&str, Option<&str>) {
@@ -326,6 +343,23 @@ mod tests {
         );
         assert_eq!(registry_host("owner/app"), None);
         assert_eq!(registry_host("app"), None);
+    }
+
+    #[test]
+    fn test_registry_defaults_to_docker_hub() {
+        assert_eq!(registry("owner/app"), "docker.io");
+        assert_eq!(registry("docker.io/owner/app"), "docker.io");
+        assert_eq!(registry("ghcr.io/owner/app"), "ghcr.io");
+    }
+
+    #[test]
+    fn test_stage_names() {
+        for stage in ["goldboot-registry", "build", "Stage_2.x"] {
+            assert!(is_valid_stage(stage), "{stage}");
+        }
+        for stage in ["", "-x", "2nd", "a b", "a;id", "a$(id)", "a=b", "a/b", "é"] {
+            assert!(!is_valid_stage(stage), "{stage}");
+        }
     }
 
     #[test]

@@ -434,4 +434,15 @@ mod tests {
         assert_eq!(update_document("(rust_fmt: ", &config).unwrap(), serialized);
         assert_eq!(update_document("", &config).unwrap(), serialized);
     }
+
+    #[test]
+    fn test_a_map_knob_is_rewritten_in_place() {
+        let original = "(\n    // keep\n    docker_build: (targets: {\"a\": \"x/a\", \"b\": \"x/b\"}),\n    // this too\n    rust_fmt: (enabled: false),\n)\n";
+        let mut config = parse_config(original).unwrap();
+        config.docker_build.targets.as_mut().unwrap().remove("a");
+        let updated = update_document(original, &config).unwrap();
+        assert!(updated.contains("// keep"), "{updated}");
+        assert!(updated.contains("// this too"), "{updated}");
+        assert_eq!(parse_config(&updated).unwrap(), config);
+    }
 }
