@@ -26,6 +26,8 @@ own pipeline from scratch. You can use a cibox pipeline as a starting point and
 make your own customizations, but then you're not able to freely switch to
 another CI platform.
 
+![Turning a rule off and testing on two toolchains in the editor](docs/demo/editor.gif)
+
 ## Supported CI platforms
 
 - Github Actions
