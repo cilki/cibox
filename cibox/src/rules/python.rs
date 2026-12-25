@@ -22,7 +22,7 @@ const VENV_HOOK: &str = "[ -d \"$HOME/.cibox-venv\" ] || python -m venv \"$HOME/
 /// The dev shell of a job that installs with pip, on the interpreter
 /// `package`. What pip installs is mostly prebuilt wheels, and numpy's (like
 /// any with C++ in it) can't be imported without libstdc++.
-fn shell(package: &str) -> Shell {
+pub(crate) fn shell(package: &str) -> Shell {
     Shell::new(&[package])
         .with_prebuilt_libs()
         .with_hook(VENV_HOOK)

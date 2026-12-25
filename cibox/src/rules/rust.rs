@@ -752,7 +752,7 @@ mod tests {
             .iter()
             .filter_map(|s| match s {
                 Step::Run { command, .. } => Some(command.as_str()),
-                Step::Checkout { .. } => None,
+                _ => None,
             })
             .collect()
     }

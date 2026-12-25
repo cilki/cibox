@@ -73,6 +73,8 @@ pub struct Shell {
     pub base: Option<String>,
     /// Put [`PREBUILT_LIBS`] on `LD_LIBRARY_PATH`
     pub prebuilt_libs: bool,
+    /// Make [`FONTS`] known to fontconfig
+    pub fonts: bool,
 }
 
 /// The shared libraries prebuilt extension modules (wheels, Node-API addons)
@@ -82,6 +84,11 @@ pub struct Shell {
 /// Kept to these two because `LD_LIBRARY_PATH` also reaches the image's own
 /// programs (git, curl), which were built against another nixpkgs.
 const PREBUILT_LIBS: [&str; 2] = ["stdenv.cc.cc", "zlib"];
+
+/// The fonts for a job that draws text, as nixpkgs attributes: the image has
+/// none. JetBrains Mono is what VHS uses unless a tape says otherwise, and
+/// DejaVu has the symbols it lacks.
+const FONTS: [&str; 2] = ["jetbrains-mono", "dejavu_fonts"];
 
 impl Shell {
     pub fn new(packages: &[&str]) -> Self {
@@ -108,6 +115,12 @@ impl Shell {
         self
     }
 
+    /// For a program that draws text
+    pub fn with_fonts(mut self) -> Self {
+        self.fonts = true;
+        self
+    }
+
     /// The nix expression of this shell, evaluated by `cibox-env` with
     /// nixpkgs in scope
     pub fn expr(&self) -> String {
@@ -122,6 +135,12 @@ impl Shell {
             attrs.push(format!(
                 "LD_LIBRARY_PATH = lib.makeLibraryPath [ {} ];",
                 PREBUILT_LIBS.join(" ")
+            ));
+        }
+        if self.fonts {
+            attrs.push(format!(
+                "FONTCONFIG_FILE = makeFontsConf {{ fontDirectories = [ {} ]; }};",
+                FONTS.join(" ")
             ));
         }
         for (key, value) in &self.env {
@@ -163,6 +182,10 @@ pub enum Step {
     Checkout { full_history: bool },
     /// Run a shell command
     Run { name: String, command: String },
+    /// Run a shell command that pushes to the repository's `origin`. The only
+    /// step whose git has the credentials to: a backend that keeps them out
+    /// of the checkout hands them to this step alone.
+    Push { name: String, command: String },
 }
 
 impl Step {
@@ -178,6 +201,14 @@ impl Step {
 
     pub fn run(name: impl Into<String>, command: impl Into<String>) -> Self {
         Step::Run {
+            name: name.into(),
+            command: command.into(),
+        }
+    }
+
+    /// The job also needs the `contents: write` permission
+    pub fn push(name: impl Into<String>, command: impl Into<String>) -> Self {
+        Step::Push {
             name: name.into(),
             command: command.into(),
         }
@@ -407,6 +438,11 @@ mod tests {
             Shell::new(&["bun"]).with_prebuilt_libs().expr(),
             "mkShell { packages = [ bun ]; \
              LD_LIBRARY_PATH = lib.makeLibraryPath [ stdenv.cc.cc zlib ]; }"
+        );
+        assert_eq!(
+            Shell::new(&["vhs"]).with_fonts().expr(),
+            "mkShell { packages = [ vhs ]; \
+             FONTCONFIG_FILE = makeFontsConf { fontDirectories = [ jetbrains-mono dejavu_fonts ]; }; }"
         );
         let mut shell = Shell::new(&["python313"])
             .with_env("RUSTUP_TOOLCHAIN", "1.85")

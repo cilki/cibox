@@ -12,7 +12,9 @@ mod go;
 mod node;
 mod python;
 mod rust;
+mod search;
 mod shell;
+mod vhs;
 mod zig;
 
 use crate::config::Platform;
@@ -40,6 +42,8 @@ pub struct ProjectFacts {
     pub docker: Option<DockerFacts>,
     pub android: Option<AndroidFacts>,
     pub shell: Option<ShellFacts>,
+    /// The first VHS tape found, relative to the project root
+    pub first_tape: Option<String>,
     pub is_git_repo: bool,
     /// "owner/repo" parsed from the origin remote URL
     pub repo_slug: Option<String>,
@@ -105,6 +109,7 @@ pub fn gather_facts(path: &Path) -> ProjectFacts {
         docker: docker::gather(path),
         android: android::gather(path),
         shell: shell::gather(path),
+        first_tape: vhs::first_tape(path),
         is_git_repo: git.is_repo,
         repo_slug: git.repo_slug,
         remote_host: git.remote_host,

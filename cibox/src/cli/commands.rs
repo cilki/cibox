@@ -281,6 +281,9 @@ pub fn handle_detect(dir: &str) -> Result<()> {
     if let Some(shell) = &facts.shell {
         println!("  {} Shell scripts ({})", "✓".green(), shell.first_script);
     }
+    if let Some(tape) = &facts.first_tape {
+        println!("  {} VHS tapes ({tape})", "✓".green());
+    }
     println!("    git repository: {}", yes_no(facts.is_git_repo));
     if let Some(slug) = &facts.repo_slug {
         println!("    remote: {}", slug);

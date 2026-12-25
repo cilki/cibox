@@ -16,6 +16,7 @@ pub mod node;
 pub mod python;
 pub mod rust;
 pub mod shell;
+pub mod vhs;
 pub mod zig;
 
 use crate::config::CiboxConfig;
@@ -35,6 +36,7 @@ pub use rust::{
     RustMsrv, RustRelease, RustTest,
 };
 pub use shell::Shellcheck;
+pub use vhs::Vhs;
 pub use zig::{ZigBuild, ZigFmt, ZigTest};
 
 /// The image android-build runs on when it has no Rust crate to build:
@@ -332,6 +334,7 @@ pub fn resolve(facts: &ProjectFacts, config: &CiboxConfig) -> Vec<ResolvedRule> 
             apt_packages: clean_list(config.android_build.apt_packages.iter().flatten()),
             rust_toolchain: config.android_build.rust_toolchain.clone(),
         }),
+        Box::new(Vhs),
     ];
 
     let packages = nix_packages(config);

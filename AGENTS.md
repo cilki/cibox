@@ -106,6 +106,39 @@ push and upload what they produce as CI artifacts: `rust-build` collects the
 `zig-build` the `zig build --release=safe` install outputs, and `android-build`
 the release APK.
 
+### VHS recordings
+
+`vhs` records the project's [VHS](https://github.com/charmbracelet/vhs) tapes
+on `v*` tags and commits the results to the default branch. It is detected for
+a project that has a `.tape` file with an `Output` line and something the job
+can build: whatever `rust-build`, `go-build` or `zig-build` detects, or a
+Python package. Other projects have to enable it, because a tape that can't
+find the software records "command not found" and succeeds. A tape should say
+`Require <program>`, which fails the job instead.
+
+The job runs the build rules' own steps (`pip install .` for Python), puts the
+executables on PATH and runs `vhs` on each tape from the root of the
+repository, so `Output` paths are relative to that. Tapes without an `Output`
+are skipped: they hold settings for others to `Source`. The GIF, WebM and MP4
+files the tapes name are committed, except those the project ignores.
+
+It runs on tags and not on every push because two recordings of one tape are
+never the same file. VHS captures frames on a timer, so every push would be
+answered with a commit, whether the software's output changed or not.
+
+The commit goes on top of the default branch as it is by then, not on the tag,
+and contains nothing but the recordings. A tag that isn't part of the default
+branch (a fix for an older release) commits nothing. The push needs write
+access, which each platform grants its own way:
+
+- GitHub and Gitea: the job asks for `contents: write`. A branch protection
+  rule on the default branch has to let the workflow's token through.
+- GitLab: the project has to allow job tokens to push (Settings > CI/CD > Job
+  token permissions). That needs GitLab 18.4 or later, or 17.2 with the
+  `allow_push_repository_for_job_token` feature flag.
+- CircleCI: the project's checkout key has to be one with write access. The
+  deploy key CircleCI creates is read-only.
+
 ### Platform selection and managed files
 
 With no configuration at all, detection picks the rules and the target
@@ -239,6 +272,9 @@ What the shells hold:
   runs the version package.json names (`packageManager`), or else the newest,
   except that a pnpm lockfile the newest can't read gets the major that can:
   pnpm 7 for format 5.x, pnpm 8 for 6.x.
+- The `vhs` job gets fonts through `FONTCONFIG_FILE`, since the image has none:
+  JetBrains Mono, VHS's default, and DejaVu. A tape that sets another
+  `FontFamily` is drawn in one of these.
 - The default Python and Node.js follow the project (`requires-python`,
   `.python-version`, `engines.node`) among the releases cibox lists:
   Python 3.11 to 3.14 and Node.js 22, 24 and 26. zig follows
@@ -378,15 +414,17 @@ GitHub and Gitea workflows are generated with `permissions: contents: read`, so
 the ambient CI token can check out the code and nothing else — without that key
 the token inherits the repository or organization default, which can be
 write-all. Jobs that genuinely need more ask for it individually:
-`docker-release` adds `packages: write` when the image lives on `ghcr.io`.
+`docker-release` adds `packages: write` when the image lives on `ghcr.io`, and
+`vhs` asks for `contents: write` to commit its recordings.
 `cibox update` only scaffolds the block into a workflow that has none, so a
 user who widens the token keeps their version.
 
 The generated checkout also passes `persist-credentials: false`. By default
 `actions/checkout` writes the token into `.git/config` as an auth header, where
 every later step can read it — including build scripts and test suites running
-third-party code. Nothing cibox generates uses git after the clone, so the
-credential is dropped.
+third-party code. Only one kind of step talks to the remote after the clone
+(`Step::Push`, in the `vhs` job), and it gets the token in its own environment,
+so the credential is dropped.
 
 ### Where credentials come from
 

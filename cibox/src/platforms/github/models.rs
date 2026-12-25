@@ -113,6 +113,9 @@ pub struct GitHubStep {
     pub run: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub with: Option<BTreeMap<String, serde_yaml::Value>>,
+    /// Variables for this step alone
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<BTreeMap<String, String>>,
 }
 
 impl GitHubStep {
@@ -123,6 +126,7 @@ impl GitHubStep {
             uses: None,
             run: Some(command.to_string()),
             with: None,
+            env: None,
         }
     }
 
@@ -137,6 +141,7 @@ impl GitHubStep {
             uses: Some(action.to_string()),
             run: None,
             with: Some(with.into_iter().map(|(k, v)| (k.to_string(), v)).collect()),
+            env: None,
         }
     }
 }

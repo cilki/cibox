@@ -128,7 +128,9 @@ fn lower_job(job: &Job) -> GitLabJob {
         .chain(job.steps.iter().filter_map(|step| match step {
             // Checkout is implicit on GitLab
             Step::Checkout { .. } => None,
-            Step::Run { command, .. } => Some(command.clone()),
+            // The clone's `origin` carries the job token, so a push needs
+            // nothing more here. The project has to allow it to push.
+            Step::Run { command, .. } | Step::Push { command, .. } => Some(command.clone()),
         }))
         .collect();
 

@@ -132,7 +132,9 @@ fn lower_job(job: &Job) -> CircleCIJob {
                     });
                 }
             }
-            Step::Run { name, command } => {
+            // The checkout's SSH key stays with the clone, so a push needs
+            // nothing more here. The key has to be allowed to write.
+            Step::Run { name, command } | Step::Push { name, command } => {
                 if std::mem::take(&mut shell_pending) {
                     steps.push(shell_setup());
                 }

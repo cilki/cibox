@@ -131,6 +131,12 @@ pub struct CiboxConfig {
     /// CI artifact
     #[serde(skip_serializing_if = "is_default")]
     pub android_build: AndroidBuildRule,
+    /// Record the project's VHS tapes (.tape files) on version tags, with the
+    /// software built from the tag, and commit the GIFs to the default
+    /// branch. Detected for a Rust, Go, Zig or Python project with a tape
+    /// that has an `Output`. The CI token needs to be allowed to push there.
+    #[serde(skip_serializing_if = "is_default")]
+    pub vhs: RuleToggle,
     /// The dev shells the jobs run in. Not a rule: it applies to every job
     /// that builds its tools with nix.
     #[serde(skip_serializing_if = "is_default")]
@@ -388,6 +394,7 @@ rule_overrides! {
         shellcheck,
         aur_release,
         android_build,
+        vhs,
     ],
     versions: [rust_test, python_test, go_test, node_test],
 }

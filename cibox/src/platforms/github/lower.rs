@@ -321,6 +321,26 @@ fn ships_node(job: &Job) -> bool {
 /// may read files from the repository.
 const SHELL_SETUP: &str = "cibox-env";
 
+/// The environment of a step that pushes. The checkout doesn't keep the job's
+/// token (see [`lower_job`]), so the step gets it, along with a credential
+/// helper that answers git with it. The helper is configured through git's
+/// own environment variables and reads the token from its environment, so
+/// the token is never written to disk or put on a command line.
+fn push_env() -> BTreeMap<String, String> {
+    [
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", "credential.helper"),
+        (
+            "GIT_CONFIG_VALUE_0",
+            "!f() { echo username=x-access-token; echo \"password=$GITHUB_TOKEN\"; }; f",
+        ),
+        ("GITHUB_TOKEN", "${{ secrets.GITHUB_TOKEN }}"),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_string(), value.to_string()))
+    .collect()
+}
+
 fn lower_job(job: &Job, gate: TagGate, platform: Platform) -> GitHubJob {
     // Gitea runs these in a job container regardless, so cibox picks it
     let dind = platform == Platform::Gitea && job.needs_docker && job.runs_on == RunnerOs::Linux;
@@ -347,8 +367,9 @@ fn lower_job(job: &Job, gate: TagGate, platform: Platform) -> GitHubJob {
                 // actions/checkout leaves the job's token in .git/config as an
                 // auth header unless told not to, where every later `run:`
                 // step — build scripts, test suites, any dependency code they
-                // execute — can read it. Nothing cibox generates talks to git
-                // after the clone, so the credential is pure exposure: at
+                // execute — can read it. The one step that talks to the remote
+                // after the clone gets the token itself (see [`push_env`]), so
+                // for the others the credential is pure exposure: at
                 // minimum read access to a private repository, and whatever
                 // the job's extra scopes grant (e.g. `packages: write` on a
                 // ghcr.io push).
@@ -395,6 +416,15 @@ fn lower_job(job: &Job, gate: TagGate, platform: Platform) -> GitHubJob {
                     steps.push(shell_setup());
                 }
                 steps.push(GitHubStep::run(name, command));
+            }
+            Step::Push { name, command } => {
+                if std::mem::take(&mut shell_pending) {
+                    steps.push(shell_setup());
+                }
+                steps.push(GitHubStep {
+                    env: Some(push_env()),
+                    ..GitHubStep::run(name, command)
+                });
             }
         }
     }
@@ -525,6 +555,41 @@ mod tests {
             Platform::GitHub,
         );
         assert!(workflow.jobs.contains_key("rust-test"));
+    }
+
+    /// The token reaches the step that pushes and no other, and git gets it
+    /// from the credential helper
+    #[test]
+    fn test_only_the_push_step_gets_the_token() {
+        for platform in [Platform::GitHub, Platform::Gitea] {
+            let job = Job::new("vhs", "VHS", Stage::Deploy)
+                .with_shell(Shell::new(&["vhs"]))
+                .with_permission("contents", "write")
+                .with_steps(vec![
+                    Step::checkout(),
+                    Step::run("Record", "vhs demo.tape"),
+                    Step::push("Commit", "git push"),
+                ]);
+            let workflow = lower_github(&[job], WorkflowKind::Release, platform);
+            let job = &workflow.jobs["vhs"];
+            assert_eq!(job.permissions.as_ref().unwrap()["contents"], "write");
+            assert!(!job.env.as_ref().unwrap().contains_key("GITHUB_TOKEN"));
+            let (push, others) = job.steps.split_last().unwrap();
+            assert!(others.iter().all(|step| step.env.is_none()));
+            let env = push.env.as_ref().unwrap();
+            assert_eq!(env["GITHUB_TOKEN"], "${{ secrets.GITHUB_TOKEN }}");
+
+            let output = std::process::Command::new("sh")
+                .args(["-c", "printf 'protocol=https\nhost=example.com\n\n' | git credential fill"])
+                .envs(env)
+                .env("GITHUB_TOKEN", "t0ken")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .output()
+                .unwrap();
+            let filled = String::from_utf8(output.stdout).unwrap();
+            assert!(filled.contains("username=x-access-token\npassword=t0ken\n"), "{filled}");
+        }
     }
 
     #[test]
