@@ -98,8 +98,9 @@ impl Rule for Vhs {
 
     fn jobs(&self, facts: &ProjectFacts) -> Vec<Job> {
         // The shell a tape types into is the first `bash` on PATH, and the
-        // one every dev shell has is built without line editing
-        let mut shell = Shell::new(&["vhs", "bashInteractive"])
+        // one every dev shell has is built without line editing. ncurses has
+        // `clear`, which many tapes run and nothing else here brings.
+        let mut shell = Shell::new(&["vhs", "bashInteractive", "ncurses"])
             // Chromium, which draws the terminal, refuses to run as root
             // with its sandbox on
             .with_env("VHS_NO_SANDBOX", "true")
@@ -226,7 +227,7 @@ mod tests {
         let shell = job.shell.as_ref().unwrap();
         assert_eq!(
             shell.packages,
-            ["vhs", "bashInteractive", "rustup", "pkg-config", "go"]
+            ["vhs", "bashInteractive", "ncurses", "rustup", "pkg-config", "go"]
         );
         assert!(shell.fonts);
     }
