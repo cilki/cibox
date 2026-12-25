@@ -918,7 +918,7 @@ mod tests {
         }
     }
 
-    /// A terminal of the usual 24 rows has room for 18 of the 34 rules, so
+    /// A terminal of the usual 24 rows has room for 18 of the rules, so
     /// the list has to scroll: whichever row the cursor is on is drawn
     #[test]
     fn test_rules_scroll_to_keep_the_cursor_row_drawn() {

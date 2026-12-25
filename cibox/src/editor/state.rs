@@ -641,7 +641,7 @@ impl EditorState {
     ///
     /// The cursor is not confined to the rows that fit. Without a window
     /// that follows it, a terminal of the usual 24 rows drew the first 18 of
-    /// the 34 rules and nothing else, whatever the cursor was on: every rule
+    /// the rules and nothing else, whatever the cursor was on: every rule
     /// from `node-test` down could be toggled, and its options edited, without
     /// either ever being shown.
     pub fn rules_window(&self, height: usize) -> usize {
@@ -1126,16 +1126,18 @@ mod tests {
     fn test_rules_window_ends_with_the_list() {
         let dir = rust_dir();
         let mut state = state_for(dir.path());
-        // The last rule, with its three options showing and the cursor on
-        // the last of them
-        state.cursor = rule_index(&state, "android-build");
+        // A rule near the end of the list with its three options showing, and
+        // the list scrolled all the way down
+        let rule = rule_index(&state, "android-build");
+        state.cursor = rule;
         state.expand_current();
         let rows = state.rows.len();
-        state.move_cursor(3);
+        state.move_cursor(rows as isize);
         assert_eq!(state.cursor, rows - 1);
         state.set_rules_viewport(10);
         assert_eq!(state.rules_scroll, rows - 10);
 
+        state.cursor = rule;
         state.collapse_current();
         assert_eq!(state.rows.len(), rows - 3);
         state.set_rules_viewport(10);
