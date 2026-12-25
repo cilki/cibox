@@ -14,7 +14,7 @@ use serde_yaml::Value;
 use std::ops::Range;
 use yaml_edit::{AsYaml, SyntaxKind, YamlFile};
 
-/// One contiguous run of comment lines defining disabled jobs.
+/// Contiguous comment lines defining disabled jobs.
 pub(crate) struct DisabledBlock {
     /// The job ids the block defines, in order
     pub ids: Vec<String>,
@@ -168,9 +168,7 @@ pub(crate) fn scan(platform: Platform, text: &str, file: &YamlFile, filter: &Job
         let span = line_span(text, &run);
         match region {
             Region::Jobs => {
-                if let Some(block) = parse_block(text, span, filter) {
-                    scan.blocks.push(block);
-                }
+                scan.blocks.extend(parse_blocks(text, span, filter));
             }
             Region::Workflow(name) => {
                 if let Some(entries) = parse_entries(text, span, filter, name) {
@@ -246,33 +244,57 @@ fn uncomment_span(text: &str, span: &Range<usize>) -> Option<(String, usize)> {
     Some((fragment, indent))
 }
 
-/// Try to read a comment run as a block of disabled jobs. The run qualifies
-/// when its uncommented text parses to a mapping whose keys are all managed
-/// job ids with mapping bodies — and when [`opens_managed_key`] can already
-/// tell it doesn't, without parsing. A run that fails (e.g. a prose note
-/// above the commented job) is retried from its first line that uncomments
-/// to a bare managed `key:`, so the prose stays an ordinary comment.
-fn parse_block(text: &str, span: Range<usize>, filter: &JobFilter) -> Option<DisabledBlock> {
+/// Read the blocks of disabled jobs out of a comment run. Mostly the run is
+/// one: its uncommented text parses to a mapping whose keys are all managed
+/// job ids with mapping bodies — and [`opens_managed_key`] can already tell
+/// when it doesn't, without parsing. A run that fails has other comments next
+/// to the commented job, such as a note above it or the heading of the job
+/// below it, and is searched for the jobs one at a time ([`job_spans`]), so
+/// that the rest stays an ordinary comment.
+fn parse_blocks(text: &str, span: Range<usize>, filter: &JobFilter) -> Vec<DisabledBlock> {
     if opens_managed_key(text, &span, filter) {
         if let Some(block) = parse_block_exact(text, span.clone(), filter) {
-            return Some(block);
+            return vec![block];
         }
     }
-    // Retry from the first managed `key:` line
-    let mut offset = span.start;
-    for line in text[span.clone()].split_inclusive('\n') {
-        if let Some((_, content)) = uncomment_line(line) {
-            let key = content.trim_end().strip_suffix(':').unwrap_or("");
-            if !key.is_empty() && !key.contains(char::is_whitespace) && filter.managed(key) {
-                if offset > span.start {
-                    return parse_block_exact(text, offset..span.end, filter);
-                }
-                return None; // already tried from here
-            }
-        }
+    job_spans(text, span, filter)
+        .into_iter()
+        .filter_map(|job| parse_block_exact(text, job, filter))
+        .collect()
+}
+
+/// The lines of a comment run that look like a commented-out job: one that
+/// uncomments to a bare managed `key:`, and those below it that are indented
+/// deeper. Blank lines in between belong to the job, those after it don't.
+fn job_spans(text: &str, run: Range<usize>, filter: &JobFilter) -> Vec<Range<usize>> {
+    let mut spans: Vec<Range<usize>> = Vec::new();
+    // The column of the key whose body is being read
+    let mut open: Option<usize> = None;
+    let mut offset = run.start;
+    for line in text[run].split_inclusive('\n') {
+        let start = offset;
         offset += line.len();
+        let (hash, content) = match uncomment_line(line) {
+            Some((hash, content)) if !content.trim().is_empty() => (hash, content),
+            Some(_) => continue,
+            None if line.trim().is_empty() => continue,
+            None => {
+                open = None;
+                continue;
+            }
+        };
+        let column = hash + content.len() - content.trim_start().len();
+        if open.is_some_and(|key| column > key) {
+            spans.last_mut().expect("an open job has a span").end = offset;
+            continue;
+        }
+        let key = content.trim().strip_suffix(':').unwrap_or("");
+        open = (!key.contains(char::is_whitespace) && filter.managed(key)).then_some(column);
+        if open.is_some() {
+            spans.push(start..offset);
+        }
     }
-    None
+    spans
 }
 
 /// Whether [`parse_block_exact`] has any chance on this run, decided without
@@ -441,6 +463,23 @@ mod tests {
         assert!(!text[block.span.clone()].contains("flaky"));
         let body = block.jobs.get("rust-test").unwrap();
         assert!(body.get("steps").is_some());
+    }
+
+    /// A comment below a commented-out job, often the heading of the next job,
+    /// is in the same run and must not make the job read as deleted
+    #[test]
+    fn test_scan_finds_jobs_among_other_comments() {
+        let first = "  # rust-test:\n  #   runs-on: x\n  #\n  #   steps:\n  #   - run: cargo test\n";
+        let second = "  # rust-fmt:\n  #   runs-on: x\n";
+        let text = format!(
+            "name: CI\njobs:\n  # note: flaky\n{first}\n  # why this one is off\n{second}  # My own job\n  other:\n    runs-on: x\n"
+        );
+        let scan = scan_text(Platform::GitHub, &text);
+        let blocks: Vec<&str> = scan.blocks.iter().map(|b| &text[b.span.clone()]).collect();
+        assert_eq!(blocks, [first, second]);
+        assert_eq!(scan.blocks[0].ids, ["rust-test"]);
+        assert!(scan.blocks[0].jobs["rust-test"].get("steps").is_some());
+        assert_eq!(scan.blocks[1].ids, ["rust-fmt"]);
     }
 
     /// Comments are collected one region at a time, so they have to be put
