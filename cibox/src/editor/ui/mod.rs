@@ -434,7 +434,7 @@ fn render_rules_panel(f: &mut Frame, area: Rect, state: &EditorState) -> u16 {
 
         let line = match (row, state.editing(i)) {
             // The knob under edit: its own prefix, then the buffer and caret
-            (Row::TextKnob { .. } | Row::Version { .. }, Some(buffer)) => {
+            (Row::TextKnob { .. }, Some(buffer)) => {
                 let prefix = knob_prefix(row);
                 let room = usize::from(width).saturating_sub(prefix.chars().count());
                 Line::from(vec![
@@ -478,25 +478,6 @@ fn render_rules_panel(f: &mut Frame, area: Rect, state: &EditorState) -> u16 {
                     Style::default().fg(knob_value_color(is_selected, *value)),
                 ),
             ]),
-            (
-                Row::Version {
-                    index: Some(_),
-                    value,
-                    ..
-                },
-                _,
-            ) => Line::from(vec![
-                dim(knob_prefix(row)),
-                Span::styled(
-                    value.clone(),
-                    Style::default().fg(knob_value_color(is_selected, true)),
-                ),
-            ]),
-            // The add row holds no value of its own, so it stays dimmed
-            (Row::Version { index: None, .. }, _) => Line::from(Span::styled(
-                "       [+] add version…",
-                Style::default().fg(knob_value_color(is_selected, false)),
-            )),
         };
 
         let item_style = if is_selected {
@@ -567,8 +548,6 @@ fn with_caret(buffer: &str, caret: usize, room: usize) -> String {
 fn knob_prefix(row: &Row) -> String {
     match row {
         Row::TextKnob { knob, .. } => format!("       {}: ", knob.label()),
-        Row::Version { index: Some(_), .. } => "       - ".to_string(),
-        Row::Version { index: None, .. } => "       + ".to_string(),
         Row::Rule(_) | Row::Checkbox { .. } => String::new(),
     }
 }
@@ -728,7 +707,6 @@ const HELP_BINDINGS: &[(&str, Color, &str)] = &[
     ("PgUp/PgDn", Color::Blue, "scroll a page"),
     ("Space/Enter", Color::Yellow, "toggle/edit"),
     ("←→", Color::Yellow, "expand/collapse"),
-    ("d/Del", Color::Red, "remove version"),
     ("Tab", Color::Cyan, "switch rules/preview"),
     ("?", Color::Cyan, "help"),
     ("q/Esc", Color::Red, "quit"),
@@ -861,7 +839,7 @@ mod tests {
             line.trim_start_matches('│').to_string()
         };
 
-        for knob in ["images:", "sync_readme", "platforms:", "add version…"] {
+        for knob in ["images:", "sync_readme", "platforms:", "versions:"] {
             let row = row(knob);
             assert!(row.starts_with("       "), "{knob}: {row:?}");
             assert!(!row.starts_with("        "), "{knob}: {row:?}");
@@ -882,7 +860,9 @@ mod tests {
         state.cursor = state
             .rows
             .iter()
-            .position(|row| matches!(row, Row::TextKnob { .. }))
+            .position(|row| {
+                matches!(row, Row::TextKnob { knob, .. } if knob.label() == "images")
+            })
             .unwrap();
         state.activate_current();
         // The buffer starts from the effective image name
@@ -950,7 +930,6 @@ mod tests {
         match &state.rows[index] {
             Row::Rule(rule) => format!("{}  {}", rule.id, rule.name),
             Row::Checkbox { knob, .. } => knob.label().to_string(),
-            Row::Version { index: None, .. } => "add version…".to_string(),
             row => knob_prefix(row),
         }
     }

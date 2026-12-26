@@ -11,20 +11,6 @@ use std::path::PathBuf;
 
 pub use crate::config::Platform;
 
-/// The toolchain a test rule runs on when no versions are configured, which
-/// can depend on the project (python-test follows `requires-python`,
-/// node-test follows `engines.node` and the package manager)
-type DefaultToolchain = fn(&ProjectFacts) -> &'static str;
-
-/// Test rules with a versions knob, and the default toolchain shown when
-/// unset: a rustup toolchain for rust-test, a nixpkgs package for the others
-const VERSIONED_RULES: [(&str, DefaultToolchain); 4] = [
-    ("rust-test", |_| crate::rules::rust::DEFAULT_TOOLCHAIN),
-    ("python-test", crate::rules::python::package),
-    ("go-test", |_| crate::rules::go::PACKAGE),
-    ("node-test", crate::rules::node::default_package),
-];
-
 /// A rule line in the checklist
 #[derive(Debug, Clone)]
 pub struct RuleRow {
@@ -55,15 +41,6 @@ pub enum Row {
         knob: Checkbox,
         value: bool,
     },
-    /// One configured toolchain version under an expanded test rule, or —
-    /// with `index: None` — the trailing "add a version" action row
-    Version {
-        rule_id: &'static str,
-        index: Option<usize>,
-        value: String,
-        /// Toolchain used when the rule has no versions configured
-        default_toolchain: &'static str,
-    },
 }
 
 /// A string knob the checklist renders as an editable row. Naming the knob
@@ -90,6 +67,14 @@ pub enum TextKnob {
     AndroidAptPackages,
     /// android-build's `rust_toolchain`
     AndroidToolchain,
+    /// A test rule's `versions`
+    Versions {
+        rule_id: &'static str,
+        /// The toolchain used when none are configured, which can depend on
+        /// the project: a rustup toolchain for rust-test, a nixpkgs package
+        /// for the others
+        default: &'static str,
+    },
 }
 
 impl TextKnob {
@@ -103,11 +88,12 @@ impl TextKnob {
             TextKnob::AndroidDir => "dir",
             TextKnob::AndroidAptPackages => "apt_packages",
             TextKnob::AndroidToolchain => "rust_toolchain",
+            TextKnob::Versions { .. } => "versions",
         }
     }
 
-    pub fn description(&self) -> &'static str {
-        match self {
+    pub fn description(&self) -> String {
+        let text = match self {
             TextKnob::DockerImages { .. } => {
                 "Image name for the Dockerfile's last stage, e.g. \"example/app\", or \
                  comma-separated stage=image pairs, e.g. \"server=example/server, \
@@ -138,7 +124,14 @@ impl TextKnob {
                 "Rust toolchain for the cargo-ndk pre-build: \"stable\", \"nightly\", or \
                  \"x.y[.z]\". Press Enter to edit."
             }
-        }
+            TextKnob::Versions { default, .. } => {
+                return format!(
+                    "Comma-separated toolchain versions to test against, one matrix leg \
+                     each; unset = the default, {default}. Press Enter to edit."
+                );
+            }
+        };
+        text.to_string()
     }
 }
 
@@ -349,6 +342,12 @@ impl EditorState {
                 android.rust_toolchain.clone(),
                 crate::config::android::DEFAULT_TOOLCHAIN.to_string(),
             ),
+            // The default isn't a value to edit: python-test's, say, is a
+            // nixpkgs package. The knob's description names it.
+            TextKnob::Versions { rule_id, .. } => {
+                let versions = self.config.versions_override(rule_id);
+                from_override(versions.map(|v| v.join(", ")), String::new())
+            }
         }
     }
 
@@ -420,6 +419,12 @@ impl EditorState {
                     .filter(|v| crate::config::android::is_valid_toolchain(v))
                     .filter(|v| v != crate::config::android::DEFAULT_TOOLCHAIN);
             }
+            TextKnob::Versions { rule_id, .. } => {
+                let versions = comma_list(value, |version| {
+                    crate::config::is_valid_version(rule_id, version).then(|| version.to_string())
+                });
+                self.config.set_versions_override(rule_id, versions);
+            }
         }
         Ok(())
     }
@@ -433,41 +438,18 @@ impl EditorState {
         }
     }
 
-    /// The config-option rows of one rule, in display order: the toolchain
-    /// versions of a test rule, or the image names (plus docker-release's
-    /// other knobs) of a docker rule. Empty for every other rule, which is also
-    /// what makes it unexpandable — one list of knobs per rule, rather than a
-    /// second classification to keep in step with this one.
+    /// The config-option rows of one rule, in display order. Empty for a rule
+    /// without knobs, which is also what makes it unexpandable — one list of
+    /// knobs per rule, rather than a second classification to keep in step
+    /// with this one.
     fn knob_rows(&self, rule_id: &'static str) -> Vec<Row> {
-        if let Some(&(_, default_toolchain)) =
-            VERSIONED_RULES.iter().find(|(id, _)| *id == rule_id)
-        {
-            let default_toolchain = default_toolchain(&self.facts);
-            let versions = self
-                .config
-                .versions_override(rule_id)
-                .cloned()
-                .unwrap_or_default();
-            return versions
-                .into_iter()
-                .enumerate()
-                .map(|(index, value)| Row::Version {
-                    rule_id,
-                    index: Some(index),
-                    value,
-                    default_toolchain,
-                })
-                // The trailing "add a version" action row
-                .chain([Row::Version {
-                    rule_id,
-                    index: None,
-                    value: String::new(),
-                    default_toolchain,
-                }])
-                .collect();
-        }
-
+        let versions =
+            |default| vec![self.text_knob_row(TextKnob::Versions { rule_id, default })];
         match rule_id {
+            "rust-test" => versions(crate::rules::rust::DEFAULT_TOOLCHAIN),
+            "python-test" => versions(crate::rules::python::package(&self.facts)),
+            "go-test" => versions(crate::rules::go::PACKAGE),
+            "node-test" => versions(crate::rules::node::default_package(&self.facts)),
             "aur-release" => vec![self.text_knob_row(TextKnob::AurPackages)],
             "shellcheck" => vec![self.text_knob_row(TextKnob::ShellcheckExclude)],
             "android-build" => [
@@ -698,7 +680,6 @@ impl EditorState {
             Some(Row::Rule(rule)) => self.toggle_rule(&rule),
             Some(Row::Checkbox { knob, .. }) => self.toggle_checkbox(knob),
             Some(Row::TextKnob { effective, .. }) => self.start_input(effective),
-            Some(Row::Version { value, .. }) => self.start_input(value),
             None => {}
         }
     }
@@ -737,61 +718,22 @@ impl EditorState {
         let Some(buffer) = self.input.take() else {
             return;
         };
-        let value = buffer.trim().to_string();
-        match self.rows.get(self.cursor).cloned() {
-            Some(Row::TextKnob { knob, .. }) => {
-                let before = self.config.clone();
-                // Images can each be fine and still not go together, e.g.
-                // when they are on two registries
-                let result = self
-                    .set_knob(knob, &value)
-                    .and_then(|()| crate::config::validate_docker_images(&self.config));
-                if let Err(e) = result {
-                    self.config = before;
-                    self.edit_error = Some(format!("{} not changed: {e}", knob.label()));
-                    return;
-                }
-            }
-            Some(Row::Version { rule_id, index, .. }) => {
-                let mut versions = self
-                    .config
-                    .versions_override(rule_id)
-                    .cloned()
-                    .unwrap_or_default();
-                match index {
-                    Some(i) => {
-                        if let Some(version) = versions.get_mut(i) {
-                            *version = value;
-                        }
-                    }
-                    None => versions.push(value),
-                }
-                // Normalize exactly as rules::resolve would, so what the
-                // preview shows is what the file means. That also drops an
-                // entry committed empty, which is how one is removed, and
-                // collapses an emptied list back to "unset" so cibox.ron
-                // stays delta-only.
-                // An entry parse_config would reject is dropped the same
-                // way, so the editor never saves a cibox.ron that `cibox
-                // update` then refuses to read.
-                let mut versions = clean_list(&versions);
-                versions.retain(|v| crate::config::is_valid_version(rule_id, v));
-                self.config
-                    .set_versions_override(rule_id, (!versions.is_empty()).then_some(versions));
-            }
-            _ => return,
+        let Some(&Row::TextKnob { knob, .. }) = self.rows.get(self.cursor) else {
+            return;
+        };
+        let before = self.config.clone();
+        // Images can each be fine and still not go together, e.g. when they
+        // are on two registries
+        let result = self
+            .set_knob(knob, buffer.trim())
+            .and_then(|()| crate::config::validate_docker_images(&self.config));
+        if let Err(e) = result {
+            self.config = before;
+            self.edit_error = Some(format!("{} not changed: {e}", knob.label()));
+            return;
         }
         self.refresh();
         self.auto_save_ron();
-    }
-
-    /// Remove the toolchain version under the cursor: the same as committing
-    /// it empty
-    pub fn delete_current_version(&mut self) {
-        if let Some(Row::Version { index: Some(_), .. }) = self.rows.get(self.cursor) {
-            self.input = Some(String::new());
-            self.commit_input();
-        }
     }
 
     pub fn cancel_input(&mut self) {
@@ -880,18 +822,8 @@ impl EditorState {
     pub fn current_description(&self) -> String {
         match self.current_row() {
             Some(Row::Rule(row)) => row.description.to_string(),
-            Some(Row::TextKnob { knob, .. }) => knob.description().to_string(),
+            Some(Row::TextKnob { knob, .. }) => knob.description(),
             Some(Row::Checkbox { knob, .. }) => knob.description(),
-            Some(Row::Version { index: Some(_), .. }) => {
-                "Toolchain version run as one matrix leg; Enter to edit, d to remove".to_string()
-            }
-            Some(Row::Version {
-                index: None,
-                default_toolchain,
-                ..
-            }) => format!(
-                "Add a toolchain version to test against; unset = the default, {default_toolchain}"
-            ),
             None => String::new(),
         }
     }
@@ -1355,113 +1287,45 @@ mod tests {
     }
 
     #[test]
-    fn test_version_list_editing() {
+    fn test_versions_editing() {
         let dir = rust_dir();
         let mut state = state_for(dir.path());
-
-        // Expanding a versioned test rule shows only the add row
         state.cursor = rule_index(&state, "rust-test");
         state.expand_current();
-        let idx = rule_index(&state, "rust-test");
-        assert!(matches!(
-            state.rows[idx + 1],
-            Row::Version { index: None, .. }
-        ));
-
-        // Adding a version through the add row
-        state.cursor = idx + 1;
+        state.cursor += 1;
+        // Nothing is configured, and the information bar names what runs then
+        assert!(state.current_description().contains("the default, stable"));
         state.activate_current();
-        // The add row holds no value, so the edit starts from an empty buffer
         assert_eq!(state.editing(state.cursor), Some(""));
-        for c in "1.85".chars() {
-            state.input_push(c);
-        }
-        state.commit_input();
+        state.cancel_input();
+
+        let commit = |state: &mut EditorState, typed: &str| {
+            state.activate_current();
+            clear_input(state);
+            for c in typed.chars() {
+                state.input_push(c);
+            }
+            state.commit_input();
+        };
+
+        // Duplicates collapse, and a version that names no toolchain is
+        // dropped rather than saved into a cibox.ron that `cibox update`
+        // would refuse to read
+        commit(&mut state, "1.85, nightly, 1.85-alpine, 1.85,");
         assert_eq!(
             state.config.rust_test.versions,
-            Some(vec!["1.85".to_string()])
+            Some(vec!["1.85".to_string(), "nightly".to_string()])
         );
-        assert!(matches!(
-            &state.rows[idx + 1],
-            Row::Version { index: Some(0), value, .. } if value == "1.85"
-        ));
-
-        // A second version turns the preview into a matrix
-        state.cursor = idx + 2;
-        state.activate_current();
-        for c in "nightly".chars() {
-            state.input_push(c);
-        }
-        state.commit_input();
-        assert!(
-            generated(&state).contains("matrix"),
-            "{}",
-            generated(&state)
-        );
-
-        // cibox.ron stays delta-only
+        assert!(generated(&state).contains("matrix"), "{}", generated(&state));
         let ron_str = fs::read_to_string(dir.path().join("cibox.ron")).unwrap();
-        assert!(ron_str.contains("versions"), "{ron_str}");
-        assert!(!ron_str.contains("rust_fmt"), "{ron_str}");
+        assert_eq!(crate::config::parse_config(&ron_str).unwrap(), state.config);
 
-        // Editing in place replaces the entry; duplicates collapse
-        state.cursor = idx + 1;
+        // The next edit starts from the list, and emptying it removes the
+        // override
         state.activate_current();
-        // ...prefilled with the entry under the cursor
-        assert_eq!(state.editing(state.cursor), Some("1.85"));
-        clear_input(&mut state);
-        for c in "nightly".chars() {
-            state.input_push(c);
-        }
-        state.commit_input();
-        assert_eq!(
-            state.config.rust_test.versions,
-            Some(vec!["nightly".to_string()])
-        );
-
-        // A version that names no toolchain is dropped rather than saved
-        // into a cibox.ron that `cibox update` would refuse to read
-        state.cursor = idx + 2;
-        state.activate_current();
-        for c in "1.85-alpine".chars() {
-            state.input_push(c);
-        }
-        state.commit_input();
-        assert_eq!(
-            state.config.rust_test.versions,
-            Some(vec!["nightly".to_string()])
-        );
-        let ron_str = fs::read_to_string(dir.path().join("cibox.ron")).unwrap();
-        crate::config::parse_config(&ron_str).unwrap();
-
-        // Removing the last version collapses the override entirely
-        state.cursor = idx + 1;
-        state.delete_current_version();
-        assert!(state.config.is_default());
-    }
-
-    /// A rule listed here but missing from the `versions` list in
-    /// `rule_overrides!` would render an editable version list whose edits go
-    /// nowhere, so the two have to agree
-    #[test]
-    fn test_every_versioned_rule_has_a_versions_slot() {
-        for (id, _) in VERSIONED_RULES {
-            let mut config = CiboxConfig::default();
-            config.set_versions_override(id, Some(vec!["1".to_string()]));
-            assert_eq!(
-                config.versions_override(id),
-                Some(&vec!["1".to_string()]),
-                "rule {id} is missing from the CiboxConfig versions mapping"
-            );
-        }
-    }
-
-    #[test]
-    fn test_delete_only_acts_on_version_rows() {
-        let dir = rust_dir();
-        let mut state = state_for(dir.path());
-        state.cursor = rule_index(&state, "rust-test");
-        state.delete_current_version();
+        assert_eq!(state.editing(state.cursor), Some("1.85, nightly"));
+        state.cancel_input();
+        commit(&mut state, "");
         assert!(state.config.is_default());
     }
 
@@ -1781,6 +1645,10 @@ mod tests {
         let mut state = state_for(dir.path());
 
         for id in [
+            "rust-test",
+            "python-test",
+            "go-test",
+            "node-test",
             "docker-build",
             "docker-release",
             "aur-release",
@@ -1797,8 +1665,9 @@ mod tests {
             .filter(|(_, row)| matches!(row, Row::TextKnob { .. }))
             .map(|(index, _)| index)
             .collect();
-        // images twice (once per docker rule), platforms, packages, exclude, and the three android knobs
-        assert_eq!(text_knobs.len(), 8, "a text knob has no row to edit");
+        // versions four times, images twice (once per docker rule), platforms,
+        // packages, exclude, and the three android knobs
+        assert_eq!(text_knobs.len(), 12, "a text knob has no row to edit");
 
         for index in text_knobs {
             state.cursor = index;
@@ -1824,6 +1693,10 @@ mod tests {
         let mut state = state_for(dir.path());
 
         for id in [
+            "rust-test",
+            "python-test",
+            "go-test",
+            "node-test",
             "docker-build",
             "docker-release",
             "aur-release",
@@ -1842,7 +1715,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(rows.len(), 8, "a text knob has no row to edit");
+        assert_eq!(rows.len(), 12, "a text knob has no row to edit");
 
         for (index, knob) in rows {
             let typed = match knob {
@@ -1854,6 +1727,12 @@ mod tests {
                 TextKnob::AndroidDir => "other/dir",
                 TextKnob::AndroidAptPackages => "llvm",
                 TextKnob::AndroidToolchain => "nightly",
+                TextKnob::Versions { rule_id, .. } => match rule_id {
+                    "rust-test" => "1.85",
+                    "python-test" => "3.13",
+                    "go-test" => "1.26",
+                    _ => "22",
+                },
             };
             state.cursor = index;
             state.activate_current();
@@ -1885,6 +1764,14 @@ mod tests {
         assert_eq!(android.dir.as_deref(), Some("other/dir"));
         assert_eq!(android.apt_packages, Some(vec!["llvm".to_string()]));
         assert_eq!(android.rust_toolchain.as_deref(), Some("nightly"));
+        for (rule, version) in [
+            (&state.config.rust_test, "1.85"),
+            (&state.config.python_test, "3.13"),
+            (&state.config.go_test, "1.26"),
+            (&state.config.node_test, "22"),
+        ] {
+            assert_eq!(rule.versions, Some(vec![version.to_string()]));
+        }
     }
 
     /// The docker rules share their images, so an edit on either row has to

@@ -22,15 +22,7 @@ Down
 Sleep 500ms
 Enter
 Sleep 500ms
-Type "stable"
-Sleep 500ms
-Enter
-Sleep 1s
-Down
-Sleep 500ms
-Enter
-Sleep 500ms
-Type "nightly"
+Type "stable, nightly"
 Sleep 500ms
 Enter
 Sleep 3s

@@ -20,9 +20,9 @@ pub fn handle_key_event(state: &mut EditorState, key: KeyEvent) {
 
     // crossterm reports a chord as its bare key plus a modifier, so without
     // this every binding below answers to Ctrl/Alt + its letter as well:
-    // Ctrl+D dropped a toolchain version, Ctrl+Q quit, and Ctrl/Alt + any
-    // letter was typed into the knob under edit and saved straight to
-    // cibox.ron. Shift is deliberately absent — `?` arrives carrying it.
+    // Ctrl+Q quit, and Ctrl/Alt + any letter was typed into the knob under
+    // edit and saved straight to cibox.ron. Shift is deliberately absent —
+    // `?` arrives carrying it.
     if key
         .modifiers
         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
@@ -80,9 +80,6 @@ pub fn handle_key_event(state: &mut EditorState, key: KeyEvent) {
             // Expand/collapse a rule's config options
             KeyCode::Right => state.expand_current(),
             KeyCode::Left => state.collapse_current(),
-
-            // Remove the toolchain version under the cursor
-            KeyCode::Char('d') | KeyCode::Delete => state.delete_current_version(),
 
             // The preview follows the cursor to its rule's job
             KeyCode::Up => state.move_cursor(-1),
@@ -340,33 +337,12 @@ mod tests {
     }
 
     #[test]
-    fn test_ctrl_d_does_not_drop_a_toolchain_version() {
+    fn test_modifier_chords_are_not_their_bare_key() {
         let dir = project_dir();
-        fs::write(
-            dir.path().join("cibox.ron"),
-            "(rust_test: (versions: [\"1.75\", \"stable\"]))",
-        )
-        .unwrap();
         let mut state = state_for(dir.path());
-        state.cursor = rule_index(&state, "rust-test");
-        press(&mut state, KeyCode::Right);
-        state.cursor += 1;
-        assert!(matches!(
-            state.current_row(),
-            Some(Row::Version { index: Some(0), .. })
-        ));
-
-        chord(&mut state, KeyModifiers::CONTROL, 'd');
-        assert_eq!(
-            state.config.rust_test.versions.as_deref(),
-            Some(["1.75".to_string(), "stable".to_string()].as_slice()),
-        );
-
-        press(&mut state, KeyCode::Char('d'));
-        assert_eq!(
-            state.config.rust_test.versions.as_deref(),
-            Some(["stable".to_string()].as_slice()),
-        );
+        chord(&mut state, KeyModifiers::CONTROL, 'q');
+        chord(&mut state, KeyModifiers::ALT, 'q');
+        assert!(!state.should_quit);
     }
 
     #[test]
