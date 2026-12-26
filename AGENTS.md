@@ -264,6 +264,12 @@ way:
 - CircleCI: the job has a `BASH_ENV` file of its own, to which `cibox-env`
   adds the shell. `<<` in the expression is escaped as `\<<`.
 
+The shell hook runs at the start of every step, so one that exits or replaces
+the shell (`exec zsh`) would end each step before its first command, and the
+job would pass without having run anything. `cibox-env` fails on such a hook.
+A project keeps it for its developers by guarding it:
+`case $- in *i*) exec zsh ;; esac`.
+
 The step runs after the checkout, because a shell may read files from the
 repository. A matrix job keeps one image and gives each leg its own shell
 (`${{ matrix.shell }}`, the `CIBOX_SHELL` matrix variable on GitLab, a

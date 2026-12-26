@@ -27,7 +27,7 @@ mkdir -p "$(dirname "$env_file")"
 # Written whole or not at all: bash loads the file at the start of each step
 # and would otherwise run half of a failed build's output
 partial=$(mktemp "$env_file.XXXXXX")
-trap 'rm -f "$partial"' EXIT
+trap 'rm -f "$partial" "$partial.loaded"' EXIT
 
 {
     # A shell that a step starts inherits the environment from the step and
@@ -55,6 +55,19 @@ eval "$__cibox_pipefail"
 unset __cibox_flags __cibox_pipefail
 EOF
 } > "$partial"
+
+# The shell hook runs at the start of every step. One that replaces the shell
+# (`exec zsh`) or exits ends the step there, and with status 0 the job would
+# pass without having run anything. So load the file once and see whether bash
+# gets past it.
+rm -f "$partial.loaded"
+# shellcheck disable=SC2016
+env -u BASH_ENV -u CIBOX_ENV_LOADED \
+    bash -c '. "$1"; : > "$1.loaded"' bash "$partial" < /dev/null >&2 || true
+if [ ! -e "$partial.loaded" ]; then
+    echo "cibox-env: the shellHook of the dev shell exits or replaces the shell, so no step of this job would run. If it starts another shell, let it do so only in an interactive one: case \$- in *i*) exec zsh ;; esac" >&2
+    exit 1
+fi
 mv "$partial" "$env_file"
 
 if [ "${BASH_ENV:-}" = "$env_file" ]; then

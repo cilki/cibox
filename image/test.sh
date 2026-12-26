@@ -92,6 +92,23 @@ CIBOX_ENV_FILE=$work/broken/env.sh CIBOX_SHELL='mkShell { packages = [ no-such-p
     cibox-env 2> /dev/null || status=$?
 check "a broken shell fails cibox-env" "1" "$status"
 check "a broken shell leaves no env file" "" "$(ls "$work/broken")"
+
+# A hook that leaves the shell would end every step before its first command,
+# successfully
+for hook in 'exec true' 'exit 0'; do
+    status=0
+    CIBOX_ENV_FILE=$work/leaves/env.sh CIBOX_SHELL="mkShell { shellHook = \"$hook\"; }" \
+        cibox-env 2> /dev/null || status=$?
+    check "a hook with '$hook' fails cibox-env" "1" "$status"
+    check "a hook with '$hook' leaves no env file" "" "$(ls "$work/leaves")"
+done
+# shellcheck disable=SC2016
+CIBOX_ENV_FILE=$work/guarded/env.sh \
+    CIBOX_SHELL='mkShell { packages = [ hello ]; shellHook = "case $- in *i*) exec true ;; esac"; }' \
+    cibox-env 2> /dev/null
+check "a hook that execs only interactively is fine" "Hello, world!" \
+    "$(BASH_ENV=$work/guarded/env.sh step hello)"
+
 status=0
 cibox-env 2> /dev/null || status=$?
 check "a missing CIBOX_SHELL fails cibox-env" "1" "$status"
