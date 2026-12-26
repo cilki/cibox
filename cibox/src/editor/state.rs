@@ -364,12 +364,19 @@ impl EditorState {
             TextKnob::DockerImages { release } => {
                 let default = DockerImages::LastStage(self.default_image());
                 let images = parse_images(value)?.filter(|images| *images != default);
-                set_shared(
-                    &mut self.config.docker_build.images,
-                    &mut self.config.docker_release.images,
-                    release,
-                    images,
-                );
+                // Replaces the value wherever cibox.ron already sets one, not
+                // just on the edited row's rule: the other rule's could win
+                // over the one typed here, or outlive it being cleared. With
+                // none set, it goes to the row's own rule.
+                let on_build = &mut self.config.docker_build.images;
+                let on_release = &mut self.config.docker_release.images;
+                if on_build.is_none() && on_release.is_none() {
+                    *(if release { on_release } else { on_build }) = images;
+                } else {
+                    for set in [on_build, on_release].into_iter().filter(|set| set.is_some()) {
+                        set.clone_from(&images);
+                    }
+                }
             }
             // Entries buildx couldn't take are dropped; the default list, or
             // nothing at all, removes the override
@@ -917,30 +924,6 @@ impl EditorState {
             }
             Err(e) => {
                 self.save_error = Some(format!("Could not write {}: {e}", path.display()));
-            }
-        }
-    }
-}
-
-/// Store the value of a knob the two docker rules share. It replaces the value
-/// wherever cibox.ron already sets one, not just on the edited row's rule: the
-/// other rule's could win over the one typed here, or outlive it being
-/// cleared. With none set, it goes to the row's own rule.
-fn set_shared<T: Clone>(
-    build: &mut Option<T>,
-    on_release: &mut Option<T>,
-    release: bool,
-    value: Option<T>,
-) {
-    match (build.is_some(), on_release.is_some()) {
-        (false, false) if release => *on_release = value,
-        (false, false) => *build = value,
-        (in_build, in_release) => {
-            if in_build {
-                *build = value.clone();
-            }
-            if in_release {
-                *on_release = value;
             }
         }
     }
