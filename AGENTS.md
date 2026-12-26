@@ -289,7 +289,10 @@ What the shells hold:
   and `rust-doc`, which needs a nightly, unless the pinned one is a nightly.
 - Python jobs that install with pip get the interpreter and a shell hook
   that creates and activates a virtualenv in `$HOME`, because pip can't
-  install into the read-only nix store. The ruff jobs get `ruff` alone.
+  install into the read-only nix store. The hook also takes the nix store's
+  entries off `PYTHONPATH`: nixpkgs lists the Python packages of the project's
+  own shell there, and pip would take them for installed. The ruff jobs get
+  `ruff` alone.
 - Jobs that install with pip or run on `bun` also get libstdc++ and zlib on
   `LD_LIBRARY_PATH`. Prebuilt wheels (numpy) and Node-API addons (sharp)
   expect the system to have them, and nix-ld doesn't cover a library loaded

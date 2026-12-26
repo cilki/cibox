@@ -16,7 +16,14 @@ const DEFAULT_MINOR: u64 = 12;
 /// creates the environment, and all of them activate it. It lives outside
 /// the checkout, where a build backend that packages every file it finds
 /// would put it into the sdist.
-const VENV_HOOK: &str = "[ -d \"$HOME/.cibox-venv\" ] || python -m venv \"$HOME/.cibox-venv\"; \
+///
+/// nixpkgs puts every Python package of a dev shell on `PYTHONPATH`, which
+/// comes before the virtualenv. With `python3Packages.pytest` in the project's
+/// own shell, pip would take pytest for installed and leave the job with one
+/// that can't see the virtualenv, or that was built for another Python. So
+/// the entries in the nix store go, and the project's own (`src`, say) stay.
+const VENV_HOOK: &str = "[ -z \"${PYTHONPATH:-}\" ] || export PYTHONPATH=\"$(printf %s \"$PYTHONPATH\" | tr : '\\n' | sed '/^\\/nix\\/store\\//d' | paste -sd :)\"; \
+                         [ -d \"$HOME/.cibox-venv\" ] || python -m venv \"$HOME/.cibox-venv\"; \
                          . \"$HOME/.cibox-venv/bin/activate\"";
 
 /// The dev shell of a job that installs with pip, on the interpreter
@@ -782,8 +789,6 @@ mod tests {
     /// each step.
     #[test]
     fn test_pip_jobs_install_into_a_virtualenv() {
-        const HOOK: &str = "[ -d \"$HOME/.cibox-venv\" ] || python -m venv \"$HOME/.cibox-venv\"; \
-                            . \"$HOME/.cibox-venv/bin/activate\"";
         let facts = facts_with(&[("pyproject.toml", PACKAGE), ("test_p.py", "")]);
         let pip_rules: [&dyn Rule; 2] = [&PythonTest::default(), &PythonRelease];
         for rule in pip_rules {
@@ -798,7 +803,7 @@ mod tests {
                 Some(
                     Shell::new(&["python312"])
                         .with_prebuilt_libs()
-                        .with_hook(HOOK)
+                        .with_hook(VENV_HOOK)
                 ),
                 "{}",
                 job.id
@@ -814,15 +819,39 @@ mod tests {
             Some(
                 Shell::new(&["python313"])
                     .with_prebuilt_libs()
-                    .with_hook(HOOK)
+                    .with_hook(VENV_HOOK)
             )
         );
         let rule = PythonTest {
             versions: vec!["3.11".to_string(), "3.14".to_string()],
         };
         for leg in rule.jobs(&facts)[0].matrix.as_ref().unwrap() {
-            assert_eq!(leg.shell.hook.as_deref(), Some(HOOK), "{}", leg.version);
+            assert_eq!(leg.shell.hook.as_deref(), Some(VENV_HOOK), "{}", leg.version);
         }
+    }
+
+    /// Runs the hook itself, with a `python` that creates an empty virtualenv
+    #[test]
+    fn test_venv_hook_drops_the_dev_shells_python_packages() {
+        let home = tempfile::tempdir().unwrap();
+        let run = |pythonpath: Option<&str>| {
+            let mut bash = std::process::Command::new("bash");
+            bash.env("HOME", home.path()).env_remove("BASH_ENV").env_remove("PYTHONPATH");
+            if let Some(value) = pythonpath {
+                bash.env("PYTHONPATH", value);
+            }
+            let script = format!(
+                "python() {{ mkdir -p \"$3/bin\" && echo 'ACTIVE=yes' > \"$3/bin/activate\"; }}\n\
+                 {VENV_HOOK}\necho \"$ACTIVE ${{PYTHONPATH-unset}}\""
+            );
+            let output = bash.args(["-euo", "pipefail", "-c", &script]).output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap().trim_end_matches('\n').to_string()
+        };
+        const PYTEST: &str = "/nix/store/x-pytest/lib/python3.14/site-packages";
+        assert_eq!(run(None), "yes unset");
+        assert_eq!(run(Some(PYTEST)), "yes ");
+        assert_eq!(run(Some(&format!("src:{PYTEST}:/a b/lib:{PYTEST}"))), "yes src:/a b/lib");
     }
 
     /// ruff is one program from nixpkgs: its jobs install nothing, so they
