@@ -840,7 +840,7 @@ mod tests {
             line.trim_start_matches('│').to_string()
         };
 
-        for knob in ["image_name:", "targets:", "sync_readme", "platforms:", "add version…"] {
+        for knob in ["images:", "sync_readme", "platforms:", "add version…"] {
             let row = row(knob);
             assert!(row.starts_with("       "), "{knob}: {row:?}");
             assert!(!row.starts_with("        "), "{knob}: {row:?}");
@@ -849,7 +849,7 @@ mod tests {
         assert!(row("sync_readme").contains("[ ]"));
         assert!(!row("platforms:").contains("[ ]"));
         assert!(row("platforms:").contains("linux/amd64, linux/arm64"));
-        assert!(!row("image_name:").contains("[ ]"));
+        assert!(!row("images:").contains("[ ]"));
     }
 
     /// An edit in progress is drawn on the row it belongs to — the one under
@@ -875,7 +875,7 @@ mod tests {
         let lines = rendered_panel(&state);
         let drawn: Vec<&String> = lines.iter().filter(|line| line.contains('▏')).collect();
         assert_eq!(drawn.len(), 1, "{}", lines.join("\n"));
-        assert!(drawn[0].contains("image_name: edited▏"), "{:?}", drawn[0]);
+        assert!(drawn[0].contains("images: edited▏"), "{:?}", drawn[0]);
     }
 
     /// The whole editor drawn at `width` x `height`, without an emblem, one

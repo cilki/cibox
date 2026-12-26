@@ -83,7 +83,7 @@ needed until you want to change something:
     go_lint: (enabled: true),
 
     // Set a knob without touching enablement
-    docker_build: (image_name: "example/app"),
+    docker_build: (images: "example/app"),
 
     // Add native dependencies to every job's dev shell, from nixpkgs
     nix: (packages: ["openssl", "protobuf"]),

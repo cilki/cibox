@@ -312,6 +312,7 @@ fn skip_trivia(b: &[u8], mut i: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::DockerImages;
 
     fn update(original: &str, edit: impl FnOnce(&mut CiboxConfig)) -> String {
         let mut config = parse_config(original).unwrap();
@@ -414,7 +415,7 @@ mod tests {
         let original = r##"#![enable(implicit_some)]
 (
     // a ) here, and a "quote
-    docker_build: (image_name: "a/b"), /* ( /* nested ) */ */
+    docker_build: (images: "a/b"), /* ( /* nested ) */ */
     nix: (shell: r#"import ./shell.nix { x = ")"; }"#),
 )"##;
         let out = update(original, |c| c.rust_fmt.enabled = Some(false));
@@ -437,9 +438,12 @@ mod tests {
 
     #[test]
     fn test_a_map_knob_is_rewritten_in_place() {
-        let original = "(\n    // keep\n    docker_build: (targets: {\"a\": \"x/a\", \"b\": \"x/b\"}),\n    // this too\n    rust_fmt: (enabled: false),\n)\n";
+        let original = "(\n    // keep\n    docker_build: (images: {\"a\": \"x/a\", \"b\": \"x/b\"}),\n    // this too\n    rust_fmt: (enabled: false),\n)\n";
         let mut config = parse_config(original).unwrap();
-        config.docker_build.targets.as_mut().unwrap().remove("a");
+        let Some(DockerImages::Stages(stages)) = &mut config.docker_build.images else {
+            panic!("{:?}", config.docker_build.images);
+        };
+        stages.remove("a");
         let updated = update_document(original, &config).unwrap();
         assert!(updated.contains("// keep"), "{updated}");
         assert!(updated.contains("// this too"), "{updated}");

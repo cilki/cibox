@@ -19,7 +19,7 @@ pub mod shell;
 pub mod vhs;
 pub mod zig;
 
-use crate::config::CiboxConfig;
+use crate::config::{CiboxConfig, DockerImages};
 use crate::detection::ProjectFacts;
 use crate::ir::{Job, MatrixEntry, Shell};
 
@@ -191,58 +191,49 @@ pub fn nix_packages(config: &CiboxConfig) -> Vec<String> {
     clean_list(names.filter(|name| crate::config::nix::is_valid_package(name.trim())))
 }
 
-/// The image name the docker rules build and push, in effect for this
-/// project + config: the knob from either docker rule, else the git remote
-/// slug, else the directory name.
+/// The image the docker rules build and push when cibox.ron names none: the
+/// git remote slug, else the directory name.
 ///
 /// The result is always a valid docker reference. The name becomes a literal
-/// shell word in the generated pipeline, and none of its sources are
-/// trustworthy — the slug comes from whatever `.git/config` says, the
-/// directory name from wherever the project happens to sit, and the knob
-/// from a file the editor may have been pointed at. `parse_config` rejects a
-/// malformed knob outright; anything that still gets this far is sanitized
-/// rather than pasted into a command.
-pub fn docker_image(facts: &ProjectFacts, config: &CiboxConfig) -> String {
-    let derived = || {
-        facts
-            .repo_slug
-            .as_deref()
-            .map(docker_hub_path)
-            .unwrap_or_else(|| facts.dir_name.clone())
-    };
-    let raw = config
-        .docker_image_name()
-        .map(str::to_string)
-        .unwrap_or_else(derived);
+/// shell word in the generated pipeline, and neither source is trustworthy —
+/// the slug comes from whatever `.git/config` says, the directory name from
+/// wherever the project happens to sit.
+pub fn default_docker_image(facts: &ProjectFacts) -> String {
+    let raw = facts
+        .repo_slug
+        .as_deref()
+        .map(docker_hub_path)
+        .unwrap_or_else(|| facts.dir_name.clone());
     crate::config::image::coerce_reference(&raw)
 }
 
-/// Every image the docker rules build from the Dockerfile: the default one,
-/// from the last stage, then one per `targets` entry. A target with the
-/// default image's name says which stage that image is, instead of building
-/// it twice.
+/// Every image the docker rules build from the Dockerfile, in effect for this
+/// project + config: the `images` knob from either docker rule, else the
+/// default image from the last stage.
 ///
-/// Like the image names, the stages end up in shell commands: one that isn't
-/// a stage name is dropped, though `parse_config` has already rejected any
-/// the user wrote.
+/// The names and stages end up in shell commands. `parse_config` rejects a
+/// malformed one outright; in a config that was built in memory, a name is
+/// sanitized and a stage that isn't one is dropped.
 pub fn docker_images(facts: &ProjectFacts, config: &CiboxConfig) -> Vec<DockerImage> {
-    let mut images = vec![DockerImage {
-        name: docker_image(facts, config),
-        stage: None,
-    }];
-    for (stage, name) in config.docker_targets().into_iter().flatten() {
-        if !crate::config::image::is_valid_stage(stage) {
-            continue;
-        }
-        let name = crate::config::image::coerce_reference(name);
-        let stage = Some(stage.clone());
-        if name == images[0].name {
-            images[0].stage = stage;
-        } else {
-            images.push(DockerImage { name, stage });
-        }
+    use crate::config::image::{coerce_reference, is_valid_stage};
+    match config.docker_images() {
+        None => vec![DockerImage {
+            name: default_docker_image(facts),
+            stage: None,
+        }],
+        Some(DockerImages::LastStage(name)) => vec![DockerImage {
+            name: coerce_reference(name),
+            stage: None,
+        }],
+        Some(DockerImages::Stages(stages)) => stages
+            .iter()
+            .filter(|(stage, _)| is_valid_stage(stage))
+            .map(|(stage, name)| DockerImage {
+                name: coerce_reference(name),
+                stage: Some(stage.clone()),
+            })
+            .collect(),
     }
-    images
 }
 
 /// The Docker Hub repository a remote slug maps to. A derived name carries
@@ -750,7 +741,8 @@ mod tests {
         let facts = crate::detection::gather_facts(dir.path());
 
         let mut config = CiboxConfig::default();
-        config.docker_build.image_name = Some("fossable/cibox".to_string());
+        config.docker_build.images =
+            Some(DockerImages::LastStage("fossable/cibox".to_string()));
         let resolved = resolve(&facts, &config);
         let build = resolved
             .iter()
@@ -778,50 +770,45 @@ mod tests {
     }
 
     #[test]
-    fn test_docker_targets_flow_into_both_rules() {
+    fn test_docker_stages_flow_into_both_rules() {
         let dir = tempdir().unwrap();
         fs::write(dir.path().join("Dockerfile"), "FROM alpine\n").unwrap();
         let facts = crate::detection::gather_facts(dir.path());
-        let targets = |entries: &[(&str, &str)]| {
-            let own = |(stage, name): &(&str, &str)| (stage.to_string(), name.to_string());
-            Some(entries.iter().map(own).collect())
-        };
+        let stages = [
+            ("server", "a/server"),
+            ("worker", "a/worker"),
+            ("bad; id", "a/bad"),
+        ]
+        .map(|(stage, name)| (stage.to_string(), name.to_string()));
 
         // Set on one rule, it applies to both
         for on_release in [false, true] {
             let mut config = CiboxConfig::default();
-            config.docker_build.image_name = Some("a/app".to_string());
-            let entries = targets(&[("server", "a/server"), ("bad; id", "a/bad")]);
+            let images = Some(DockerImages::Stages(stages.clone().into()));
             if on_release {
-                config.docker_release.targets = entries;
+                config.docker_release.images = images;
             } else {
-                config.docker_build.targets = entries;
+                config.docker_build.images = images;
             }
             let commands = docker_commands(&facts, &config);
             for expected in [
-                "docker build -t a/app .",
                 "docker build --target server -t a/server .",
+                "docker build --target worker -t a/worker .",
                 "--target server -t a/server:latest",
+                "--target worker -t a/worker:latest",
             ] {
                 assert!(
                     commands.iter().any(|c| c.contains(expected)),
                     "{expected}: {commands:#?}"
                 );
             }
-            assert!(!commands.iter().any(|c| c.contains("a/bad")), "{commands:#?}");
+            // The map is all there is: no default image beside it
+            let names: Vec<String> = docker_images(&facts, &config)
+                .into_iter()
+                .map(|image| image.name)
+                .collect();
+            assert_eq!(names, ["a/server", "a/worker"]);
         }
-
-        // A target named like the default image picks that image's stage
-        let mut config = CiboxConfig::default();
-        config.docker_build.image_name = Some("a/app".to_string());
-        config.docker_build.targets = targets(&[("runtime", "a/app")]);
-        assert_eq!(
-            docker_images(&facts, &config),
-            vec![DockerImage {
-                name: "a/app".to_string(),
-                stage: Some("runtime".to_string()),
-            }]
-        );
     }
 
     #[test]
@@ -840,7 +827,7 @@ mod tests {
         assert!(facts.repo_slug.as_deref().unwrap().contains("curl"));
 
         let config = CiboxConfig::default();
-        let image = docker_image(&facts, &config);
+        let image = default_docker_image(&facts);
         assert_eq!(image, "owner/repo-curl-evil.sh-sh");
 
         let raw = facts.repo_slug.clone().unwrap();
@@ -867,7 +854,7 @@ mod tests {
         let facts = crate::detection::gather_facts(&project);
 
         let config = CiboxConfig::default();
-        assert_eq!(docker_image(&facts, &config), "my-app");
+        assert_eq!(default_docker_image(&facts), "my-app");
         assert!(docker_commands(&facts, &config)
             .iter()
             .any(|c| c == "docker build -t my-app ."));
@@ -971,7 +958,7 @@ mod tests {
         let facts = crate::detection::gather_facts(dir.path());
 
         let config = CiboxConfig::default();
-        assert_eq!(docker_image(&facts, &config), "acme/api");
+        assert_eq!(default_docker_image(&facts), "acme/api");
         assert!(docker_commands(&facts, &config)
             .iter()
             .any(|c| c == "docker build -t acme/api ."));
@@ -980,12 +967,9 @@ mod tests {
         // A configured name is the user's choice of registry and path, so a
         // nested one is kept as written
         let mut config = CiboxConfig::default();
-        config.docker_release.image_name =
-            Some("registry.gitlab.com/acme/platform/api".to_string());
-        assert_eq!(
-            docker_image(&facts, &config),
-            "registry.gitlab.com/acme/platform/api"
-        );
+        let name = "registry.gitlab.com/acme/platform/api";
+        config.docker_release.images = Some(DockerImages::LastStage(name.to_string()));
+        assert_eq!(docker_images(&facts, &config)[0].name, name);
     }
 
     #[test]

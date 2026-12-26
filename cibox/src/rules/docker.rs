@@ -445,7 +445,7 @@ mod tests {
         crate::detection::gather_facts(dir.path())
     }
 
-    /// The default image alone, built from the last stage
+    /// One image, built from the last stage
     fn single(name: &str) -> Vec<DockerImage> {
         vec![DockerImage {
             name: name.to_string(),
@@ -453,7 +453,7 @@ mod tests {
         }]
     }
 
-    /// The default image and one from the `registry` stage
+    /// An image from the last stage and one from the `registry` stage
     fn with_registry(name: &str) -> Vec<DockerImage> {
         let mut images = single(name);
         images.push(DockerImage {

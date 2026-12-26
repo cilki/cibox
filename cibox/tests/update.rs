@@ -732,14 +732,14 @@ fn test_unreadable_pipeline_is_refused_instead_of_replaced() {
 }
 
 /// Every image of a multi-stage Dockerfile is built by the one docker job on
-/// each platform, and dropping the target drops its steps again
+/// each platform, and dropping a stage drops its steps again
 #[test]
-fn test_docker_targets_add_steps_to_the_docker_jobs() {
+fn test_docker_stages_add_steps_to_the_docker_jobs() {
     let dir = project();
     let ron = dir.path().join("cibox.ron");
     fs::write(
         &ron,
-        "(docker_build: (image_name: \"a/app\", targets: {\"registry\": \"a/app-registry\"}))",
+        "(docker_build: (images: {\"app\": \"a/app\", \"registry\": \"a/app-registry\"}))",
     )
     .unwrap();
     let files = [
@@ -757,7 +757,7 @@ fn test_docker_targets_add_steps_to_the_docker_jobs() {
     for file in files {
         let content = fs::read_to_string(dir.path().join(file)).unwrap();
         assert!(content.contains(command), "{file}: {content}");
-        assert!(content.contains("docker build -t a/app ."), "{file}: {content}");
+        assert!(content.contains("docker build --target app -t a/app ."), "{file}: {content}");
     }
     let jobs = &read_yaml(&dir.path().join(RELEASE_YML))["jobs"];
     let docker_jobs = jobs
@@ -768,11 +768,11 @@ fn test_docker_targets_add_steps_to_the_docker_jobs() {
         .count();
     assert_eq!(docker_jobs, 1);
 
-    fs::write(&ron, "(docker_build: (image_name: \"a/app\"))").unwrap();
+    fs::write(&ron, "(docker_build: (images: {\"app\": \"a/app\"}))").unwrap();
     bare_update(dir.path()).assert().success();
     for file in files {
         let content = fs::read_to_string(dir.path().join(file)).unwrap();
         assert!(!content.contains("registry -t"), "{file}: {content}");
-        assert!(content.contains("docker build -t a/app ."), "{file}: {content}");
+        assert!(content.contains("docker build --target app -t a/app ."), "{file}: {content}");
     }
 }

@@ -11,7 +11,7 @@ auto-enabled by detection and individually overridable in `cibox.ron`.
 - `cibox/src/rules/` holds the `Rule` trait and one struct per rule. A rule
   `detect`s against the facts and emits jobs in the platform-neutral IR
   (`cibox/src/ir.rs`: `Job`, `Step`). Rules are opinionated; only a few carry
-  knobs (e.g. the docker image name). `rules::resolve` combines detection
+  knobs (e.g. the docker image names). `rules::resolve` combines detection
   with `cibox.ron` overrides (`enabled = override.unwrap_or(detected)`).
 - Per-platform backends in `cibox/src/platforms/*/lower.rs` lower the IR.
   Steps are shell commands only — platform idioms (checkout actions, caching,
@@ -309,7 +309,7 @@ taken over, and the job's tools are added on top. Variables set as plain
 attributes of that shell are not taken over. `image` replaces the cibox image
 with a mirror or a build of one's own, and may pin it to a digest
 (`cilki/cibox:1@sha256:<64 hex digits>`), which every platform pulls by.
-Unlike the docker rules' `image_name`, which is a build target, it is never
+Unlike the docker rules' `images`, which are build targets, it is never
 passed to `docker build -t`. `cibox validate` rejects a package
 that isn't a dotted nix identifier and a shell containing `${{`, which GitHub
 and Gitea would evaluate as a workflow expression.
@@ -447,17 +447,22 @@ while still applying the knobs.
 
 ### Docker rules
 
-`image_name` has to be a valid docker reference, because it ends up as a literal
+`images` is what the docker rules build: either one image name, built from the
+Dockerfile's last stage without `--target`, or a map from stage to image name
+(see below). It applies to both docker rules whichever one sets it, and
+`docker_build` wins when both do.
+
+An image name has to be a valid docker reference, because it ends up as a literal
 argument to `docker build -t`: lowercase alphanumerics separated by `.`, `-` or
 `_`, optionally prefixed with a registry host and suffixed with a `:tag`.
 Anything else is rejected by `cibox validate`. The default is derived from the
 git remote (or the directory name) and normalized to fit, so a `Fossable/CiBox`
 remote becomes `fossable/cibox`. The derived name is pushed to Docker Hub, which
 only has `namespace/repository`, so a GitLab subgroup remote like
-`group/subgroup/app` becomes `group/app`; setting `image_name` pushes elsewhere.
+`group/subgroup/app` becomes `group/app`; setting `images` pushes elsewhere.
 
 `docker-release` pushes the image under two tags of its own: `latest` and the
-name of the git tag that triggered the release. An `image_name` that already
+name of the git tag that triggered the release. An image name that already
 carries a `:tag` keeps it as a prefix on both — `example/app:edge` releases as
 `example/app:edge-latest` and `example/app:edge-1.2.3` — since
 `example/app:edge:latest` is not a reference docker would accept.
@@ -478,24 +483,23 @@ is skipped when the credentials aren't configured or there is no `README.md`.
 
 #### Several images from one Dockerfile
 
-`targets` builds more images from the same Dockerfile, as a map from stage to
-image name:
+As a map, `images` builds one image per named stage:
 
 ```ron
 (
     docker_build: (
-        image_name: "example/app",
-        targets: {"server": "example/app-server"},
+        images: {
+            "server": "example/server",
+            "worker": "example/worker",
+        },
     ),
 )
 ```
 
-`image_name` stays the image of the Dockerfile's last stage, built without
-`--target`. A target with that same name builds it from the target's stage
-instead. Like `image_name`, `targets` applies to both docker rules whichever one
-sets it, and `docker_build` wins when both do. Stages are never detected: a
-`test` stage looks no different from an image, and a wrong guess would publish
-it.
+The map is the whole list: neither the last stage nor the derived name is built
+unless it is in there. To build the last stage beside others, it needs a name of
+its own (`FROM ... AS app`). Stages are never detected: a `test` stage looks no
+different from an image, and a wrong guess would publish it.
 
 Every image is a step of the same job, not a job of its own, because such a
 Dockerfile usually shares an expensive build stage: within a job the later
@@ -503,10 +507,11 @@ builds take it from the layer cache. The plain build pushes nothing until every
 image has built. A buildx build pushes each image as it finishes, so a failure
 can leave the earlier ones released; running the job again pushes them all.
 
-`cibox validate` checks the stage and image names, and rejects two targets with
-one name. It also rejects images on different registries, since the job has the
-credentials for one. The editor undoes an edit that would end up there and says
-why.
+`cibox validate` checks the stage and image names, and rejects an empty map and
+two stages with one name. It also rejects images on different registries, since
+the job has the credentials for one. The editor takes the map as `stage=image`
+pairs separated by commas, and undoes an edit it can't read or `cibox validate`
+would reject, saying why.
 
 #### Multi-arch images
 
@@ -517,7 +522,7 @@ by default. `platforms` picks the targets, written as
 ```ron
 (
     docker_release: (
-        image_name: "ghcr.io/example/app",
+        images: "ghcr.io/example/app",
         platforms: ["linux/amd64", "linux/arm64", "linux/arm/v7", "linux/s390x"],
     ),
 )
@@ -537,7 +542,7 @@ Windows runner — that means GitHub Actions or Gitea Actions only (GitLab and
 CircleCI refuse to generate), and the same Dockerfile has to work from a
 Windows base image. Mixing Linux and Windows targets emits three jobs: the
 two per-OS builds push staging tags (`:linux` and `:windows-amd64`, or
-`:<tag>-linux` and `:<tag>-windows-amd64` when `image_name` carries a tag of
+`:<tag>-linux` and `:<tag>-windows-amd64` when the image name carries a tag of
 its own) and a third merges them into one multi-platform manifest under the
 release tags.
 

@@ -107,7 +107,7 @@ mod tests {
     use tempfile::tempdir;
 
     /// A publishable Rust project with a Dockerfile, so docker-build is
-    /// detected and its `image_name` knob has a value to edit
+    /// detected and its `images` knob has a value to edit
     fn project_dir() -> tempfile::TempDir {
         let dir = tempdir().unwrap();
         fs::write(
@@ -156,8 +156,8 @@ mod tests {
             .unwrap()
     }
 
-    /// Put the cursor on docker-build's `image_name` row and start editing it
-    fn start_editing_image_name(state: &mut EditorState) {
+    /// Put the cursor on docker-build's `images` row and start editing it
+    fn start_editing_images(state: &mut EditorState) {
         state.cursor = rule_index(state, "docker-build");
         press(state, KeyCode::Right);
         state.cursor += 1;
@@ -185,7 +185,7 @@ mod tests {
         // to know Esc comes first
         let dir = project_dir();
         let mut state = state_for(dir.path());
-        start_editing_image_name(&mut state);
+        start_editing_images(&mut state);
 
         chord(&mut state, KeyModifiers::CONTROL, 'c');
         assert!(state.should_quit);
@@ -372,7 +372,7 @@ mod tests {
     fn test_modifier_chords_are_not_typed_into_a_knob() {
         let dir = project_dir();
         let mut state = state_for(dir.path());
-        start_editing_image_name(&mut state);
+        start_editing_images(&mut state);
         let buffer = state.input.clone().unwrap();
 
         chord(&mut state, KeyModifiers::CONTROL, 'x');
@@ -440,7 +440,7 @@ mod tests {
     fn test_question_mark_is_typed_into_a_knob() {
         let dir = project_dir();
         let mut state = state_for(dir.path());
-        start_editing_image_name(&mut state);
+        start_editing_images(&mut state);
         let buffer = state.input.clone().unwrap();
 
         press(&mut state, KeyCode::Char('?'));

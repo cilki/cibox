@@ -1,6 +1,6 @@
 use crate::config::docker_platform;
 use crate::config::ron_edit::update_document;
-use crate::config::{serialize_config, target_platforms, CiboxConfig};
+use crate::config::{serialize_config, target_platforms, CiboxConfig, DockerImages};
 use crate::detection::ProjectFacts;
 use crate::editor::ui::PreviewDiff;
 use crate::error::Result;
@@ -74,12 +74,10 @@ pub enum Row {
 /// a rule that already has one cannot be silently routed to the wrong field.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TextKnob {
-    /// The docker rules' `image_name`. One knob behind two rows: setting it
+    /// The docker rules' `images`. One knob behind two rows: setting it
     /// on either rule applies to both, so all the row records is which
-    /// field an edit writes to when cibox.ron doesn't name the image yet.
-    ImageName { release: bool },
-    /// The docker rules' `targets`, shared between two rows the same way
-    DockerTargets { release: bool },
+    /// field an edit writes to when cibox.ron doesn't name the images yet.
+    DockerImages { release: bool },
     /// docker-release's `platforms`
     DockerPlatforms,
     /// aur-release's `packages`
@@ -98,8 +96,7 @@ impl TextKnob {
     /// The cibox.ron field name, shown as the row's label
     pub fn label(&self) -> &'static str {
         match self {
-            TextKnob::ImageName { .. } => "image_name",
-            TextKnob::DockerTargets { .. } => "targets",
+            TextKnob::DockerImages { .. } => "images",
             TextKnob::DockerPlatforms => "platforms",
             TextKnob::AurPackages => "packages",
             TextKnob::ShellcheckExclude => "exclude",
@@ -111,14 +108,10 @@ impl TextKnob {
 
     pub fn description(&self) -> &'static str {
         match self {
-            TextKnob::ImageName { .. } => {
-                "Image name, e.g. \"fossable/cibox\"; applies to both docker rules. Press \
-                 Enter to edit."
-            }
-            TextKnob::DockerTargets { .. } => {
-                "More images from the same Dockerfile, as comma-separated stage=image pairs, \
-                 e.g. \"server=example/app-server\"; applies to both docker rules. Press Enter \
-                 to edit."
+            TextKnob::DockerImages { .. } => {
+                "Image name for the Dockerfile's last stage, e.g. \"example/app\", or \
+                 comma-separated stage=image pairs, e.g. \"server=example/server, \
+                 worker=example/worker\"; applies to both docker rules. Press Enter to edit."
             }
             TextKnob::DockerPlatforms => {
                 "Comma-separated buildx platforms to release, e.g. \"linux/amd64, linux/arm64, \
@@ -285,7 +278,7 @@ impl EditorState {
 
     /// The image name detection would use without any override
     fn default_image(&self) -> String {
-        crate::rules::docker_image(&self.facts, &CiboxConfig::default())
+        crate::rules::default_docker_image(&self.facts)
     }
 
     /// The AUR package list detection would use without any override
@@ -313,20 +306,19 @@ impl EditorState {
         };
         let android = &self.config.android_build;
         match knob {
-            // Shared: a name set on either docker rule feeds both rows
-            TextKnob::ImageName { .. } => (
-                self.config.docker_image_name().map(str::to_string),
-                crate::rules::docker_image(&self.facts, &self.config),
-            ),
-            TextKnob::DockerTargets { .. } => {
-                let shown = |targets: &BTreeMap<String, String>| {
-                    let pairs: Vec<String> = targets
-                        .iter()
-                        .map(|(stage, image)| format!("{stage}={image}"))
-                        .collect();
-                    pairs.join(", ")
+            // Shared: images set on either docker rule feed both rows
+            TextKnob::DockerImages { .. } => {
+                let shown = |images: &DockerImages| match images {
+                    DockerImages::LastStage(name) => name.clone(),
+                    DockerImages::Stages(stages) => {
+                        let pairs: Vec<String> = stages
+                            .iter()
+                            .map(|(stage, image)| format!("{stage}={image}"))
+                            .collect();
+                        pairs.join(", ")
+                    }
                 };
-                from_override(self.config.docker_targets().map(shown), String::new())
+                from_override(self.config.docker_images().map(shown), self.default_image())
             }
             TextKnob::DockerPlatforms => {
                 let shown = |platforms: &Vec<String>| match platforms.as_slice() {
@@ -361,39 +353,18 @@ impl EditorState {
     /// (or, where there is no sensible coercion, dropped) into something the
     /// config parser accepts back. A value matching the facts-derived
     /// default — or an empty one — removes the override, so cibox.ron stays
-    /// delta-only.
-    fn set_knob(&mut self, knob: TextKnob, value: &str) {
+    /// delta-only. An error is a value that could mean several things, and
+    /// leaves the config as it was.
+    fn set_knob(&mut self, knob: TextKnob, value: &str) -> Result<()> {
         match knob {
-            TextKnob::ImageName { release } => {
-                let override_value = (!value.is_empty())
-                    .then(|| crate::config::image::coerce_reference(value))
-                    .filter(|value| *value != self.default_image());
+            TextKnob::DockerImages { release } => {
+                let default = DockerImages::LastStage(self.default_image());
+                let images = parse_images(value)?.filter(|images| *images != default);
                 set_shared(
-                    &mut self.config.docker_build.image_name,
-                    &mut self.config.docker_release.image_name,
+                    &mut self.config.docker_build.images,
+                    &mut self.config.docker_release.images,
                     release,
-                    override_value,
-                );
-            }
-            // Entries that aren't stage=image are dropped
-            TextKnob::DockerTargets { release } => {
-                let targets: BTreeMap<String, String> = value
-                    .split(',')
-                    .filter_map(|entry| entry.split_once('='))
-                    .map(|(stage, image)| (stage.trim(), image.trim()))
-                    .filter(|(stage, image)| {
-                        crate::config::image::is_valid_stage(stage) && !image.is_empty()
-                    })
-                    .map(|(stage, image)| {
-                        let image = crate::config::image::coerce_reference(image);
-                        (stage.to_string(), image)
-                    })
-                    .collect();
-                set_shared(
-                    &mut self.config.docker_build.targets,
-                    &mut self.config.docker_release.targets,
-                    release,
-                    (!targets.is_empty()).then_some(targets),
+                    images,
                 );
             }
             // Entries buildx couldn't take are dropped; the default list, or
@@ -439,6 +410,7 @@ impl EditorState {
                     .filter(|v| v != crate::config::android::DEFAULT_TOOLCHAIN);
             }
         }
+        Ok(())
     }
 
     fn text_knob_row(&self, knob: TextKnob) -> Row {
@@ -495,13 +467,11 @@ impl EditorState {
             .into_iter()
             .map(|knob| self.text_knob_row(knob))
             .collect(),
-            "docker-build" => vec![
-                self.text_knob_row(TextKnob::ImageName { release: false }),
-                self.text_knob_row(TextKnob::DockerTargets { release: false }),
-            ],
+            "docker-build" => {
+                vec![self.text_knob_row(TextKnob::DockerImages { release: false })]
+            }
             "docker-release" => vec![
-                self.text_knob_row(TextKnob::ImageName { release: true }),
-                self.text_knob_row(TextKnob::DockerTargets { release: true }),
+                self.text_knob_row(TextKnob::DockerImages { release: true }),
                 Row::Checkbox {
                     knob: Checkbox::SyncReadme,
                     value: self.config.docker_release.sync_readme.unwrap_or(false),
@@ -755,10 +725,12 @@ impl EditorState {
         match self.rows.get(self.cursor).cloned() {
             Some(Row::TextKnob { knob, .. }) => {
                 let before = self.config.clone();
-                self.set_knob(knob, &value);
-                // Each docker knob can be fine by itself and still not go
-                // with the other one, e.g. images on two registries
-                if let Err(e) = crate::config::validate_docker_images(&self.config) {
+                // Images can each be fine and still not go together, e.g.
+                // when they are on two registries
+                let result = self
+                    .set_knob(knob, &value)
+                    .and_then(|()| crate::config::validate_docker_images(&self.config));
+                if let Err(e) = result {
                     self.config = before;
                     self.edit_error = Some(format!("{} not changed: {e}", knob.label()));
                     return;
@@ -942,6 +914,34 @@ fn set_shared<T: Clone>(
             }
         }
     }
+}
+
+/// Read what was typed into an `images` row: one image name, or
+/// comma-separated `stage=image` pairs. `None` when it is empty. Names are
+/// coerced, but a list with an entry that isn't a pair is an error: dropping
+/// the entry would drop an image from the release.
+fn parse_images(value: &str) -> Result<Option<DockerImages>> {
+    use crate::config::image::{coerce_reference, is_valid_stage};
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if !value.contains(['=', ',']) {
+        return Ok(Some(DockerImages::LastStage(coerce_reference(value))));
+    }
+    let mut stages = BTreeMap::new();
+    for entry in value.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        let (stage, image) = entry
+            .split_once('=')
+            .map(|(stage, image)| (stage.trim(), image.trim()))
+            .filter(|(stage, image)| is_valid_stage(stage) && !image.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!("{entry:?} is not a stage=image pair, e.g. server=example/server")
+            })?;
+        if stages.insert(stage.to_string(), coerce_reference(image)).is_some() {
+            anyhow::bail!("stage {stage:?} is listed twice");
+        }
+    }
+    Ok((!stages.is_empty()).then_some(DockerImages::Stages(stages)))
 }
 
 /// Read a comma-separated knob value as a list: each entry goes through
@@ -1248,35 +1248,28 @@ mod tests {
         assert!(matches!(
             state.rows[idx + 1],
             Row::TextKnob {
-                knob: TextKnob::ImageName { release: true },
+                knob: TextKnob::DockerImages { release: true },
                 ..
             }
         ));
         assert!(matches!(
             state.rows[idx + 2],
-            Row::TextKnob {
-                knob: TextKnob::DockerTargets { release: true },
-                ..
-            }
-        ));
-        assert!(matches!(
-            state.rows[idx + 3],
             Row::Checkbox {
                 knob: Checkbox::SyncReadme,
                 ..
             }
         ));
         assert!(matches!(
-            state.rows[idx + 4],
+            state.rows[idx + 3],
             Row::TextKnob {
                 knob: TextKnob::DockerPlatforms,
                 ..
             }
         ));
-        assert_eq!(state.rows.len(), collapsed_len + 4);
+        assert_eq!(state.rows.len(), collapsed_len + 3);
 
         // Collapsing from a child row jumps back to the parent
-        state.cursor = idx + 3;
+        state.cursor = idx + 2;
         state.collapse_current();
         assert_eq!(state.cursor, rule_index(&state, "docker-release"));
         assert_eq!(state.rows.len(), collapsed_len);
@@ -1325,18 +1318,18 @@ mod tests {
         state.expand_current();
         let idx = rule_index(&state, "docker-release");
         assert!(matches!(
-            state.rows[idx + 3],
+            state.rows[idx + 2],
             Row::Checkbox {
                 knob: Checkbox::SyncReadme,
                 value: false
             }
         ));
 
-        state.cursor = idx + 3;
+        state.cursor = idx + 2;
         state.activate_current();
         assert_eq!(state.config.docker_release.sync_readme, Some(true));
         assert!(matches!(
-            state.rows[idx + 3],
+            state.rows[idx + 2],
             Row::Checkbox {
                 knob: Checkbox::SyncReadme,
                 value: true
@@ -1540,7 +1533,7 @@ mod tests {
     }
 
     #[test]
-    fn test_image_name_editing() {
+    fn test_images_editing() {
         let dir = docker_dir();
         let mut state = state_for(dir.path());
         let default = state.default_image();
@@ -1567,8 +1560,8 @@ mod tests {
         }
         state.commit_input();
         assert_eq!(
-            state.config.docker_build.image_name.as_deref(),
-            Some("fossable/cibox")
+            state.config.docker_build.images,
+            Some(DockerImages::LastStage("fossable/cibox".to_string()))
         );
         assert!(generated(&state).contains("fossable/cibox"));
 
@@ -1798,9 +1791,8 @@ mod tests {
             .filter(|(_, row)| matches!(row, Row::TextKnob { .. }))
             .map(|(index, _)| index)
             .collect();
-        // image_name and targets twice (once per docker rule), platforms,
-        // packages, exclude, and the three android knobs
-        assert_eq!(text_knobs.len(), 10, "a text knob has no row to edit");
+        // images twice (once per docker rule), platforms, packages, exclude, and the three android knobs
+        assert_eq!(text_knobs.len(), 8, "a text knob has no row to edit");
 
         for index in text_knobs {
             state.cursor = index;
@@ -1844,14 +1836,12 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(rows.len(), 10, "a text knob has no row to edit");
+        assert_eq!(rows.len(), 8, "a text knob has no row to edit");
 
         for (index, knob) in rows {
             let typed = match knob {
-                TextKnob::ImageName { release: false } => "owner/build",
-                TextKnob::ImageName { release: true } => "owner/release",
-                TextKnob::DockerTargets { release: false } => "server=owner/one",
-                TextKnob::DockerTargets { release: true } => "server=owner/two",
+                TextKnob::DockerImages { release: false } => "owner/build",
+                TextKnob::DockerImages { release: true } => "owner/release",
                 TextKnob::DockerPlatforms => "linux/riscv64",
                 TextKnob::AurPackages => "pkgx",
                 TextKnob::ShellcheckExclude => "2086",
@@ -1869,15 +1859,10 @@ mod tests {
         }
 
         assert_eq!(
-            state.config.docker_build.image_name.as_deref(),
-            Some("owner/release")
+            state.config.docker_build.images,
+            Some(DockerImages::LastStage("owner/release".to_string()))
         );
-        assert_eq!(state.config.docker_release.image_name, None);
-        assert_eq!(
-            state.config.docker_build.targets.as_ref().unwrap()["server"],
-            "owner/two"
-        );
-        assert_eq!(state.config.docker_release.targets, None);
+        assert_eq!(state.config.docker_release.images, None);
         assert_eq!(
             state.config.docker_release.platforms,
             Some(vec!["linux/riscv64".to_string()])
@@ -1896,13 +1881,13 @@ mod tests {
         assert_eq!(android.rust_toolchain.as_deref(), Some("nightly"));
     }
 
-    /// The docker rules share one image name, so an edit on either row has to
+    /// The docker rules share their images, so an edit on either row has to
     /// take effect whichever rule cibox.ron sets it on, and clearing it has to
     /// bring the default back
     #[test]
-    fn test_image_name_edit_applies_wherever_the_name_is_set() {
-        let build = r#"docker_build: (image_name: "me/build")"#;
-        let release = r#"docker_release: (image_name: "me/release")"#;
+    fn test_images_edit_applies_wherever_the_knob_is_set() {
+        let build = r#"docker_build: (images: "me/build")"#;
+        let release = r#"docker_release: (images: "me/release")"#;
         for (ron, in_build, in_release) in [
             (String::new(), false, false),
             (build.to_string(), true, false),
@@ -1941,7 +1926,7 @@ mod tests {
                     let saved =
                         crate::config::parse_config(&fs::read_to_string(&path).unwrap()).unwrap();
                     assert_eq!(
-                        crate::rules::docker_image(&state.facts, &saved),
+                        crate::rules::docker_images(&state.facts, &saved)[0].name,
                         expected,
                         "{case}"
                     );
@@ -1951,8 +1936,8 @@ mod tests {
                         let unset = !in_build && !in_release;
                         assert_eq!(
                             (
-                                saved.docker_build.image_name.is_some(),
-                                saved.docker_release.image_name.is_some(),
+                                saved.docker_build.images.is_some(),
+                                saved.docker_release.images.is_some(),
                             ),
                             (
                                 in_build || unset && id == "docker-build",
@@ -1982,8 +1967,8 @@ mod tests {
         state.commit_input();
 
         assert_eq!(
-            state.config.docker_build.image_name.as_deref(),
-            Some("owner/app-id")
+            state.config.docker_build.images,
+            Some(DockerImages::LastStage("owner/app-id".to_string()))
         );
         // What the editor saves has to be something it can read back
         let ron_str = fs::read_to_string(dir.path().join("cibox.ron")).unwrap();
@@ -1991,14 +1976,11 @@ mod tests {
         assert!(!generated(&state).contains("; id"), "{}", generated(&state));
     }
 
-    /// Type `typed` into the `label` row of the docker rule `id`
-    fn commit_docker_knob(state: &mut EditorState, id: &str, label: &str, typed: &str) {
+    /// Type `typed` into the `images` row of the docker rule `id`
+    fn commit_images(state: &mut EditorState, id: &str, typed: &str) {
         state.cursor = rule_index(state, id);
         state.expand_current();
-        while !matches!(state.current_row(), Some(Row::TextKnob { knob, .. }) if knob.label() == label)
-        {
-            state.move_cursor(1);
-        }
+        state.cursor += 1;
         state.activate_current();
         clear_input(state);
         for c in typed.chars() {
@@ -2008,16 +1990,14 @@ mod tests {
     }
 
     #[test]
-    fn test_targets_editing_is_delta_only() {
+    fn test_stage_images_editing_is_delta_only() {
         for id in ["docker-build", "docker-release"] {
             let dir = docker_dir();
             let mut state = state_for(dir.path());
-            // Entries without an image or with an impossible stage are dropped
-            commit_docker_knob(
+            commit_images(
                 &mut state,
                 id,
-                "targets",
-                "server = Owner/App-Server, worker=owner/worker, nope, a b=owner/x, y=",
+                "server = Owner/App-Server, worker=owner/worker,",
             );
             let Some(Row::TextKnob { effective, .. }) = state.current_row() else {
                 panic!("{:?}", state.current_row());
@@ -2033,27 +2013,38 @@ mod tests {
                 assert!(generated.contains(command), "{command}: {generated}");
             }
 
-            commit_docker_knob(&mut state, id, "targets", "");
+            commit_images(&mut state, id, "");
             assert!(state.config.is_default());
         }
     }
 
-    /// The release job logs in to one registry, so parse_config rejects
-    /// images on two. The editor must not save a file update refuses to read
+    /// The editor must not save a file update refuses to read (the release
+    /// job logs in to one registry, so parse_config rejects images on two),
+    /// nor guess at a list it can't read
     #[test]
     fn test_an_edit_the_parser_would_reject_is_undone() {
         let dir = docker_dir();
         let mut state = state_for(dir.path());
-        commit_docker_knob(&mut state, "docker-build", "targets", "server=owner/server");
+        commit_images(&mut state, "docker-build", "server=owner/server");
         let config = state.config.clone();
         let path = dir.path().join("cibox.ron");
         let saved = fs::read_to_string(&path).unwrap();
 
-        commit_docker_knob(&mut state, "docker-build", "image_name", "ghcr.io/owner/app");
-        assert_eq!(state.config, config);
-        assert_eq!(fs::read_to_string(&path).unwrap(), saved);
-        let error = state.edit_error.clone().expect("the reason is shown");
-        assert!(error.contains("same registry"), "{error}");
+        for (typed, reason) in [
+            ("server=owner/server, worker=ghcr.io/owner/worker", "same registry"),
+            ("server=owner/app, worker=owner/app", "from both"),
+            ("owner/app, server=owner/server", "not a stage=image pair"),
+            ("owner/app, owner/server", "not a stage=image pair"),
+            ("a b=owner/app", "not a stage=image pair"),
+            ("server=", "not a stage=image pair"),
+            ("server=owner/a, server=owner/b", "listed twice"),
+        ] {
+            commit_images(&mut state, "docker-build", typed);
+            assert_eq!(state.config, config, "{typed}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), saved, "{typed}");
+            let error = state.edit_error.clone().expect("the reason is shown");
+            assert!(error.contains(reason), "{typed}: {error}");
+        }
         // Nothing was lost, so closing the editor has nothing to report
         assert_eq!(state.save_error, None);
 
