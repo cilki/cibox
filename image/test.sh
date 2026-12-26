@@ -77,14 +77,14 @@ check "a CircleCI step finds the shell's packages" "Hello, world!" \
 # A project's own shell.nix, with the job's tools layered on top
 cat > shell.nix << 'EOF'
 { pkgs ? import <nixpkgs> { } }:
-pkgs.mkShell { packages = [ pkgs.hello ]; shellHook = "export FROM_PROJECT=1"; }
+pkgs.mkShell { packages = [ pkgs.hello ]; GREETING = "a b"; shellHook = "export FROM_PROJECT=1"; }
 EOF
 CIBOX_ENV_FILE=$work/project/env.sh \
-    CIBOX_SHELL='mkShell { inputsFrom = [ (import ./shell.nix { }) ]; packages = [ jq ]; }' \
+    CIBOX_SHELL='(lib.toFunction (import ./shell.nix) { }).overrideAttrs (old: { nativeBuildInputs = [ jq ] ++ old.nativeBuildInputs or [ ]; })' \
     cibox-env 2> /dev/null
 # shellcheck disable=SC2016
-check "a project shell.nix composes with the job's packages" "Hello, world! jq 1" \
-    "$(BASH_ENV=$work/project/env.sh step 'echo "$(hello) $(basename "$(command -v jq)") $FROM_PROJECT"')"
+check "a project shell.nix composes with the job's packages" "Hello, world! jq 1 a b" \
+    "$(BASH_ENV=$work/project/env.sh step 'echo "$(hello) $(basename "$(command -v jq)") $FROM_PROJECT $GREETING"')"
 
 # A shell that doesn't evaluate fails the step and leaves no file behind
 status=0

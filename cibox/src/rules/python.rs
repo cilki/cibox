@@ -333,6 +333,7 @@ impl Rule for PythonLint {
 
     fn jobs(&self, _facts: &ProjectFacts) -> Vec<Job> {
         vec![Job::new(self.id(), self.name(), Stage::Lint)
+            .source_only()
             .with_shell(ruff_shell())
             .with_timeout(10)
             .with_steps(vec![
@@ -364,6 +365,7 @@ impl Rule for PythonFmt {
 
     fn jobs(&self, _facts: &ProjectFacts) -> Vec<Job> {
         vec![Job::new(self.id(), self.name(), Stage::Lint)
+            .source_only()
             .with_shell(ruff_shell())
             .with_timeout(10)
             .with_steps(vec![

@@ -62,6 +62,7 @@ impl Rule for Shellcheck {
 
     fn jobs(&self, _facts: &ProjectFacts) -> Vec<Job> {
         vec![Job::new(self.id(), self.name(), Stage::Lint)
+            .source_only()
             .with_shell(Shell::new(&["shellcheck"]))
             .with_timeout(10)
             .with_steps(vec![

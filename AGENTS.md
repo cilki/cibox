@@ -322,7 +322,7 @@ The `nix` section of `cibox.ron` applies to every dev shell:
 (
     nix: (
         packages: ["openssl", "protobuf"],
-        // shell: "import ./shell.nix { }",
+        // shell: "import ./nix/ci.nix { }",
         // image: "registry.example.com/mirror/cibox:1",
     ),
 )
@@ -331,15 +331,46 @@ The `nix` section of `cibox.ron` applies to every dev shell:
 `packages` adds nixpkgs attributes to every shell: the native libraries a
 build links against, since a shell holds nothing beyond a C toolchain that
 its job didn't name. `shell` is a dev shell of the project's own, as a nix expression,
-that every job builds on (`inputsFrom`): its packages and shell hook are
-taken over, and the job's tools are added on top. Variables set as plain
-attributes of that shell are not taken over. `image` replaces the cibox image
-with a mirror or a build of one's own, and may pin it to a digest
+that every job builds on, in place of the detected one (see below). `image`
+replaces the cibox image with a mirror or a build of one's own, and may pin it
+to a digest
 (`cilki/cibox:1@sha256:<64 hex digits>`), which every platform pulls by.
 Unlike the docker rules' `images`, which are build targets, it is never
 passed to `docker build -t`. `cibox validate` rejects a package
 that isn't a dotted nix identifier and a shell containing `${{`, which GitHub
 and Gitea would evaluate as a workflow expression.
+
+#### The project's own dev shell
+
+A project with a `shell.nix` at its root, or else a `flake.nix` that mentions
+`devShells`, says there what it takes to build it, so its jobs run in that
+shell without any configuration. The jobs that only read the source are left
+out (`Job::source_only`): `rust-fmt`, `rust-audit`, `python-lint`,
+`python-fmt`, `zig-fmt`, `cmake-fmt`, `gitleaks`, `shellcheck` and
+`blockwatch`. They would download the whole shell for nothing. `nix.shell`
+replaces the detected shell and goes to every job, those included;
+`shell: "mkShell { }"` therefore turns the detection off.
+
+The job's shell is the project's with `overrideAttrs` applied:
+
+```nix
+(lib.toFunction (import ./shell.nix) { }).overrideAttrs (old: {
+  nativeBuildInputs = [ rustup pkg-config ] ++ old.nativeBuildInputs or [ ];
+  CIBOX_RUST_TOOLCHAIN = "stable";
+})
+```
+
+- The project's packages, variables and shell hook all apply. The job's hook
+  runs after the project's.
+- The job's tools come first on PATH, so a `cargo` or `python` in the project's
+  shell doesn't replace the one the job was generated for (stable, the MSRV,
+  a leg of `versions`).
+- The C compiler is the project's. A `mkShellNoCC` shell has none, and a job
+  that links needs `nix.packages: ["gcc"]` then.
+- The shell has to be a derivation with `overrideAttrs`, which everything made
+  by `mkShell` or `mkDerivation` is. The project's nixpkgs is whichever the
+  file names; `<nixpkgs>` is the image's.
+- A flake without a default dev shell for the runner's system adds nothing.
 
 ### Merging on `cibox update`
 

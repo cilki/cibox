@@ -71,8 +71,8 @@ pub struct Shell {
     pub env: Vec<(String, String)>,
     /// Shell code run at the start of every step
     pub hook: Option<String>,
-    /// A nix expression for a shell of the user's own, whose inputs and hook
-    /// this one takes over (`inputsFrom`)
+    /// A nix expression for a shell of the user's own, which this one extends:
+    /// its packages, variables and hook all stay in effect
     pub base: Option<String>,
     /// Put [`PREBUILT_LIBS`] on `LD_LIBRARY_PATH`
     pub prebuilt_libs: bool,
@@ -127,10 +127,10 @@ impl Shell {
     /// The nix expression of this shell, evaluated by `cibox-env` with
     /// nixpkgs in scope
     pub fn expr(&self) -> String {
-        let mut attrs = Vec::new();
         if let Some(base) = &self.base {
-            attrs.push(format!("inputsFrom = [ ({base}) ];"));
+            return self.extend(base);
         }
+        let mut attrs = Vec::new();
         if !self.packages.is_empty() {
             attrs.push(format!("packages = [ {} ];", self.packages.join(" ")));
         }
@@ -157,6 +157,49 @@ impl Shell {
         } else {
             format!("mkShell {{ {} }}", attrs.join(" "))
         }
+    }
+
+    /// The shell `base` with this one's tools added. Overriding it, where
+    /// `inputsFrom` would only copy its packages and hook, keeps the variables
+    /// it sets (`LIBCLANG_PATH`, say) and the compiler it was written for.
+    ///
+    /// The job's tools go in front on PATH, since its steps are written for
+    /// them: a cargo from `base` knows nothing of the toolchain rustup set up.
+    /// The variables `base` may well set too are exported by the hook. As
+    /// attributes they would replace its value, or fail the evaluation when
+    /// `base` has them in `env`.
+    fn extend(&self, base: &str) -> String {
+        let mut attrs = Vec::new();
+        if !self.packages.is_empty() {
+            attrs.push(format!(
+                "nativeBuildInputs = [ {} ] ++ old.nativeBuildInputs or [ ];",
+                self.packages.join(" ")
+            ));
+        }
+        for (key, value) in &self.env {
+            attrs.push(format!("{key} = {};", nix_string(value)));
+        }
+        let mut hook = Vec::new();
+        if self.prebuilt_libs {
+            hook.push(format!(
+                r#""export LD_LIBRARY_PATH=\"\${{LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}}" + lib.makeLibraryPath [ {} ] + "\"\n""#,
+                PREBUILT_LIBS.join(" ")
+            ));
+        }
+        if self.fonts {
+            hook.push(format!(
+                r#""export FONTCONFIG_FILE=" + makeFontsConf {{ fontDirectories = [ {} ]; }} + "\n""#,
+                FONTS.join(" ")
+            ));
+        }
+        hook.extend(self.hook.as_deref().map(nix_string));
+        if !hook.is_empty() {
+            attrs.push(format!(
+                r#"shellHook = old.shellHook or "" + "\n" + {};"#,
+                hook.join(" + ")
+            ));
+        }
+        format!("({base}).overrideAttrs (old: {{ {} }})", attrs.join(" "))
     }
 }
 
@@ -233,6 +276,9 @@ pub struct Job {
     /// matrix job, whose legs each bring their own, and for a job that runs
     /// on the tools of its image or runner.
     pub shell: Option<Shell>,
+    /// The steps only read the source and never build or run the project, so
+    /// they need nothing from the dev shell the project itself has
+    pub source_only: bool,
     /// Job invokes the docker CLI and needs a daemon: GitHub runs on the host
     /// runner, GitLab uses docker:latest, CircleCI adds setup_remote_docker
     pub needs_docker: bool,
@@ -290,6 +336,7 @@ impl Job {
             stage,
             image: None,
             shell: None,
+            source_only: false,
             needs_docker: false,
             steps: Vec::new(),
             timeout_minutes: None,
@@ -316,6 +363,12 @@ impl Job {
     pub fn with_shell(mut self, shell: Shell) -> Self {
         self.image = Some(CIBOX_IMAGE.to_string());
         self.shell = Some(shell);
+        self
+    }
+
+    /// Leave the job out of the dev shell detected in the project
+    pub fn source_only(mut self) -> Self {
+        self.source_only = true;
         self
     }
 
@@ -465,12 +518,14 @@ mod tests {
             .with_env("RUSTUP_TOOLCHAIN", "1.85")
             .with_hook("echo \"${HOME}\\n\"");
         shell.base = Some("import ./shell.nix { }".to_string());
-        // The user's shell comes first; a value is a nix string, so its
-        // quotes, backslashes and `${` are escaped
+        // The user's shell is extended, not replaced; a value is a nix string,
+        // so its quotes, backslashes and `${` are escaped
         assert_eq!(
             shell.expr(),
-            "mkShell { inputsFrom = [ (import ./shell.nix { }) ]; packages = [ python313 ]; \
-             RUSTUP_TOOLCHAIN = \"1.85\"; shellHook = \"echo \\\"\\${HOME}\\\\n\\\"\"; }"
+            "(import ./shell.nix { }).overrideAttrs (old: { \
+             nativeBuildInputs = [ python313 ] ++ old.nativeBuildInputs or [ ]; \
+             RUSTUP_TOOLCHAIN = \"1.85\"; shellHook = old.shellHook or \"\" + \"\\n\" + \
+             \"echo \\\"\\${HOME}\\\\n\\\"\"; })"
         );
     }
 

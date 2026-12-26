@@ -103,6 +103,7 @@ impl Rule for CmakeFmt {
 
     fn jobs(&self, _facts: &ProjectFacts) -> Vec<Job> {
         vec![Job::new(self.id(), self.name(), Stage::Lint)
+            .source_only()
             // clang-format is part of nixpkgs' clang-tools
             .with_shell(Shell::new(&["clang-tools"]))
             .with_timeout(10)

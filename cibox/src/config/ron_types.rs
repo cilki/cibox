@@ -163,10 +163,11 @@ pub struct NixConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub packages: Option<Vec<String>>,
     /// A dev shell of your own for every job to build on, as a nix
-    /// expression with nixpkgs in scope, e.g. "import ./shell.nix { }". Its
-    /// packages and shellHook are taken over (`inputsFrom`), and each job
-    /// adds its own tools on top. Variables set as plain attributes of the
-    /// shell are not taken over.
+    /// expression with nixpkgs in scope, e.g. "import ./nix/ci.nix { }". Its
+    /// packages, variables and shellHook all apply, and each job adds its own
+    /// tools in front. When omitted, the jobs that build, test or release the
+    /// project use its shell.nix, or else the default dev shell of its
+    /// flake.nix. "mkShell { }" keeps them out of it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shell: Option<String>,
     /// The image the jobs run in, in place of the published cibox image:
