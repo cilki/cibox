@@ -337,11 +337,18 @@ impl Rule for NodeTypecheck {
 /// wouldn't help either: the next `cibox update` rewrites the managed jobs
 /// in cibox's style again. Every platform's files are listed, since a rule
 /// doesn't know which platforms it is being generated for.
+///
+/// Nor does it check pnpm's lockfile, the only one prettier doesn't skip on
+/// its own: pnpm writes it with single quotes and blank lines prettier wants
+/// gone, and writes them back whenever a dependency changes.
 fn prettier_check(n: &NodeFacts) -> String {
     let (_, cache_path) = dependency_cache(n);
     let mut command = format!("prettier --check . '!{cache_path}**'");
     for path in Platform::all().iter().flat_map(Platform::managed_paths) {
         command.push_str(&format!(" '!{}'", path.display()));
+    }
+    if n.package_manager == NodePackageManager::Pnpm {
+        command.push_str(" '!pnpm-lock.yaml'");
     }
     tool(n, &command)
 }
@@ -906,6 +913,12 @@ mod tests {
             assert!(
                 check.contains(&format!("prettier --check . '!{cache}**'")),
                 "{lockfile}: {check}"
+            );
+            // Prettier skips the other managers' lockfiles by itself
+            assert_eq!(
+                check.contains(" '!pnpm-lock.yaml'"),
+                lockfile == "pnpm-lock.yaml",
+                "{check}"
             );
         }
     }
