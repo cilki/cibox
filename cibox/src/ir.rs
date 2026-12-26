@@ -56,6 +56,9 @@ pub struct Cache {
 /// image, `CIBOX_SHELL` and `cibox-env`, not of what the image contains.
 pub const CIBOX_IMAGE: &str = "cilki/cibox:1";
 
+/// The variable a job with [`Job::diff_base`] finds its base in
+pub const DIFF_BASE: &str = "CIBOX_DIFF_BASE";
+
 /// The dev shell a job's steps run in: a `mkShell` the cibox image builds
 /// from nixpkgs when the job starts. It reaches the job as the nix expression
 /// in `CIBOX_SHELL`, which `cibox-env` turns into the environment of every
@@ -261,6 +264,13 @@ pub struct Job {
     /// lets a user keep such a value in plain repository Variables. Other
     /// platforms read it from a CI-level variable, same as [`Self::secrets`].
     pub variables: Vec<String>,
+    /// The steps compare the commit with what it is based on, which every
+    /// platform names differently. The backends put it in [`DIFF_BASE`]: the
+    /// branch a pull request or branch goes into, or the commit the default
+    /// branch was on before the push. It may name a commit that isn't there
+    /// (all zeros, or one a force push dropped), and is unset on CircleCI,
+    /// which knows neither.
+    pub diff_base: bool,
     /// Extra scopes the job's ambient CI token needs, beyond reading the
     /// repository (e.g. `("packages", "write")` to push to ghcr.io). Honored
     /// by the GitHub/Gitea backends, which otherwise emit a read-only token;
@@ -290,6 +300,7 @@ impl Job {
             env: Vec::new(),
             secrets: Vec::new(),
             variables: Vec::new(),
+            diff_base: false,
             permissions: Vec::new(),
             needs: Vec::new(),
             runs_on: RunnerOs::default(),
@@ -377,6 +388,12 @@ impl Job {
     /// [`Job::variables`] for what that buys them.
     pub fn with_variables(mut self, variables: Vec<String>) -> Self {
         self.variables = variables;
+        self
+    }
+
+    /// Needs a checkout with the full history, or the base isn't in it
+    pub fn with_diff_base(mut self) -> Self {
+        self.diff_base = true;
         self
     }
 

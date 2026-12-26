@@ -125,6 +125,12 @@ pub struct CiboxConfig {
     /// project's .shellcheckrc.
     #[serde(skip_serializing_if = "is_default")]
     pub shellcheck: ShellcheckRule,
+    /// Check that linked blocks of code, config and docs stay in sync with
+    /// blockwatch. Detected from a blockwatch.toml or a blockwatch pre-commit
+    /// hook; a project with nothing but `<block>` tags has to enable it.
+    /// Settings go in blockwatch.toml.
+    #[serde(skip_serializing_if = "is_default")]
+    pub blockwatch: RuleToggle,
     /// Publish to the AUR on version tags (requires AUR_SSH_PRIVATE_KEY)
     #[serde(skip_serializing_if = "is_default")]
     pub aur_release: AurReleaseRule,
@@ -416,6 +422,7 @@ rule_overrides! {
         docker_release,
         gitleaks,
         shellcheck,
+        blockwatch,
         aur_release,
         android_build,
         vhs,

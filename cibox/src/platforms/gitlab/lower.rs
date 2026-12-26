@@ -24,6 +24,13 @@ const DIND_CERT_DIR: &str = "/certs";
 /// names in `BASH_ENV`.
 const SHELL_SETUP: [&str; 2] = ["cibox-env", ". \"$BASH_ENV\""];
 
+/// Sets [`crate::ir::DIFF_BASE`]. In the script, because `variables:` can't
+/// choose between two values. A tag pipeline compares with the default branch
+/// too, which normally has the tag, so nothing counts as changed.
+const DIFF_BASE_SETUP: &str = "if [ \"${CI_COMMIT_BRANCH:-}\" = \"$CI_DEFAULT_BRANCH\" ]; then \
+     export CIBOX_DIFF_BASE=\"$CI_COMMIT_BEFORE_SHA\"; else \
+     export CIBOX_DIFF_BASE=\"origin/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME:-$CI_DEFAULT_BRANCH}\"; fi";
+
 /// A value for a `variables:` entry that GitLab passes on as written. It
 /// expands `$name` in such values, and an unknown variable expands to
 /// nothing, so the `$` of a shell hook would be gone before the job starts;
@@ -123,7 +130,9 @@ fn lower_job(job: &Job) -> GitLabJob {
     }
 
     let setup = job.uses_shell().then_some(SHELL_SETUP).into_iter().flatten();
+    let diff_base = job.diff_base.then_some(DIFF_BASE_SETUP);
     let script = setup
+        .chain(diff_base)
         .map(str::to_string)
         .chain(job.steps.iter().filter_map(|step| match step {
             // Checkout is implicit on GitLab
@@ -197,6 +206,38 @@ mod tests {
         );
         assert!(config.jobs.contains_key("docker-build"));
         assert!(config.jobs.contains_key("rust-test"));
+    }
+
+    /// Run the line GitLab jobs get, with the variables of each pipeline kind
+    #[test]
+    fn test_diff_base_follows_the_pipeline() {
+        let config = lower_gitlab(&[
+            Job::new("a", "A", Stage::Lint)
+                .with_diff_base()
+                .with_steps(vec![Step::run("Print", "echo \"$CIBOX_DIFF_BASE\"")]),
+            Job::new("b", "B", Stage::Lint).with_steps(vec![Step::run("Print", "true")]),
+        ]);
+        assert_eq!(config.jobs["b"].script, ["true"]);
+
+        let script = config.jobs["a"].script.join("\n");
+        for (vars, expected) in [
+            (vec![("CI_COMMIT_BRANCH", "main")], "abc"),
+            (vec![("CI_COMMIT_BRANCH", "feature")], "origin/main"),
+            (vec![("CI_MERGE_REQUEST_TARGET_BRANCH_NAME", "v1")], "origin/v1"),
+            (vec![("CI_COMMIT_TAG", "v1.0")], "origin/main"),
+        ] {
+            let output = std::process::Command::new("sh")
+                .args(["-euc", &script])
+                .env_remove("CI_COMMIT_BRANCH")
+                .env_remove("CI_MERGE_REQUEST_TARGET_BRANCH_NAME")
+                .env("CI_DEFAULT_BRANCH", "main")
+                .env("CI_COMMIT_BEFORE_SHA", "abc")
+                .envs(vars.clone())
+                .output()
+                .unwrap();
+            let base = String::from_utf8(output.stdout).unwrap();
+            assert_eq!(base.trim(), expected, "{vars:?}");
+        }
     }
 
     #[test]

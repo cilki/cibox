@@ -8,6 +8,7 @@
 
 pub mod android;
 pub mod aur;
+pub mod blockwatch;
 pub mod cmake;
 pub mod docker;
 pub mod gitleaks;
@@ -25,6 +26,7 @@ use crate::ir::{Job, MatrixEntry, Shell};
 
 pub use android::AndroidBuild;
 pub use aur::AurRelease;
+pub use blockwatch::Blockwatch;
 pub use cmake::{CmakeBuild, CmakeFmt, CmakeTest};
 pub use docker::{DockerBuild, DockerImage, DockerRelease};
 pub use gitleaks::Gitleaks;
@@ -343,6 +345,7 @@ pub fn resolve(facts: &ProjectFacts, config: &CiboxConfig) -> Vec<ResolvedRule> 
         Box::new(Shellcheck {
             exclude: shellcheck_exclude(config),
         }),
+        Box::new(Blockwatch),
         Box::new(AurRelease {
             packages: aur_packages(facts, config),
         }),

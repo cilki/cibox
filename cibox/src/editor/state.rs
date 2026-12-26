@@ -217,6 +217,9 @@ pub struct EditorState {
     /// buffer belongs to is therefore always `rows[cursor]`, and that row
     /// already says which knob it edits.
     pub input: Option<String>,
+    /// Where in `input` the caret is, as a byte offset on a char boundary.
+    /// Only means something while an edit is in progress.
+    pub caret: usize,
 
     // UI state
     /// Which panel the arrow keys act on
@@ -264,6 +267,7 @@ impl EditorState {
             rules_scroll: 0,
             expanded: HashSet::new(),
             input: None,
+            caret: 0,
             focus: Focus::Rules,
             help_open: false,
             preview: PreviewDiff::default(),
@@ -687,10 +691,16 @@ impl EditorState {
         match self.rows.get(self.cursor).cloned() {
             Some(Row::Rule(rule)) => self.toggle_rule(&rule),
             Some(Row::Checkbox { knob, .. }) => self.toggle_checkbox(knob),
-            Some(Row::TextKnob { effective, .. }) => self.input = Some(effective),
-            Some(Row::Version { value, .. }) => self.input = Some(value),
+            Some(Row::TextKnob { effective, .. }) => self.start_input(effective),
+            Some(Row::Version { value, .. }) => self.start_input(value),
             None => {}
         }
+    }
+
+    /// Start an edit from `value`, with the caret behind it
+    fn start_input(&mut self, value: String) {
+        self.caret = value.len();
+        self.input = Some(value);
     }
 
     /// Flip a rule's enabled state. An override matching detection is
@@ -784,13 +794,33 @@ impl EditorState {
 
     pub fn input_push(&mut self, c: char) {
         if let Some(buffer) = &mut self.input {
-            buffer.push(c);
+            buffer.insert(self.caret, c);
+            self.caret += c.len_utf8();
         }
     }
 
     pub fn input_backspace(&mut self) {
         if let Some(buffer) = &mut self.input {
-            buffer.pop();
+            if let Some(c) = buffer[..self.caret].chars().next_back() {
+                self.caret -= c.len_utf8();
+                buffer.remove(self.caret);
+            }
+        }
+    }
+
+    /// Move the caret one character left, stopping at the start
+    pub fn caret_left(&mut self) {
+        if let Some(buffer) = &self.input {
+            let before = buffer[..self.caret].chars().next_back();
+            self.caret -= before.map_or(0, char::len_utf8);
+        }
+    }
+
+    /// Move the caret one character right, stopping at the end
+    pub fn caret_right(&mut self) {
+        if let Some(buffer) = &self.input {
+            let after = buffer[self.caret..].chars().next();
+            self.caret += after.map_or(0, char::len_utf8);
         }
     }
 

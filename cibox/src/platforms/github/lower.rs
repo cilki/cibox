@@ -1,5 +1,5 @@
 use crate::config::Platform;
-use crate::ir::{Job, RunnerOs, Step};
+use crate::ir::{Job, RunnerOs, Step, DIFF_BASE};
 use crate::platforms::github::models::{
     GitHubConcurrency, GitHubContainer, GitHubDefaults, GitHubJob, GitHubMatrix,
     GitHubMatrixInclude, GitHubRunDefaults, GitHubStep, GitHubStrategy, GitHubTriggerConfig,
@@ -189,6 +189,11 @@ fn supersede_pull_requests() -> GitHubConcurrency {
 fn base_permissions() -> BTreeMap<String, String> {
     BTreeMap::from([("contents".to_string(), "read".to_string())])
 }
+
+/// What a run compares its commit with: the branch a pull request goes into,
+/// or the commit a push replaced
+const DIFF_BASE_EXPR: &str =
+    "${{ github.base_ref && format('origin/{0}', github.base_ref) || github.event.before }}";
 
 /// Marks the checkout as safe for the git inside a job container.
 ///
@@ -470,6 +475,9 @@ fn lower_job(job: &Job, gate: TagGate, platform: Platform) -> GitHubJob {
     } else if let Some(shell) = &job.shell {
         env.insert("CIBOX_SHELL".to_string(), shell.expr());
     }
+    if job.diff_base {
+        env.insert(DIFF_BASE.to_string(), DIFF_BASE_EXPR.to_string());
+    }
     // A credential reads from the secrets context and only from there. A
     // repository Variable is not a weaker secret, it is not a secret at all:
     // its value is shown in the settings UI, handed back in plaintext by the
@@ -590,6 +598,23 @@ mod tests {
             let filled = String::from_utf8(output.stdout).unwrap();
             assert!(filled.contains("username=x-access-token\npassword=t0ken\n"), "{filled}");
         }
+    }
+
+    #[test]
+    fn test_diff_base_reaches_only_the_job_that_asks() {
+        let workflow = lower_github(
+            &[
+                Job::new("a", "A", Stage::Lint).with_diff_base(),
+                Job::new("b", "B", Stage::Lint),
+            ],
+            WorkflowKind::Ci,
+            Platform::GitHub,
+        );
+        assert_eq!(
+            workflow.jobs["a"].env.as_ref().unwrap()["CIBOX_DIFF_BASE"],
+            "${{ github.base_ref && format('origin/{0}', github.base_ref) || github.event.before }}"
+        );
+        assert!(workflow.jobs["b"].env.is_none());
     }
 
     #[test]

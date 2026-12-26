@@ -73,8 +73,8 @@ The backends run such a job in the cibox image (`ir::CIBOX_IMAGE`, built from
 `image/`), hand it the shell as a nix expression in `CIBOX_SHELL`, and add
 the step that builds it (`cibox-env`). No step installs a tool with apt-get
 or downloads a release by hand: cmake, clang-tools, zig, gitleaks, shellcheck,
-golangci-lint, gosec, cargo-audit, cargo-hack and ruff are nixpkgs packages in
-the shell. `rules::resolve` wraps every rule so that the `nix` section of
+golangci-lint, gosec, cargo-audit, cargo-hack, blockwatch and ruff are nixpkgs
+packages in the shell. `rules::resolve` wraps every rule so that the `nix` section of
 `cibox.ron` (extra packages, a base shell, another image) reaches every shell.
 See "Dev shells and the cibox image" below.
 
@@ -105,6 +105,33 @@ push and upload what they produce as CI artifacts: `rust-build` collects the
 `cargo build --release` binaries, `go-build` the `go build` binaries,
 `zig-build` the `zig build --release=safe` install outputs, and `android-build`
 the release APK.
+
+### Linked blocks
+
+`blockwatch` runs [blockwatch](https://blockwatch.sh) on every push. It checks
+the rules a project writes into `<block>` tags in comments, such as two values
+that have to match or a list that has to stay sorted. It is detected from a
+`blockwatch.toml` at the root or a blockwatch hook in
+`.pre-commit-config.yaml`. A project with nothing but tags has to enable it,
+because finding them means reading every file. Settings go in
+`blockwatch.toml`, not `cibox.ron`.
+
+The `affects` rule (when this block changes, that one has to as well) only
+works on a diff, so the job clones the full history and compares the commit
+with `CIBOX_DIFF_BASE`, which the backends set (`Job::with_diff_base`):
+
+- GitHub and Gitea: the branch a pull request goes into, or the commit before
+  the push.
+- GitLab: the merge request's target or else the default branch, and on the
+  default branch the commit before the push.
+- CircleCI: unset, since it knows neither, so `affects` is not checked there.
+
+When the base isn't in the clone (a force push, say), the job says so and runs
+the other checks without a diff.
+
+`check-ai` rules need an API key the job doesn't pass on, and blockwatch fails
+without it. A project that has some disables them for now:
+`disable = ['check-ai']` in `blockwatch.toml`.
 
 ### VHS recordings
 
@@ -613,6 +640,9 @@ type File would hand the job a path instead of the key.
 - Publish the cibox image from CI: build `image/`, push it as `cilki/cibox:1`,
   and rebuild it weekly so the baked nixpkgs moves forward. It is pushed by
   hand so far, for amd64 only.
+- Get blockwatch into nixpkgs and rebuild the image from a nixos-unstable that
+  has it. The package is only in the cilki/nixpkgs fork so far, and until then
+  the `blockwatch` job fails when it builds its shell.
 - Run the generated jobs on real runners. On GitHub and Gitea, hand-written
   jobs of the same shape have run in the image, but not the generated ones.
   On GitLab and CircleCI nothing has: the dev shell lowering there is covered

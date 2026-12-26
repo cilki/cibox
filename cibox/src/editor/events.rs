@@ -45,6 +45,8 @@ pub fn handle_key_event(state: &mut EditorState, key: KeyEvent) {
             KeyCode::Enter => state.commit_input(),
             KeyCode::Esc => state.cancel_input(),
             KeyCode::Backspace => state.input_backspace(),
+            KeyCode::Left => state.caret_left(),
+            KeyCode::Right => state.caret_right(),
             KeyCode::Char(c) => state.input_push(c),
             _ => {}
         }
@@ -382,6 +384,53 @@ mod tests {
         // A plain keystroke still types
         press(&mut state, KeyCode::Char('z'));
         assert_eq!(state.input.as_deref(), Some(format!("{buffer}z").as_str()));
+    }
+
+    #[test]
+    fn test_arrows_move_the_caret_while_editing() {
+        let dir = project_dir();
+        let mut state = state_for(dir.path());
+        start_editing_images(&mut state);
+        let row = state.cursor;
+        while state.input.as_deref() != Some("") {
+            press(&mut state, KeyCode::Backspace);
+        }
+        let type_text = |state: &mut EditorState, text: &str| {
+            for c in text.chars() {
+                press(state, KeyCode::Char(c));
+            }
+        };
+
+        // Typing and deleting happen at the caret, multi-byte or not
+        type_text(&mut state, "aéc");
+        press(&mut state, KeyCode::Left);
+        type_text(&mut state, "b");
+        assert_eq!(state.input.as_deref(), Some("aébc"));
+        press(&mut state, KeyCode::Left);
+        press(&mut state, KeyCode::Backspace);
+        assert_eq!(state.input.as_deref(), Some("abc"));
+
+        // The caret stops at both ends, where there is nothing to delete
+        // before it or skip after it
+        for _ in 0..5 {
+            press(&mut state, KeyCode::Left);
+        }
+        press(&mut state, KeyCode::Backspace);
+        type_text(&mut state, "<");
+        for _ in 0..5 {
+            press(&mut state, KeyCode::Right);
+        }
+        type_text(&mut state, ">");
+        assert_eq!(state.input.as_deref(), Some("<abc>"));
+
+        // The arrows didn't collapse the rule or leave the row
+        assert_eq!(state.cursor, row);
+
+        // The next edit starts behind its value again
+        press(&mut state, KeyCode::Left);
+        press(&mut state, KeyCode::Esc);
+        press(&mut state, KeyCode::Enter);
+        assert_eq!(state.caret, state.input.as_ref().unwrap().len());
     }
 
     #[test]

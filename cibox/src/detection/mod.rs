@@ -5,6 +5,7 @@
 //! the collected [`ProjectFacts`] to decide whether they apply.
 
 mod android;
+mod blockwatch;
 mod cmake;
 mod docker;
 mod git;
@@ -44,6 +45,8 @@ pub struct ProjectFacts {
     pub shell: Option<ShellFacts>,
     /// The first VHS tape found, relative to the project root
     pub first_tape: Option<String>,
+    /// The project is set up for blockwatch
+    pub uses_blockwatch: bool,
     pub is_git_repo: bool,
     /// "owner/repo" parsed from the origin remote URL
     pub repo_slug: Option<String>,
@@ -110,6 +113,7 @@ pub fn gather_facts(path: &Path) -> ProjectFacts {
         android: android::gather(path),
         shell: shell::gather(path),
         first_tape: vhs::first_tape(path),
+        uses_blockwatch: blockwatch::is_used(path),
         is_git_repo: git.is_repo,
         repo_slug: git.repo_slug,
         remote_host: git.remote_host,
@@ -160,6 +164,7 @@ mod tests {
         assert!(facts.docker.is_none());
         assert!(facts.android.is_none());
         assert!(facts.shell.is_none());
+        assert!(!facts.uses_blockwatch);
         assert!(!facts.is_git_repo);
         assert!(facts.existing_ci.is_empty());
         assert!(facts.managed_ci.is_empty());

@@ -423,7 +423,7 @@ fn render_rules_panel(f: &mut Frame, area: Rect, state: &EditorState) -> u16 {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(border_style);
-    let height = block.inner(area).height;
+    let Rect { width, height, .. } = block.inner(area);
     let first = state.rules_window(usize::from(height));
 
     let mut items: Vec<ListItem> = Vec::new();
@@ -434,10 +434,17 @@ fn render_rules_panel(f: &mut Frame, area: Rect, state: &EditorState) -> u16 {
 
         let line = match (row, state.editing(i)) {
             // The knob under edit: its own prefix, then the buffer and caret
-            (Row::TextKnob { .. } | Row::Version { .. }, Some(buffer)) => Line::from(vec![
-                dim(knob_prefix(row)),
-                Span::styled(format!("{buffer}▏"), Style::default().fg(Color::Yellow)),
-            ]),
+            (Row::TextKnob { .. } | Row::Version { .. }, Some(buffer)) => {
+                let prefix = knob_prefix(row);
+                let room = usize::from(width).saturating_sub(prefix.chars().count());
+                Line::from(vec![
+                    dim(prefix),
+                    Span::styled(
+                        with_caret(buffer, state.caret, room),
+                        Style::default().fg(Color::Yellow),
+                    ),
+                ])
+            }
             (Row::Rule(rule), _) => rule_line(rule, is_selected),
             (
                 Row::TextKnob {
@@ -538,6 +545,20 @@ fn render_rules_panel(f: &mut Frame, area: Rect, state: &EditorState) -> u16 {
     }
 
     height
+}
+
+/// The text under edit with the caret drawn at byte offset `caret`. The panel
+/// cuts off what doesn't fit, so when the caret would be past the `room`
+/// columns there are, the text is scrolled left until it is in the last one.
+fn with_caret(buffer: &str, caret: usize, room: usize) -> String {
+    let (before, after) = buffer.split_at(caret);
+    let hidden = (before.chars().count() + 1).saturating_sub(room);
+    before
+        .chars()
+        .skip(hidden)
+        .chain(['▏'])
+        .chain(after.chars())
+        .collect()
 }
 
 /// The dim label a knob row draws before its value, which doubles as the
@@ -876,6 +897,22 @@ mod tests {
         let drawn: Vec<&String> = lines.iter().filter(|line| line.contains('▏')).collect();
         assert_eq!(drawn.len(), 1, "{}", lines.join("\n"));
         assert!(drawn[0].contains("images: edited▏"), "{:?}", drawn[0]);
+
+        state.caret_left();
+        state.caret_left();
+        let screen = rendered_panel(&state).join("\n");
+        assert!(screen.contains("images: edit▏ed"), "{screen}");
+    }
+
+    /// A value longer than the panel scrolls to keep the caret in view
+    #[test]
+    fn test_caret_stays_in_view_in_a_long_value() {
+        assert_eq!(with_caret("abcdef", 6, 7), "abcdef▏");
+        assert_eq!(with_caret("abcdef", 6, 4), "def▏");
+        assert_eq!(with_caret("abcdef", 4, 4), "bcd▏ef");
+        assert_eq!(with_caret("abcdef", 0, 4), "▏abcdef");
+        assert_eq!(with_caret("aéc", 3, 2), "é▏c");
+        assert_eq!(with_caret("abc", 3, 0), "▏");
     }
 
     /// The whole editor drawn at `width` x `height`, without an emblem, one
