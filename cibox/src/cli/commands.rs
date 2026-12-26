@@ -281,6 +281,9 @@ pub fn handle_detect(dir: &str) -> Result<()> {
     if let Some(shell) = &facts.shell {
         println!("  {} Shell scripts ({})", "✓".green(), shell.first_script);
     }
+    if facts.uses_blockwatch {
+        println!("  {} blockwatch", "✓".green());
+    }
     if let Some(tape) = &facts.first_tape {
         println!("  {} VHS tapes ({tape})", "✓".green());
     }
