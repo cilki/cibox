@@ -248,8 +248,7 @@ mod tests {
         let dir = project_dir();
         let mut state = state_for(dir.path());
         let resolved = crate::rules::resolve(&state.facts, &state.config);
-        crate::generator::write_update(dir.path(), &state.facts, &resolved, state.platforms[0])
-            .unwrap();
+        crate::generator::write_update(dir.path(), &resolved, state.platforms[0]).unwrap();
         state.refresh();
         assert!(!state.preview_shown());
 

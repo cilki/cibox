@@ -1541,8 +1541,7 @@ mod tests {
     }
 
     fn planned_file(platform: Platform, resolved: &[ResolvedRule], index: usize) -> PlannedFile {
-        let facts = full_facts();
-        plan(&facts, resolved, platform).unwrap().swap_remove(index)
+        plan(resolved, platform).unwrap().swap_remove(index)
     }
 
     fn no_selection(resolved: &[ResolvedRule]) -> JobFilter<'_> {
@@ -1756,7 +1755,7 @@ jobs:
     fn test_github_release_merge_without_triggers_scaffolds_the_tag_trigger() {
         let facts = cargo_facts();
         let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = plan(&facts, &resolved, Platform::GitHub)
+        let file = plan(&resolved, Platform::GitHub)
             .unwrap()
             .swap_remove(1);
         let filter = no_selection(&resolved);
@@ -1858,7 +1857,7 @@ jobs:
         // pruning the last job would leave an empty workflow
         let facts = ProjectFacts::default();
         let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = plan(&facts, &resolved, Platform::GitHub).unwrap().swap_remove(0);
+        let file = plan(&resolved, Platform::GitHub).unwrap().swap_remove(0);
         let filter = no_selection(&resolved);
 
         let existing = r#"name: CI
@@ -1884,7 +1883,7 @@ jobs:
     fn test_gitlab_strip_to_empty_leaves_file_alone() {
         let facts = ProjectFacts::default();
         let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = plan(&facts, &resolved, Platform::GitLab).unwrap().swap_remove(0);
+        let file = plan(&resolved, Platform::GitLab).unwrap().swap_remove(0);
         let filter = no_selection(&resolved);
 
         let existing = "stages: [lint]\n.template:\n  tags: [docker]\n\
@@ -1917,7 +1916,7 @@ jobs:
     fn test_circleci_strip_to_empty_leaves_file_alone() {
         let facts = ProjectFacts::default();
         let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = plan(&facts, &resolved, Platform::CircleCI).unwrap().swap_remove(0);
+        let file = plan(&resolved, Platform::CircleCI).unwrap().swap_remove(0);
         let filter = no_selection(&resolved);
 
         let existing = "version: 2.1\njobs:\n  rust-fmt:\n    docker:\n    - image: rust\n    \
@@ -1986,7 +1985,7 @@ jobs:
         let resolved = resolve(&facts, &CiboxConfig::default());
         let filter = no_selection(&resolved);
         for platform in Platform::all() {
-            for file in plan(&facts, &resolved, platform).unwrap() {
+            for file in plan(&resolved, platform).unwrap() {
                 if file.jobs.is_empty() {
                     continue;
                 }
@@ -2012,7 +2011,7 @@ jobs:
         let resolved = resolve(&facts, &CiboxConfig::default());
         let filter = no_selection(&resolved);
         for platform in Platform::all() {
-            for file in plan(&facts, &resolved, platform).unwrap() {
+            for file in plan(&resolved, platform).unwrap() {
                 if file.jobs.len() < 2 {
                     continue;
                 }
@@ -2059,7 +2058,7 @@ jobs:
         let resolved = resolve(&facts, &CiboxConfig::default());
         let filter = no_selection(&resolved);
         for platform in Platform::all() {
-            for file in plan(&facts, &resolved, platform).unwrap() {
+            for file in plan(&resolved, platform).unwrap() {
                 let label = format!("{platform:?} {}", file.path.display());
 
                 // Nothing to do is still nothing to do
@@ -2250,7 +2249,7 @@ mine:
   - echo mine
 "#;
         for (platform, existing) in [(Platform::GitHub, github), (Platform::GitLab, gitlab)] {
-            let file = plan(&facts, &resolved, platform).unwrap().swap_remove(0);
+            let file = plan(&resolved, platform).unwrap().swap_remove(0);
             let (content, counts) =
                 merged(merge_file(platform, &file, &filter, existing).unwrap());
             assert_eq!((counts.conformed, counts.preserved), (1, 1), "{content}");
@@ -2274,7 +2273,7 @@ mine:
     fn test_gitlab_conform_leaves_what_follows_the_job_alone() {
         let facts = cargo_facts();
         let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = plan(&facts, &resolved, Platform::GitLab)
+        let file = plan(&resolved, Platform::GitLab)
             .unwrap()
             .swap_remove(0);
         let filter = no_selection(&resolved);
@@ -2691,7 +2690,7 @@ my-job:
         // Without a Dockerfile the only secret-bearing job is rust-release
         let facts = cargo_facts();
         let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = plan(&facts, &resolved, Platform::GitLab).unwrap().swap_remove(0);
+        let file = plan(&resolved, Platform::GitLab).unwrap().swap_remove(0);
         let filter = no_selection(&resolved);
 
         // The secret-bearing job gets re-added, so the header appears
@@ -2719,7 +2718,7 @@ my-job:
         let mut config = CiboxConfig::default();
         config.rust_release.enabled = Some(false);
         let resolved = resolve(&facts, &config);
-        let file = plan(&facts, &resolved, Platform::GitLab).unwrap().swap_remove(0);
+        let file = plan(&resolved, Platform::GitLab).unwrap().swap_remove(0);
         let filter = no_selection(&resolved);
         let (content, _) = merged(merge_file(Platform::GitLab, &file, &filter, &content).unwrap());
         assert!(!content.contains("Required CI variables"), "{}", content);
@@ -2740,7 +2739,7 @@ my-job:
     fn test_gitlab_commented_job_keeps_stage_and_sheds_secrets() {
         let facts = cargo_facts();
         let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = plan(&facts, &resolved, Platform::GitLab).unwrap().swap_remove(0);
+        let file = plan(&resolved, Platform::GitLab).unwrap().swap_remove(0);
         let filter = no_selection(&resolved);
 
         let canonical = render_file(Platform::GitLab, &file).unwrap();
@@ -2771,7 +2770,7 @@ my-job:
     fn test_gitlab_commented_job_stage_keeps_its_place_among_the_users() {
         let facts = cargo_facts();
         let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = plan(&facts, &resolved, Platform::GitLab).unwrap().swap_remove(0);
+        let file = plan(&resolved, Platform::GitLab).unwrap().swap_remove(0);
         let filter = no_selection(&resolved);
 
         // The user runs their own stage after cibox's `deploy`, whose only
@@ -2812,7 +2811,7 @@ my-job:
         let resolved = resolve(&facts, &config);
         let filter = no_selection(&resolved);
         for platform in Platform::all() {
-            for file in plan(&facts, &resolved, platform).unwrap() {
+            for file in plan(&resolved, platform).unwrap() {
                 let canonical = render_file(platform, &file).unwrap();
                 assert!(
                     matches!(
@@ -3044,7 +3043,7 @@ workflows:
             resolved: &resolved,
             selection: Some(&selection),
         };
-        let file = plan(&facts, &resolved, Platform::GitHub)
+        let file = plan(&resolved, Platform::GitHub)
             .unwrap()
             .swap_remove(0);
 
@@ -3086,7 +3085,7 @@ workflows:
         let mut config = CiboxConfig::default();
         config.rust_release.enabled = Some(false);
         let resolved = resolve(&facts, &config);
-        let file = plan(&facts, &resolved, Platform::GitLab)
+        let file = plan(&resolved, Platform::GitLab)
             .unwrap()
             .swap_remove(0);
         let filter = no_selection(&resolved);
@@ -3125,7 +3124,7 @@ workflows:
         let mut config = CiboxConfig::default();
         config.rust_release.enabled = Some(false);
         let resolved = resolve(&facts, &config);
-        let file = plan(&facts, &resolved, Platform::GitLab)
+        let file = plan(&resolved, Platform::GitLab)
             .unwrap()
             .swap_remove(0);
         let filter = no_selection(&resolved);
@@ -3155,7 +3154,7 @@ workflows:
     fn test_gitlab_stages_are_not_pruned_beside_an_include() {
         let facts = cargo_facts();
         let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = plan(&facts, &resolved, Platform::GitLab)
+        let file = plan(&resolved, Platform::GitLab)
             .unwrap()
             .swap_remove(0);
         let filter = no_selection(&resolved);
@@ -3412,7 +3411,7 @@ workflows:
         let github = "name: CI\non: [push]\npermissions:\n  contents: read\njobs:\n  mine:\n    \
                       runs-on: ubuntu-latest\n    steps:\n      - run: echo mine\n  rust-test:\n    \
                       runs-on: ubuntu-latest\n    steps:\n      - run: echo stale\n";
-        let file = plan(&facts, &resolved, Platform::GitHub)
+        let file = plan(&resolved, Platform::GitHub)
             .unwrap()
             .swap_remove(0);
         assert!(file.jobs.is_empty(), "fixture rot");
@@ -3423,7 +3422,7 @@ workflows:
 
         let gitlab = "stages: [test, custom]\nmine:\n  stage: custom\n  script: [echo mine]\n\
                       rust-test:\n  stage: test\n  script: [echo stale]\n";
-        let file = plan(&facts, &resolved, Platform::GitLab)
+        let file = plan(&resolved, Platform::GitLab)
             .unwrap()
             .swap_remove(0);
         let (content, counts) =

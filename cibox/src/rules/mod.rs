@@ -76,6 +76,9 @@ pub trait Rule {
 /// A rule plus its resolved state for this project + config
 pub struct ResolvedRule {
     pub rule: Box<dyn Rule>,
+    /// What the rule contributes when enabled, with the `nix` section of
+    /// cibox.ron applied
+    pub jobs: Vec<Job>,
     /// Result of detection against the project facts
     pub detected: bool,
     /// Effective state: the config override, or `detected` when unset
@@ -133,7 +136,7 @@ pub(crate) fn with_versions(job: Job, versions: &[String], shell_for: impl Fn(&s
     }
 }
 
-/// A rule with the `nix` section of cibox.ron applied to its jobs: every dev
+/// Apply the `nix` section of cibox.ron to the jobs of a rule: every dev
 /// shell gets the extra packages and builds on the user's own shell, and the
 /// job runs in the configured image. A job that builds no shell is left as
 /// the rule made it.
@@ -141,53 +144,27 @@ pub(crate) fn with_versions(job: Job, versions: &[String], shell_for: impl Fn(&s
 /// Without a configured shell, the jobs build on the one detected in the
 /// project, except those that only read the source: they would download all of
 /// it for nothing, and fail whenever it doesn't build.
-struct WithNix {
-    rule: Box<dyn Rule>,
-    packages: Vec<String>,
-    base: Option<String>,
-    detected_base: Option<&'static str>,
-    image: Option<String>,
-}
+fn apply_nix(jobs: &mut [Job], facts: &ProjectFacts, config: &CiboxConfig) {
+    let packages = nix_packages(config);
+    let shell = config.nix.shell.as_deref();
+    let shell = shell.filter(|shell| crate::config::nix::is_valid_shell(shell));
+    let image = config.nix.image.as_ref();
+    let image = image.filter(|image| crate::config::image::is_valid_pull_reference(image));
 
-impl Rule for WithNix {
-    fn id(&self) -> &'static str {
-        self.rule.id()
-    }
-
-    fn name(&self) -> &'static str {
-        self.rule.name()
-    }
-
-    fn description(&self) -> &'static str {
-        self.rule.description()
-    }
-
-    fn detect(&self, facts: &ProjectFacts) -> bool {
-        self.rule.detect(facts)
-    }
-
-    fn jobs(&self, facts: &ProjectFacts) -> Vec<Job> {
-        let mut jobs = self.rule.jobs(facts);
-        for job in jobs.iter_mut().filter(|job| job.uses_shell()) {
-            if let Some(image) = &self.image {
-                job.image = Some(image.clone());
-            }
-            let detected = self.detected_base.filter(|_| !job.source_only);
-            let base = self.base.clone().or(detected.map(str::to_string));
-            for shell in job.shells_mut() {
-                for package in &self.packages {
-                    if !shell.packages.contains(package) {
-                        shell.packages.push(package.clone());
-                    }
-                }
-                shell.base = base.clone();
-            }
+    for job in jobs.iter_mut().filter(|job| job.uses_shell()) {
+        if let Some(image) = image {
+            job.image = Some(image.clone());
         }
-        jobs
-    }
-
-    fn owns_job_id(&self, id: &str) -> bool {
-        self.rule.owns_job_id(id)
+        let detected = facts.dev_shell.filter(|_| !job.source_only);
+        let base = shell.or(detected.map(DevShell::expr));
+        for shell in job.shells_mut() {
+            for package in &packages {
+                if !shell.packages.contains(package) {
+                    shell.packages.push(package.clone());
+                }
+            }
+            shell.base = base.map(str::to_string);
+        }
     }
 }
 
@@ -295,7 +272,7 @@ pub fn shellcheck_exclude(config: &CiboxConfig) -> Vec<String> {
 }
 
 /// Build every rule with its knobs resolved (facts-derived defaults overlaid
-/// with config overrides) and compute its enabled state.
+/// with config overrides), and compute its jobs and its enabled state.
 pub fn resolve(facts: &ProjectFacts, config: &CiboxConfig) -> Vec<ResolvedRule> {
     let docker_images = docker_images(facts, config);
 
@@ -364,49 +341,31 @@ pub fn resolve(facts: &ProjectFacts, config: &CiboxConfig) -> Vec<ResolvedRule> 
         Box::new(Vhs),
     ];
 
-    let packages = nix_packages(config);
-    let base = config
-        .nix
-        .shell
-        .clone()
-        .filter(|shell| crate::config::nix::is_valid_shell(shell));
-    let image = config
-        .nix
-        .image
-        .clone()
-        .filter(|image| crate::config::image::is_valid_pull_reference(image));
-
     rules
         .into_iter()
-        .map(|rule| -> Box<dyn Rule> {
-            Box::new(WithNix {
-                rule,
-                packages: packages.clone(),
-                base: base.clone(),
-                detected_base: facts.dev_shell.map(DevShell::expr),
-                image: image.clone(),
-            })
-        })
         .map(|rule| {
+            let mut jobs = rule.jobs(facts);
+            apply_nix(&mut jobs, facts, config);
             let detected = rule.detect(facts);
             let enabled = config
                 .enabled_override(rule.id())
                 .unwrap_or(detected);
             ResolvedRule {
+                rule,
+                jobs,
                 detected,
                 enabled,
-                rule,
             }
         })
         .collect()
 }
 
 /// Jobs of all enabled rules, in rule order
-pub fn enabled_jobs(facts: &ProjectFacts, resolved: &[ResolvedRule]) -> Vec<Job> {
+pub fn enabled_jobs(resolved: &[ResolvedRule]) -> Vec<Job> {
     let jobs: Vec<Job> = resolved
         .iter()
         .filter(|r| r.enabled)
-        .flat_map(|r| r.rule.jobs(facts))
+        .flat_map(|r| r.jobs.iter().cloned())
         .collect();
     debug_assert!(
         {
@@ -446,7 +405,7 @@ mod tests {
             "1.85".to_string(),
         ]);
         let resolved = resolve(&ProjectFacts::default(), &config);
-        let jobs = enabled_jobs(&ProjectFacts::default(), &resolved);
+        let jobs = enabled_jobs(&resolved);
         let job = jobs.iter().find(|j| j.id == "rust-test").unwrap();
         // Trimmed, de-duped, empties dropped
         let entries = job.matrix.as_ref().unwrap();
@@ -455,15 +414,11 @@ mod tests {
         assert_eq!(entries[1].version, "nightly");
     }
 
-    /// Every job of every rule, with all of them forced on
+    /// Every job of every rule, enabled or not
     fn all_jobs(facts: &ProjectFacts, config: &CiboxConfig) -> Vec<Job> {
-        let mut config = config.clone();
-        for r in resolve(facts, &config) {
-            config.set_enabled_override(r.rule.id(), Some(true));
-        }
-        resolve(facts, &config)
-            .iter()
-            .flat_map(|r| r.rule.jobs(facts))
+        resolve(facts, config)
+            .into_iter()
+            .flat_map(|r| r.jobs)
             .collect()
     }
 
@@ -702,7 +657,7 @@ mod tests {
         assert!(!go_test.detected);
         assert!(go_test.enabled);
         // Force-enabled rules must still produce jobs without facts
-        assert!(!go_test.rule.jobs(&ProjectFacts::default()).is_empty());
+        assert!(!go_test.jobs.is_empty());
     }
 
     #[test]
@@ -715,7 +670,7 @@ mod tests {
         config.aur_release.packages = Some(vec!["a".to_string(), "b".to_string()]);
         let facts = rust_facts();
         for r in resolve(&facts, &config) {
-            for job in r.rule.jobs(&facts) {
+            for job in &r.jobs {
                 assert!(
                     r.rule.owns_job_id(&job.id),
                     "rule {} does not own its job id {}",
@@ -730,13 +685,8 @@ mod tests {
     fn test_cache_paths_stay_inside_the_project() {
         // GitLab only archives cache paths under the project directory, so an
         // absolute path means a cache that silently never survives a job
-        let facts = ProjectFacts::default();
-        let mut config = CiboxConfig::default();
-        for r in resolve(&facts, &config) {
-            config.set_enabled_override(r.rule.id(), Some(true));
-        }
-        for r in resolve(&facts, &config) {
-            for job in r.rule.jobs(&facts) {
+        for r in resolve(&ProjectFacts::default(), &CiboxConfig::default()) {
+            for job in &r.jobs {
                 for path in job.cache.iter().flat_map(|c| &c.paths) {
                     assert!(
                         !path.starts_with('/') && !path.starts_with('~'),
@@ -755,13 +705,8 @@ mod tests {
     /// in plain Variables work, so nothing credential-shaped may appear.
     #[test]
     fn test_no_rule_declares_a_credential_as_a_plain_variable() {
-        let facts = ProjectFacts::default();
-        let mut config = CiboxConfig::default();
-        for r in resolve(&facts, &config) {
-            config.set_enabled_override(r.rule.id(), Some(true));
-        }
-        for r in resolve(&facts, &config) {
-            for job in r.rule.jobs(&facts) {
+        for r in resolve(&ProjectFacts::default(), &CiboxConfig::default()) {
+            for job in &r.jobs {
                 for name in &job.variables {
                     assert!(
                         !["TOKEN", "PASSWORD", "SECRET", "KEY", "CREDENTIAL"]
@@ -805,8 +750,7 @@ mod tests {
             .iter()
             .find(|r| r.rule.id() == "docker-build")
             .unwrap();
-        let jobs = build.rule.jobs(&facts);
-        assert!(jobs[0].steps.iter().any(|s| matches!(
+        assert!(build.jobs[0].steps.iter().any(|s| matches!(
             s,
             crate::ir::Step::Run { command, .. } if command.contains("-t fossable/cibox")
         )));
@@ -815,9 +759,9 @@ mod tests {
     /// The commands of every job the docker rules emit for `facts` + `config`
     fn docker_commands(facts: &ProjectFacts, config: &CiboxConfig) -> Vec<String> {
         resolve(facts, config)
-            .iter()
+            .into_iter()
             .filter(|r| r.rule.id().starts_with("docker-"))
-            .flat_map(|r| r.rule.jobs(facts))
+            .flat_map(|r| r.jobs)
             .flat_map(|job| job.steps)
             .filter_map(|step| match step {
                 crate::ir::Step::Run { command, .. } => Some(command),
@@ -924,14 +868,12 @@ mod tests {
         let facts = crate::detection::gather_facts(dir.path());
 
         let release_commands = |config: &CiboxConfig| -> Vec<String> {
-            let resolved = resolve(&facts, config);
-            let release = resolved
-                .iter()
+            let release = resolve(&facts, config)
+                .into_iter()
                 .find(|r| r.rule.id() == "docker-release")
                 .unwrap();
             release
-                .rule
-                .jobs(&facts)
+                .jobs
                 .into_iter()
                 .flat_map(|job| job.steps)
                 .filter_map(|step| match step {
@@ -974,8 +916,7 @@ mod tests {
             .iter()
             .find(|r| r.rule.id() == "docker-release")
             .unwrap();
-        let jobs = release.rule.jobs(&facts);
-        assert!(jobs[0].steps.iter().any(|s| matches!(
+        assert!(release.jobs[0].steps.iter().any(|s| matches!(
             s,
             crate::ir::Step::Run { command, .. } if command.contains("docker-pushrm")
         )));
@@ -1063,7 +1004,7 @@ mod tests {
             .iter()
             .find(|r| r.rule.id() == "aur-release")
             .unwrap();
-        for job in aur.rule.jobs(&facts) {
+        for job in &aur.jobs {
             for step in &job.steps {
                 if let crate::ir::Step::Run { command, .. } = step {
                     assert!(!command.contains(&raw), "{command:?}");
@@ -1084,7 +1025,7 @@ mod tests {
             "goldboot-registry".to_string(),
         ]);
         let resolved = resolve(&ProjectFacts::default(), &config);
-        let jobs = enabled_jobs(&ProjectFacts::default(), &resolved);
+        let jobs = enabled_jobs(&resolved);
         let ids: Vec<&str> = jobs
             .iter()
             .filter(|j| j.id.starts_with("aur-release"))
@@ -1097,7 +1038,7 @@ mod tests {
     fn test_enabled_jobs_have_unique_ids() {
         let facts = rust_facts();
         let resolved = resolve(&facts, &CiboxConfig::default());
-        let jobs = enabled_jobs(&facts, &resolved);
+        let jobs = enabled_jobs(&resolved);
         assert!(!jobs.is_empty());
         let mut ids: Vec<&str> = jobs.iter().map(|j| j.id.as_str()).collect();
         ids.sort();

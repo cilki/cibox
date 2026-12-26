@@ -6,7 +6,6 @@ mod merge;
 pub use merge::{merge_file, Counts, MergeOutcome};
 
 use crate::config::Platform;
-use crate::detection::ProjectFacts;
 use crate::error::Result;
 use crate::ir::Job;
 use crate::platforms::circleci::lower::lower_circleci;
@@ -78,12 +77,8 @@ pub struct PlannedFile {
 /// Planning succeeds with no enabled rules: the resulting job-less files are
 /// what lets `update` prune cibox's jobs out of an existing pipeline. The
 /// command rejects a resolution that leaves nothing to write or prune itself.
-pub fn plan(
-    facts: &ProjectFacts,
-    resolved: &[ResolvedRule],
-    platform: Platform,
-) -> Result<Vec<PlannedFile>> {
-    let jobs = enabled_jobs(facts, resolved);
+pub fn plan(resolved: &[ResolvedRule], platform: Platform) -> Result<Vec<PlannedFile>> {
+    let jobs = enabled_jobs(resolved);
 
     match platform {
         Platform::GitHub | Platform::Gitea => {
@@ -232,7 +227,6 @@ pub enum FileChange {
 /// for are left out of the result.
 pub fn pending_updates(
     working_dir: &Path,
-    facts: &ProjectFacts,
     platforms: &[Platform],
     filter: &JobFilter,
     force: bool,
@@ -242,7 +236,7 @@ pub fn pending_updates(
     // merge has to say
     let mut planned = Vec::new();
     for &platform in platforms {
-        let files = plan(facts, filter.resolved, platform).map_err(|e| {
+        let files = plan(filter.resolved, platform).map_err(|e| {
             e.context(format!(
                 "Failed to generate CI configuration for {}",
                 platform.name()
@@ -310,7 +304,6 @@ pub fn pending_updates(
 #[cfg(test)]
 pub(crate) fn update_files(
     working_dir: &Path,
-    facts: &ProjectFacts,
     resolved: &[ResolvedRule],
     platform: Platform,
 ) -> Result<Vec<(PathBuf, String)>> {
@@ -319,7 +312,7 @@ pub(crate) fn update_files(
         selection: None,
     };
     Ok(
-        pending_updates(working_dir, facts, &[platform], &filter, false)?
+        pending_updates(working_dir, &[platform], &filter, false)?
             .into_iter()
             .filter_map(|update| match update.change {
                 FileChange::Write { content, .. } => Some((update.path, content)),
@@ -333,11 +326,10 @@ pub(crate) fn update_files(
 #[cfg(test)]
 pub(crate) fn write_update(
     working_dir: &Path,
-    facts: &ProjectFacts,
     resolved: &[ResolvedRule],
     platform: Platform,
 ) -> Result<()> {
-    for (path, content) in update_files(working_dir, facts, resolved, platform)? {
+    for (path, content) in update_files(working_dir, resolved, platform)? {
         let path = working_dir.join(path);
         std::fs::create_dir_all(path.parent().expect("a pipeline file has a directory"))?;
         std::fs::write(path, content)?;
@@ -349,6 +341,7 @@ pub(crate) fn write_update(
 mod tests {
     use super::*;
     use crate::config::CiboxConfig;
+    use crate::detection::ProjectFacts;
     use crate::rules::resolve;
     use std::fs;
     use tempfile::tempdir;
@@ -369,13 +362,9 @@ mod tests {
     /// What `cibox update` would write for `platform` into a repository that
     /// has no pipeline on disk yet, so the only thing that can fail is
     /// planning
-    fn outputs(
-        facts: &ProjectFacts,
-        resolved: &[ResolvedRule],
-        platform: Platform,
-    ) -> Result<Vec<(PathBuf, String)>> {
+    fn outputs(resolved: &[ResolvedRule], platform: Platform) -> Result<Vec<(PathBuf, String)>> {
         let dir = tempdir().unwrap();
-        update_files(dir.path(), facts, resolved, platform)
+        update_files(dir.path(), resolved, platform)
     }
 
     #[test]
@@ -388,7 +377,7 @@ mod tests {
         config.docker_release.enabled = Some(false);
         let resolved = resolve(&facts, &config);
 
-        let planned = plan(&facts, &resolved, Platform::GitHub).unwrap();
+        let planned = plan(&resolved, Platform::GitHub).unwrap();
         let release = planned
             .iter()
             .find(|f| f.path.ends_with("release.yml"))
@@ -397,7 +386,7 @@ mod tests {
         assert_eq!(release.kind, WorkflowKind::Release);
 
         // ...and update creates nothing for it
-        let written = outputs(&facts, &resolved, Platform::GitHub).unwrap();
+        let written = outputs(&resolved, Platform::GitHub).unwrap();
         assert!(written.iter().all(|(p, _)| !p.ends_with("release.yml")));
     }
 
@@ -405,7 +394,7 @@ mod tests {
     fn test_github_splits_ci_and_release() {
         let facts = full_facts();
         let resolved = resolve(&facts, &CiboxConfig::default());
-        let outputs = outputs(&facts, &resolved, Platform::GitHub).unwrap();
+        let outputs = outputs(&resolved, Platform::GitHub).unwrap();
 
         let paths: Vec<_> = outputs.iter().map(|(p, _)| p.clone()).collect();
         assert_eq!(
@@ -431,7 +420,7 @@ mod tests {
         let resolved = resolve(&facts, &CiboxConfig::default());
 
         for platform in [Platform::GitLab, Platform::CircleCI] {
-            let outputs = outputs(&facts, &resolved, platform).unwrap();
+            let outputs = outputs(&resolved, platform).unwrap();
             assert_eq!(outputs.len(), 1, "{platform:?}");
             assert_eq!(outputs[0].0, platform.output_path());
             assert!(
@@ -454,7 +443,7 @@ mod tests {
         let without_releases = resolve(&facts, &config);
 
         for platform in [Platform::GitLab, Platform::CircleCI] {
-            let file = plan(&facts, &resolved, platform).unwrap().swap_remove(0);
+            let file = plan(&resolved, platform).unwrap().swap_remove(0);
             let header = required_variables_line(platform, &file.jobs).unwrap();
             let canonical = render_file(platform, &file).unwrap();
 
@@ -469,7 +458,7 @@ mod tests {
                 update(&edited.replace(&header, "# Required CI variables: OLD\n"), "stale");
                 update(&edited.replace(&header, &header.repeat(2)), "doubled");
 
-                let file = plan(&facts, &without_releases, platform).unwrap().swap_remove(0);
+                let file = plan(&without_releases, platform).unwrap().swap_remove(0);
                 let mut content = edited.clone();
                 reconcile_required_variables(platform, &file.jobs, &mut content);
                 assert_eq!(content, edited.replace(&header, ""), "{platform:?}: obsolete");
@@ -481,7 +470,7 @@ mod tests {
     fn test_gitlab_single_document_with_merged_stages() {
         let facts = full_facts();
         let resolved = resolve(&facts, &CiboxConfig::default());
-        let outputs = outputs(&facts, &resolved, Platform::GitLab).unwrap();
+        let outputs = outputs(&resolved, Platform::GitLab).unwrap();
         let yaml = &outputs[0].1;
         assert!(yaml.contains("rust-test"), "{yaml}");
         assert!(yaml.contains("docker-build"), "{yaml}");
@@ -499,7 +488,7 @@ mod tests {
         let resolved = resolve(&facts, &CiboxConfig::default());
         for platform in Platform::all() {
             assert!(
-                outputs(&facts, &resolved, platform).unwrap().is_empty(),
+                outputs(&resolved, platform).unwrap().is_empty(),
                 "{platform:?}"
             );
         }
@@ -518,14 +507,14 @@ mod tests {
         let full_resolved = resolve(&full, &CiboxConfig::default());
 
         for platform in Platform::all() {
-            let planned = plan(&empty, &empty_resolved, platform).unwrap();
+            let planned = plan(&empty_resolved, platform).unwrap();
             assert!(
                 planned.iter().all(|file| file.jobs.is_empty()),
                 "{platform:?} planned jobs out of nothing"
             );
             // ...and they are the same files a populated project would manage
             let paths: Vec<_> = planned.iter().map(|f| f.path.clone()).collect();
-            let full_paths: Vec<_> = plan(&full, &full_resolved, platform)
+            let full_paths: Vec<_> = plan(&full_resolved, platform)
                 .unwrap()
                 .iter()
                 .map(|f| f.path.clone())
@@ -541,7 +530,7 @@ mod tests {
         let resolved = resolve(&facts, &CiboxConfig::default());
 
         for platform in Platform::all() {
-            let outputs = outputs(&facts, &resolved, platform).unwrap();
+            let outputs = outputs(&resolved, platform).unwrap();
             assert!(!outputs.is_empty(), "{platform:?} produced no output");
             for (path, content) in outputs {
                 serde_yaml::from_str::<serde_yaml::Value>(&content)
@@ -563,7 +552,7 @@ mod tests {
                 Platform::GitLab => "parallel:",
                 Platform::CircleCI => "<< parameters.shell >>",
             };
-            let outputs = outputs(&facts, &resolved, platform).unwrap();
+            let outputs = outputs(&resolved, platform).unwrap();
             let ci = outputs
                 .iter()
                 .find(|(_, content)| content.contains("rust-test"))
@@ -586,7 +575,7 @@ mod tests {
         ]);
         let resolved = resolve(&facts, &config);
 
-        let outputs = outputs(&facts, &resolved, Platform::GitHub).unwrap();
+        let outputs = outputs(&resolved, Platform::GitHub).unwrap();
         let release = &outputs
             .iter()
             .find(|(p, _)| p.ends_with("release.yml"))
@@ -609,13 +598,13 @@ mod tests {
 
         for platform in [Platform::GitLab, Platform::CircleCI] {
             // The whole chain: the refusal sits under the platform it is for
-            let err = format!("{:#}", outputs(&facts, &resolved, platform).unwrap_err());
+            let err = format!("{:#}", outputs(&resolved, platform).unwrap_err());
             assert!(err.contains(platform.name()), "{platform:?}: {err}");
             assert!(err.contains("Windows runner"), "{platform:?}: {err}");
         }
         // GitHub and Gitea are fine
-        outputs(&facts, &resolved, Platform::GitHub).unwrap();
-        outputs(&facts, &resolved, Platform::Gitea).unwrap();
+        outputs(&resolved, Platform::GitHub).unwrap();
+        outputs(&resolved, Platform::Gitea).unwrap();
     }
 
     #[test]
@@ -626,7 +615,7 @@ mod tests {
         let resolved = resolve(&facts, &config);
 
         for platform in Platform::all() {
-            let outputs = outputs(&facts, &resolved, platform).unwrap();
+            let outputs = outputs(&resolved, platform).unwrap();
             let (path, content) = outputs
                 .iter()
                 .find(|(_, content)| content.contains("aur-release"))
@@ -662,7 +651,7 @@ mod tests {
         let facts = full_facts();
         let resolved = resolve(&facts, &config);
         for platform in Platform::all() {
-            let outputs = outputs(&facts, &resolved, platform).unwrap();
+            let outputs = outputs(&resolved, platform).unwrap();
             assert!(!outputs.is_empty(), "{platform:?} produced no output");
         }
     }

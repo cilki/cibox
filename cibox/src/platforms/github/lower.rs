@@ -1286,13 +1286,10 @@ mod tests {
     #[test]
     fn test_no_credential_reads_from_the_variables_context() {
         let facts = crate::detection::ProjectFacts::default();
-        let mut config = crate::config::CiboxConfig::default();
-        for r in crate::rules::resolve(&facts, &config) {
-            config.set_enabled_override(r.rule.id(), Some(true));
-        }
+        let config = crate::config::CiboxConfig::default();
         let jobs: Vec<Job> = crate::rules::resolve(&facts, &config)
-            .iter()
-            .flat_map(|r| r.rule.jobs(&facts))
+            .into_iter()
+            .flat_map(|r| r.jobs)
             .collect();
 
         let mut checked = 0;

@@ -548,7 +548,6 @@ impl EditorState {
         };
         let pending = crate::generator::pending_updates(
             &self.working_dir,
-            &self.facts,
             &self.platforms,
             &filter,
             false,
@@ -1001,12 +1000,7 @@ mod tests {
         let resolved = resolve(&state.facts, &state.config);
         let mut out = String::new();
         for &platform in &state.platforms {
-            match crate::generator::update_files(
-                &state.working_dir,
-                &state.facts,
-                &resolved,
-                platform,
-            ) {
+            match crate::generator::update_files(&state.working_dir, &resolved, platform) {
                 Ok(outputs) => {
                     for (path, content) in outputs {
                         out.push_str(&format!("# ==> {} <==\n{content}", path.display()));
@@ -1302,8 +1296,7 @@ mod tests {
 
         // What update would write, written for it
         let resolved = resolve(&state.facts, &state.config);
-        crate::generator::write_update(dir.path(), &state.facts, &resolved, state.platforms[0])
-            .unwrap();
+        crate::generator::write_update(dir.path(), &resolved, state.platforms[0]).unwrap();
 
         state.cursor = rule_index(&state, "docker-release");
         let collapsed_len = state.rows.len();

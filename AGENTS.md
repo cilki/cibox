@@ -74,8 +74,8 @@ The backends run such a job in the cibox image (`ir::CIBOX_IMAGE`, built from
 the step that builds it (`cibox-env`). No step installs a tool with apt-get
 or downloads a release by hand: cmake, clang-tools, zig, gitleaks, shellcheck,
 golangci-lint, gosec, cargo-audit, cargo-hack, blockwatch and ruff are nixpkgs
-packages in the shell. `rules::resolve` wraps every rule so that the `nix` section of
-`cibox.ron` (extra packages, a base shell, another image) reaches every shell.
+packages in the shell. `rules::resolve` applies the `nix` section of `cibox.ron`
+(extra packages, a base shell, another image) to the jobs of every rule.
 See "Dev shells and the cibox image" below.
 
 Three kinds of job have not moved to the cibox image and still run on the

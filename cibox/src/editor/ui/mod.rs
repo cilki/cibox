@@ -1057,13 +1057,7 @@ mod tests {
     /// an empty repository, and refresh so the preview sees it
     fn write_pipeline(state: &mut EditorState) {
         let resolved = crate::rules::resolve(&state.facts, &state.config);
-        crate::generator::write_update(
-            &state.working_dir,
-            &state.facts,
-            &resolved,
-            state.platforms[0],
-        )
-        .unwrap();
+        crate::generator::write_update(&state.working_dir, &resolved, state.platforms[0]).unwrap();
         state.refresh();
     }
 
@@ -1285,7 +1279,6 @@ mod tests {
         let resolved = crate::rules::resolve(&state.facts, &state.config);
         crate::generator::write_update(
             dir.path(),
-            &state.facts,
             &resolved,
             crate::config::Platform::GitLab,
         )
