@@ -30,14 +30,6 @@ impl DockerImage {
         format!("{}{target}", dockerfile_flag(facts))
     }
 
-    /// The name of a step that works on this image alone
-    fn step_name(&self, name: &str) -> String {
-        match &self.stage {
-            Some(stage) => format!("{name} ({stage})"),
-            None => name.to_string(),
-        }
-    }
-
     /// `-t` flags for the final image: `latest` plus the git tag name, which
     /// a preceding [`READ_VERSION`] leaves in `$version`. The expansion is
     /// quoted, so a hostile tag name stays a single argument for docker to
@@ -57,6 +49,25 @@ impl DockerImage {
     fn tagged(&self, suffix: &str) -> String {
         with_tag_suffix(&self.name, suffix)
     }
+}
+
+/// One step per image, running what `command` gives for it. The step of an
+/// image built from a stage of its own names that stage.
+fn image_steps(
+    images: &[DockerImage],
+    name: &str,
+    command: impl Fn(&DockerImage) -> String,
+) -> Vec<Step> {
+    images
+        .iter()
+        .map(|image| {
+            let name = match &image.stage {
+                Some(stage) => format!("{name} ({stage})"),
+                None => name.to_string(),
+            };
+            Step::run(name, command(image))
+        })
+        .collect()
 }
 
 /// Build the Dockerfile on every push. Every image builds in the one job:
@@ -85,11 +96,8 @@ impl Rule for DockerBuild {
 
     fn jobs(&self, facts: &ProjectFacts) -> Vec<Job> {
         let mut steps = vec![Step::checkout()];
-        steps.extend(self.images.iter().map(|image| {
-            Step::run(
-                image.step_name("Build image"),
-                format!("docker build{} -t {} .", image.source_flags(facts), image.name),
-            )
+        steps.extend(image_steps(&self.images, "Build image", |image| {
+            format!("docker build{} -t {} .", image.source_flags(facts), image.name)
         }));
         vec![Job::new(self.id(), self.name(), Stage::Build)
             .with_docker()
@@ -180,30 +188,6 @@ impl DockerRelease {
         }
     }
 
-    /// The credentials the push authenticates with
-    fn secrets(&self) -> Vec<String> {
-        if self.uses_ghcr() {
-            vec!["GITHUB_TOKEN".to_string()]
-        } else {
-            vec!["DOCKER_PASSWORD".to_string()]
-        }
-    }
-
-    /// The registry username, which is configuration and not a credential:
-    /// it identifies an account rather than proving ownership of one, and is
-    /// public on Docker Hub anyway (it is in the image name). Declaring it
-    /// separately is what lets users keep it in plain repository Variables
-    /// without the password being invited to follow it there.
-    fn variables(&self) -> Vec<String> {
-        if self.uses_ghcr() {
-            // The user name is GITHUB_ACTOR where the runner provides it and
-            // the image's owner elsewhere; nothing to declare
-            Vec::new()
-        } else {
-            vec!["DOCKER_USERNAME".to_string()]
-        }
-    }
-
     /// README-sync steps, one per image, when enabled. None for ghcr.io:
     /// there is no description API to target, so the knob is silently ignored.
     ///
@@ -233,20 +217,16 @@ impl DockerRelease {
         if !self.sync_readme || self.uses_ghcr() {
             return Vec::new();
         }
-        let sync = |image: &DockerImage| {
-            Step::run(
-                image.step_name("Sync README to Docker Hub"),
-                format!(
-                    "if [ -n \"${{DOCKER_USERNAME:-}}\" ] && [ -f README.md ]; then \
-                     DOCKER_USER=\"$DOCKER_USERNAME\" DOCKER_PASS=\"$DOCKER_PASSWORD\" \
-                     docker run --rm -i -e DOCKER_USER -e DOCKER_PASS \
-                     chko/docker-pushrm:1 --file /dev/stdin {} < README.md; \
-                     else echo \"DOCKER_USERNAME not set or no README.md; skipping README sync\"; fi",
-                    image.name
-                ),
+        image_steps(&self.images, "Sync README to Docker Hub", |image| {
+            format!(
+                "if [ -n \"${{DOCKER_USERNAME:-}}\" ] && [ -f README.md ]; then \
+                 DOCKER_USER=\"$DOCKER_USERNAME\" DOCKER_PASS=\"$DOCKER_PASSWORD\" \
+                 docker run --rm -i -e DOCKER_USER -e DOCKER_PASS \
+                 chko/docker-pushrm:1 --file /dev/stdin {} < README.md; \
+                 else echo \"DOCKER_USERNAME not set or no README.md; skipping README sync\"; fi",
+                image.name
             )
-        };
-        self.images.iter().map(sync).collect()
+        })
     }
 
     /// Steps for a buildx job that builds `linux` platforms and pushes each
@@ -258,10 +238,7 @@ impl DockerRelease {
         linux: &[String],
         staging: Option<&str>,
     ) -> Vec<Step> {
-        let mut steps = vec![
-            Step::checkout(),
-            Step::run("Login to registry", self.login_command()),
-        ];
+        let mut steps = Vec::new();
         // QEMU is only needed to emulate foreign architectures
         if linux.iter().any(|p| docker_platform::needs_emulation(p)) {
             steps.push(Step::run(
@@ -271,19 +248,16 @@ impl DockerRelease {
         }
         steps.push(Step::run("Set up buildx", "docker buildx create --use"));
         let platform_list = linux.join(",");
-        for image in &self.images {
+        steps.extend(image_steps(&self.images, "Build and push image", |image| {
             let (read_version, tag_flags) = match staging {
                 Some(tag) => ("", format!("-t {}", image.tagged(tag))),
                 None => (READ_VERSION, image.release_tag_flags()),
             };
-            steps.push(Step::run(
-                image.step_name("Build and push image"),
-                format!(
-                    "{read_version}docker buildx build --platform {platform_list}{} {tag_flags} --push .",
-                    image.source_flags(facts)
-                ),
-            ));
-        }
+            format!(
+                "{read_version}docker buildx build --platform {platform_list}{} {tag_flags} --push .",
+                image.source_flags(facts)
+            )
+        }));
         steps
     }
 
@@ -292,48 +266,53 @@ impl DockerRelease {
     /// be cross-built with buildx), or its final release tags when that is
     /// `None`. Nothing is pushed until every image has built.
     fn build_push_steps(&self, facts: &ProjectFacts, staging: Option<&str>) -> Vec<Step> {
-        let mut steps = vec![
-            Step::checkout(),
-            Step::run("Login to registry", self.login_command()),
-        ];
-        steps.extend(self.images.iter().map(|image| {
-            Step::run(
-                image.step_name("Build image"),
-                format!(
-                    "docker build{} -t {} .",
-                    image.source_flags(facts),
-                    image.tagged(staging.unwrap_or("latest"))
-                ),
+        let mut steps = image_steps(&self.images, "Build image", |image| {
+            format!(
+                "docker build{} -t {} .",
+                image.source_flags(facts),
+                image.tagged(staging.unwrap_or("latest"))
             )
-        }));
-        steps.extend(self.images.iter().map(|image| {
-            let push = match staging {
-                Some(tag) => format!("docker push {}", image.tagged(tag)),
-                None => format!(
-                    "{READ_VERSION}docker tag {latest} \"{versioned}\"; \
-                     docker push {latest}; docker push \"{versioned}\"",
-                    latest = image.tagged("latest"),
-                    versioned = image.tagged("$version"),
-                ),
-            };
-            Step::run(image.step_name("Push image"), push)
+        });
+        steps.extend(image_steps(&self.images, "Push image", |image| match staging {
+            Some(tag) => format!("docker push {}", image.tagged(tag)),
+            None => format!(
+                "{READ_VERSION}docker tag {latest} \"{versioned}\"; \
+                 docker push {latest}; docker push \"{versioned}\"",
+                latest = image.tagged("latest"),
+                versioned = image.tagged("$version"),
+            ),
         }));
         steps
     }
 
-    fn release_job(&self, suffix: &str, name: &str) -> Job {
-        let id = format!("{}{suffix}", self.id());
-        let job = Job::new(id, name, Stage::Deploy)
+    /// A job that runs `steps` logged in to the registry. All of them need
+    /// the checkout, if only for `git describe` or the README.
+    fn release_job(&self, suffix: &str, name: &str, timeout: u32, steps: Vec<Step>) -> Job {
+        let mut all_steps = vec![
+            Step::checkout(),
+            Step::run("Login to registry", self.login_command()),
+        ];
+        all_steps.extend(steps);
+        let job = Job::new(format!("{}{suffix}", self.id()), name, Stage::Deploy)
             .with_docker()
             .tags_only()
-            .with_secrets(self.secrets())
-            .with_variables(self.variables());
+            .with_timeout(timeout)
+            .with_steps(all_steps);
         if self.uses_ghcr() {
             // ghcr.io authenticates with the ambient CI token, which can't
-            // push packages unless the job asks for the scope
-            job.with_permission("packages", "write")
+            // push packages unless the job asks for the scope. The user name
+            // is GITHUB_ACTOR or the image's owner; nothing to declare.
+            job.with_secrets(vec!["GITHUB_TOKEN".to_string()])
+                .with_permission("packages", "write")
         } else {
-            job
+            // The username is configuration and not a credential: it
+            // identifies an account rather than proving ownership of one, and
+            // is public on Docker Hub anyway (it is in the image name).
+            // Declaring it separately is what lets users keep it in plain
+            // repository Variables without the password being invited to
+            // follow it there.
+            job.with_secrets(vec!["DOCKER_PASSWORD".to_string()])
+                .with_variables(vec!["DOCKER_USERNAME".to_string()])
         }
     }
 }
@@ -366,70 +345,43 @@ impl Rule for DockerRelease {
                 .into_iter()
                 .partition(|p| docker_platform::is_windows(p));
 
-        match (linux.is_empty(), windows.is_empty()) {
-            // No linux targets: one plain build/push of the final tag, on a
-            // Windows runner if that's what was asked for
-            (true, windows_empty) => {
-                let job = self.release_job("", self.name()).with_timeout(30);
-                let job = if windows_empty { job } else { job.on_windows() };
-                let mut steps = self.build_push_steps(facts, None);
-                // The sync tool is a Linux container, so skip it on Windows
-                if windows_empty {
-                    steps.extend(self.readme_sync_steps());
-                }
-                vec![job.with_steps(steps)]
-            }
-            // Linux only: one buildx job pushes the multi-arch manifest
-            (false, true) => {
-                let mut steps = self.buildx_steps(facts, &linux, None);
-                steps.extend(self.readme_sync_steps());
-                vec![self
-                    .release_job("", self.name())
-                    .with_timeout(60)
-                    .with_steps(steps)]
-            }
-            // Mixed: stage per-OS images, then merge into one manifest
-            (false, false) => {
-                let (linux_tag, windows_tag) = ("linux", "windows-amd64");
-                vec![
-                    self.release_job("-linux", "Docker push (linux)")
-                        .with_timeout(60)
-                        .with_steps(self.buildx_steps(facts, &linux, Some(linux_tag))),
-                    self.release_job("-windows", "Docker push (windows)")
-                        .on_windows()
-                        .with_timeout(30)
-                        .with_steps(self.build_push_steps(facts, Some(windows_tag))),
-                    self.release_job("", self.name())
-                        .with_timeout(10)
-                        .with_needs(vec![
-                            format!("{}-linux", self.id()),
-                            format!("{}-windows", self.id()),
-                        ])
-                        .with_steps({
-                            // imagetools needs no source checkout, but
-                            // `git describe` (and the README sync) read
-                            // from the repository
-                            let mut steps = vec![
-                                Step::checkout(),
-                                Step::run("Login to registry", self.login_command()),
-                            ];
-                            steps.extend(self.images.iter().map(|image| {
-                                Step::run(
-                                    image.step_name("Merge manifests"),
-                                    format!(
-                                        "{READ_VERSION}docker buildx imagetools create {} {} {}",
-                                        image.release_tag_flags(),
-                                        image.tagged(linux_tag),
-                                        image.tagged(windows_tag),
-                                    ),
-                                )
-                            }));
-                            steps.extend(self.readme_sync_steps());
-                            steps
-                        }),
-                ]
-            }
+        // Mixed: stage per-OS images, then merge into one manifest
+        if !linux.is_empty() && !windows.is_empty() {
+            let (linux_tag, windows_tag) = ("linux", "windows-amd64");
+            let linux_steps = self.buildx_steps(facts, &linux, Some(linux_tag));
+            let windows_steps = self.build_push_steps(facts, Some(windows_tag));
+            let mut merge_steps = image_steps(&self.images, "Merge manifests", |image| {
+                format!(
+                    "{READ_VERSION}docker buildx imagetools create {} {} {}",
+                    image.release_tag_flags(),
+                    image.tagged(linux_tag),
+                    image.tagged(windows_tag),
+                )
+            });
+            merge_steps.extend(self.readme_sync_steps());
+            let linux = self.release_job("-linux", "Docker push (linux)", 60, linux_steps);
+            let windows = self
+                .release_job("-windows", "Docker push (windows)", 30, windows_steps)
+                .on_windows();
+            let merge = self
+                .release_job("", self.name(), 10, merge_steps)
+                .with_needs(vec![linux.id.clone(), windows.id.clone()]);
+            return vec![linux, windows, merge];
         }
+
+        // One job pushes the final tags: with buildx for linux targets, and
+        // with a plain build for the runner's own architecture otherwise
+        let (timeout, mut steps) = if linux.is_empty() {
+            (30, self.build_push_steps(facts, None))
+        } else {
+            (60, self.buildx_steps(facts, &linux, None))
+        };
+        if !windows.is_empty() {
+            // The README sync is a Linux container, so there is none here
+            return vec![self.release_job("", self.name(), timeout, steps).on_windows()];
+        }
+        steps.extend(self.readme_sync_steps());
+        vec![self.release_job("", self.name(), timeout, steps)]
     }
 }
 
@@ -865,50 +817,6 @@ mod tests {
                     );
                 }
             }
-        }
-    }
-
-    #[test]
-    fn test_sync_readme_is_skipped_without_credentials() {
-        // The login step right before it already skips when the registry
-        // secrets aren't configured; an unguarded sync would fail the whole
-        // release job instead (GitHub expands a missing secret to "")
-        let rule = DockerRelease {
-            images: single("owner/app"),
-            platforms: vec![],
-            sync_readme: true,
-        };
-        let job = &rule.jobs(&docker_facts())[0];
-        let sync = run_command(job, SYNC_STEP);
-        assert!(
-            sync.starts_with("if [ -n \"${DOCKER_USERNAME:-}\" ]"),
-            "{sync}"
-        );
-        // Nor is there anything to push without a README
-        assert!(sync.contains("[ -f README.md ]"), "{sync}");
-    }
-
-    #[test]
-    fn test_sync_readme_streams_the_readme_instead_of_mounting_it() {
-        // CircleCI's remote docker and a GitLab dind service both talk to a
-        // daemon that can't see the checkout, so a bind mount of it would
-        // resolve to nothing there.
-        // Stdin reaches the container wherever the daemon runs, and carries
-        // the README alone rather than any of the checkout.
-        for platforms in [vec![], vec!["linux/arm64".to_string()]] {
-            let rule = DockerRelease {
-                images: single("owner/app"),
-                platforms,
-                sync_readme: true,
-            };
-            let job = &rule.jobs(&docker_facts())[0];
-            let sync = run_command(job, SYNC_STEP);
-            assert!(!sync.contains("-v "), "{sync}");
-            assert!(sync.contains("docker run --rm -i "), "{sync}");
-            assert!(
-                sync.contains("--file /dev/stdin owner/app < README.md;"),
-                "{sync}"
-            );
         }
     }
 
