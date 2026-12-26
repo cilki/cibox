@@ -168,6 +168,7 @@ impl Rule for RustFmt {
 
     fn jobs(&self, _facts: &ProjectFacts) -> Vec<Job> {
         vec![Job::new(self.id(), self.name(), Stage::Lint)
+            .source_only()
             .with_shell(shell(DEFAULT_TOOLCHAIN))
             .with_timeout(10)
             .with_steps(vec![
@@ -240,6 +241,7 @@ impl Rule for RustAudit {
         let mut shell = shell(DEFAULT_TOOLCHAIN);
         shell.packages.push("cargo-audit".to_string());
         vec![Job::new(self.id(), self.name(), Stage::Security)
+            .source_only()
             .with_shell(shell)
             .with_timeout(10)
             .with_steps(vec![

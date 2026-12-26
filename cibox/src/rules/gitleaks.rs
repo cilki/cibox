@@ -28,6 +28,7 @@ impl Rule for Gitleaks {
 
     fn jobs(&self, _facts: &ProjectFacts) -> Vec<Job> {
         vec![Job::new(self.id(), self.name(), Stage::Security)
+            .source_only()
             .with_shell(Shell::new(&["gitleaks"]))
             .with_timeout(10)
             .with_steps(vec![

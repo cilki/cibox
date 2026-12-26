@@ -63,7 +63,9 @@ manages are brought up to date.
 Jobs get their tools from [nix](https://nixos.org): each one runs in the cibox
 image and builds a dev shell holding what it needs (the Rust toolchain, a given
 Python, `shellcheck`, ...) when it starts. The same job is generated for every
-platform, and nothing is installed with `apt-get` or downloaded by hand.
+platform, and nothing is installed with `apt-get` or downloaded by hand. If the
+project has a `shell.nix`, or a `flake.nix` with a dev shell, the jobs that
+build, test or release it run inside that shell.
 
 Generated pipelines are locked down by default: CI tokens get read-only access
 unless a job needs more, and publishing credentials are only ever read from your

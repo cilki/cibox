@@ -21,7 +21,7 @@ pub mod vhs;
 pub mod zig;
 
 use crate::config::{CiboxConfig, DockerImages};
-use crate::detection::ProjectFacts;
+use crate::detection::{DevShell, ProjectFacts};
 use crate::ir::{Job, MatrixEntry, Shell};
 
 pub use android::AndroidBuild;
@@ -137,10 +137,15 @@ pub(crate) fn with_versions(job: Job, versions: &[String], shell_for: impl Fn(&s
 /// shell gets the extra packages and builds on the user's own shell, and the
 /// job runs in the configured image. A job that builds no shell is left as
 /// the rule made it.
+///
+/// Without a configured shell, the jobs build on the one detected in the
+/// project, except those that only read the source: they would download all of
+/// it for nothing, and fail whenever it doesn't build.
 struct WithNix {
     rule: Box<dyn Rule>,
     packages: Vec<String>,
     base: Option<String>,
+    detected_base: Option<&'static str>,
     image: Option<String>,
 }
 
@@ -167,13 +172,15 @@ impl Rule for WithNix {
             if let Some(image) = &self.image {
                 job.image = Some(image.clone());
             }
+            let detected = self.detected_base.filter(|_| !job.source_only);
+            let base = self.base.clone().or(detected.map(str::to_string));
             for shell in job.shells_mut() {
                 for package in &self.packages {
                     if !shell.packages.contains(package) {
                         shell.packages.push(package.clone());
                     }
                 }
-                shell.base = self.base.clone();
+                shell.base = base.clone();
             }
         }
         jobs
@@ -376,6 +383,7 @@ pub fn resolve(facts: &ProjectFacts, config: &CiboxConfig) -> Vec<ResolvedRule> 
                 rule,
                 packages: packages.clone(),
                 base: base.clone(),
+                detected_base: facts.dev_shell.map(DevShell::expr),
                 image: image.clone(),
             })
         })
@@ -502,6 +510,47 @@ mod tests {
     }
 
     #[test]
+    fn test_detected_dev_shell_reaches_the_jobs_that_build_the_project() {
+        let facts = ProjectFacts {
+            dev_shell: Some(DevShell::ShellNix),
+            ..ProjectFacts::default()
+        };
+        // The ids of the jobs without `base`, all of them having a shell
+        let without = |config: &CiboxConfig, base: &str| -> Vec<String> {
+            let mut jobs = all_jobs(&facts, config);
+            jobs.iter_mut()
+                .filter(|job| job.uses_shell())
+                .filter_map(|job| {
+                    let id = job.id.clone();
+                    let all = job.shells_mut().all(|s| s.base.as_deref() == Some(base));
+                    (!all).then_some(id)
+                })
+                .collect()
+        };
+
+        let mut config = CiboxConfig::default();
+        config.rust_test.versions = Some(vec!["stable".to_string(), "nightly".to_string()]);
+        assert_eq!(
+            without(&config, DevShell::ShellNix.expr()),
+            [
+                "rust-fmt",
+                "rust-audit",
+                "python-lint",
+                "python-fmt",
+                "zig-fmt",
+                "cmake-fmt",
+                "gitleaks",
+                "shellcheck",
+                "blockwatch",
+            ]
+        );
+
+        // A configured shell replaces the detected one, and goes everywhere
+        config.nix.shell = Some("mkShell { }".to_string());
+        assert!(without(&config, "mkShell { }").is_empty());
+    }
+
+    #[test]
     fn test_without_a_nix_section_jobs_run_in_the_cibox_image() {
         for job in all_jobs(&ProjectFacts::default(), &CiboxConfig::default()) {
             if job.uses_shell() {
@@ -551,11 +600,16 @@ mod tests {
         fs::write(dir.path().join("bun.lock"), "").unwrap();
         let bun = crate::detection::gather_facts(dir.path());
 
+        // A shell of the project's own, with a variable the jobs set as well
+        let mut based = config.clone();
+        based.nix.shell = Some("mkShellNoCC { env.LD_LIBRARY_PATH = \"/x\"; }".to_string());
+
         let mut expressions: Vec<String> = Vec::new();
         for facts in [ProjectFacts::default(), pnpm, bun] {
             for mut job in all_jobs(&facts, &config)
                 .into_iter()
                 .chain(all_jobs(&facts, &CiboxConfig::default()))
+                .chain(all_jobs(&facts, &based))
             {
                 for shell in job.shells_mut() {
                     let expr = shell.expr();

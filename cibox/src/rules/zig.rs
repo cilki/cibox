@@ -98,6 +98,7 @@ impl Rule for ZigFmt {
 
     fn jobs(&self, facts: &ProjectFacts) -> Vec<Job> {
         vec![Job::new(self.id(), self.name(), Stage::Lint)
+            .source_only()
             .with_shell(shell(facts))
             .with_timeout(10)
             .with_steps(vec![

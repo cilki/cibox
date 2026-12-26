@@ -46,6 +46,7 @@ impl Rule for Blockwatch {
 
     fn jobs(&self, _facts: &ProjectFacts) -> Vec<Job> {
         vec![Job::new(self.id(), self.name(), Stage::Lint)
+            .source_only()
             .with_shell(Shell::new(&["blockwatch"]))
             .with_timeout(10)
             .with_diff_base()
