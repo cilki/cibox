@@ -632,7 +632,9 @@ fn validate_docker_stages(field: &str, stages: &BTreeMap<String, String>) -> Res
             );
         }
         validate_image_name(&format!("{field}.images[{stage:?}]"), image)?;
-        if let Some(other) = seen.insert(image, stage) {
+        // `a/b` and `docker.io/a/b` are one Docker Hub repository
+        let pushed_as = image.strip_prefix("docker.io/").unwrap_or(image);
+        if let Some(other) = seen.insert(pushed_as, stage) {
             anyhow::bail!(
                 "{field}.images builds {image:?} from both {other:?} and \
                  {stage:?}. Each stage needs an image name of its own."
@@ -881,6 +883,8 @@ mod tests {
             (r#"{"": "a/b"}"#, "not a Dockerfile stage name"),
             (r#"{"x": "a/b; id"}"#, "not a valid docker image reference"),
             (r#"{"x": "a/b", "y": "a/b"}"#, "from both"),
+            // One Docker Hub repository, spelled two ways
+            (r#"{"x": "a/b", "y": "docker.io/a/b"}"#, "from both"),
             (r#"{"x": "ghcr.io/a/b", "y": "a/c"}"#, "same registry"),
             ("{}", "nothing to build"),
         ] {
