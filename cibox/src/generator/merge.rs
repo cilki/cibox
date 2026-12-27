@@ -42,80 +42,6 @@ pub enum MergeOutcome {
     Merged { content: String, counts: Counts },
 }
 
-/// Whether a merge has edited the syntax tree, and the only way it edits it.
-///
-/// Rendering the syntax tree back to text costs about as much as parsing it
-/// did, and the tree is only ever a lossless parse of some text the merge
-/// already holds — the original, or the text phase's output. So a merge that
-/// never edited the tree finishes from that text instead of rendering, which
-/// is the common case twice over: an up-to-date pipeline has nothing done to
-/// it at all, and a stale one usually has every stale job rewritten in the
-/// text, where the blank lines and comments around it survive.
-///
-/// Every tree edit goes through here rather than straight at the node, so
-/// that "nothing was edited" cannot be a stale answer: a merge that grows a
-/// new edit has no way to make it without saying so.
-#[derive(Debug, Default, Clone, Copy)]
-struct Changes(bool);
-
-impl Changes {
-    fn set(&mut self, map: &Mapping, key: impl AsYaml, value: impl AsYaml) {
-        map.set(key, value);
-        self.0 = true;
-    }
-
-    fn insert_before(
-        &mut self,
-        map: &Mapping,
-        before_key: impl AsYaml,
-        key: impl AsYaml,
-        value: impl AsYaml,
-    ) {
-        map.insert_before(before_key, key, value);
-        self.0 = true;
-    }
-
-    fn insert_after(
-        &mut self,
-        map: &Mapping,
-        after_key: impl AsYaml,
-        key: impl AsYaml,
-        value: impl AsYaml,
-    ) {
-        map.insert_after(after_key, key, value);
-        self.0 = true;
-    }
-
-    fn insert_item(&mut self, seq: &yaml_edit::Sequence, index: usize, value: impl AsYaml) {
-        seq.insert(index, value);
-        self.0 = true;
-    }
-
-    fn remove_item(&mut self, seq: &yaml_edit::Sequence, index: usize) {
-        if seq.remove(index).is_some() {
-            self.0 = true;
-        }
-    }
-
-    /// Removing a key the mapping doesn't have changes nothing, and must not
-    /// count as an edit
-    fn remove(&mut self, map: &Mapping, key: impl AsYaml) {
-        if map.remove(key).is_some() {
-            self.0 = true;
-        }
-    }
-
-    /// The text to finish the merge with: the rendered tree when the tree
-    /// was edited, otherwise `text` — the text that tree is the parse of.
-    fn render(self, tree: &YamlFile, text: &str) -> String {
-        if self.0 {
-            tree.to_string()
-        } else {
-            text.to_string()
-        }
-    }
-}
-
 /// How many jobs the merge did each thing to, for the command's summary line
 #[derive(Debug, Default)]
 pub struct Counts {
@@ -204,7 +130,7 @@ fn merge_lf(
 ///
 /// Parsing YAML twice over is the bulk of a merge's work, so a parse is made
 /// once per text and shared by every phase that reads it (see
-/// [`Parse::after_edits`]).
+/// [`TextPhase::finish`]).
 struct Parse {
     tree: YamlFile,
     value: Value,
@@ -241,8 +167,9 @@ impl Parse {
         // The value tree is the one that travels, because a `YamlFile` holds
         // rowan's mutable red tree and is not `Send`.
         if text.len() < PARALLEL_PARSE_FROM {
-            let value = serde_yaml::from_str(text);
-            return Self::finish(value, YamlFile::from_str(text), path, alongside);
+            let parse = Self::check(serde_yaml::from_str(text), YamlFile::from_str(text), path)?;
+            let extra = alongside(&parse.tree);
+            return Ok((parse, extra));
         }
         std::thread::scope(|scope| {
             let value = scope.spawn(|| serde_yaml::from_str(text));
@@ -259,18 +186,6 @@ impl Parse {
                 extra.expect("the tree parsed, or `check` would have failed"),
             ))
         })
-    }
-
-    /// [`Self::check`] with `alongside` run on the tree it accepted
-    fn finish<T>(
-        value: std::result::Result<Value, serde_yaml::Error>,
-        tree: std::result::Result<YamlFile, yaml_edit::YamlError>,
-        path: &Path,
-        alongside: impl FnOnce(&YamlFile) -> T,
-    ) -> Result<(Self, T)> {
-        let parse = Self::check(value, tree, path)?;
-        let extra = alongside(&parse.tree);
-        Ok((parse, extra))
     }
 
     /// Report whichever parse rejected the text, preferring serde_yaml's
@@ -294,23 +209,6 @@ impl Parse {
             )
         })?;
         Ok(Self { tree, value })
-    }
-
-    /// The parse the tree phase has to work on once the text phase has run:
-    /// `None` to keep using the parse of the original text, which came
-    /// through untouched, or a fresh parse of the rewritten text.
-    ///
-    /// Only asked for when the tree phase has work (see [`JobOps`]); a
-    /// reparse costs as much as the original parse did, and rendering its
-    /// tree back costs about as much again.
-    fn after_edits(edited: Option<&str>, path: &Path) -> Result<Option<Self>> {
-        edited
-            .map(|text| {
-                // Failing here is cibox's fault, not the file's: everything
-                // the text phase wrote is canonical output it rendered itself
-                Parse::of(text, path).context("the text phase's own output reparses")
-            })
-            .transpose()
     }
 
     /// The document's top-level mapping, as plain values
@@ -519,8 +417,8 @@ struct JobsPlan<'a> {
 }
 
 /// The work on the job region the text phase left for the tree: the stale
-/// managed jobs whose body the text can't address, the managed jobs that are
-/// no longer generated, and the missing ones the text had nowhere to append.
+/// managed jobs whose body the text can't address, and the managed jobs that
+/// are no longer generated.
 ///
 /// It is decided by the text phase, against the parse of the original text,
 /// rather than read off a parse of that phase's output — the two agree,
@@ -534,44 +432,39 @@ struct JobOps {
     conform: Vec<String>,
     /// Managed jobs no rule generates any more
     remove: Vec<String>,
-    /// Managed jobs to splice in
-    add: Vec<String>,
 }
 
 impl JobOps {
     fn is_empty(&self) -> bool {
-        self.conform.is_empty() && self.remove.is_empty() && self.add.is_empty()
+        self.conform.is_empty() && self.remove.is_empty()
     }
+}
+
+/// The error for a job region that has to change and has no lines of its own
+/// to change: a flow-style mapping, an alias, or a `jobs: null`
+fn uneditable(path: &Path) -> anyhow::Error {
+    anyhow!(
+        "{} doesn't keep its jobs in block-style YAML, so cibox cannot edit them in place; \
+         use --force to overwrite it",
+        path.display()
+    )
 }
 
 /// Carry out [`JobOps`] on the lossless syntax tree of the text phase's
 /// output. The caller may keep editing the tree before rendering it.
-///
-/// Its tree edits go through `changes`, so a merge that only ever edited the
-/// text can skip rendering the tree (see [`Changes`]).
-fn apply_job_ops(
-    region: &JobsRegion,
-    ops: &JobOps,
-    plan: &JobsPlan,
-    changes: &mut Changes,
-) -> Result<()> {
-    let Some(jobs) = &region.node else {
-        return Ok(());
+fn apply_job_ops(region: &JobsRegion, ops: &JobOps, plan: &JobsPlan) -> Result<()> {
+    let jobs = match &region.node {
+        Some(jobs) if !jobs.is_flow_style() => jobs,
+        None if ops.is_empty() => return Ok(()),
+        _ => return Err(uneditable(plan.path)),
     };
-    if jobs.is_flow_style() {
-        bail!(
-            "{} keeps its jobs in flow-style YAML, which cibox cannot edit in place; \
-             use --force to overwrite it",
-            plan.path.display()
-        );
-    }
-    for id in ops.conform.iter().chain(&ops.add) {
+    for id in &ops.conform {
         let canonical = get(plan.canonical, id).context("canonical output for a planned job")?;
         let (_doc, node) = fragment(id, canonical)?;
-        changes.set(jobs, id.as_str(), node);
+        jobs.set(id.as_str(), node);
     }
     for id in &ops.remove {
-        changes.remove(jobs, id.as_str());
+        jobs.remove(id.as_str());
     }
     Ok(())
 }
@@ -723,7 +616,7 @@ fn conform_jobs(
 
 /// Apply the text phase's replacements. `None` when there were none, which
 /// is what tells the tree phase its parse of the original text is still good
-/// (see [`Parse::after_edits`]).
+/// (see [`TextPhase::finish`]).
 fn apply_edits(text: &str, mut edits: Vec<Edit>) -> Option<String> {
     if edits.is_empty() {
         return None;
@@ -775,8 +668,8 @@ fn indent_by(text: &str, indent: usize) -> String {
 /// last line the job region holds — the last job's body, or the comments
 /// below it — at the column the region's keys already use. Without a live
 /// mapping to measure (every job commented out, or `jobs:` left empty) it is
-/// the line below `jobs:`, at the canonical column. `None` leaves the adding
-/// to the tree phase, which rejects flow-style job mappings outright.
+/// the line below `jobs:`, at the canonical column. `None` when the region
+/// has no lines to append to (see [`uneditable`]).
 fn jobs_append_at(text: &str, jobs: Option<&Mapping>) -> Option<(usize, usize)> {
     let Some(jobs) = jobs else {
         return jobs_line_end(text).map(|at| (at, 2));
@@ -796,8 +689,7 @@ fn jobs_append_at(text: &str, jobs: Option<&Mapping>) -> Option<(usize, usize)> 
     Some((at, start - text[..start].rfind('\n').map_or(0, |i| i + 1)))
 }
 
-/// Queue the lines of the jobs that have to be re-added, or leave them to
-/// the tree phase when the region has nowhere to append to.
+/// Queue the lines of the jobs that have to be re-added.
 ///
 /// Splicing them into the syntax tree instead would, when the region ends in
 /// a blank line and a comment, pull the comment's indentation out from under
@@ -809,26 +701,19 @@ fn add_jobs(
     plan: &JobsPlan,
     counts: &mut Counts,
     edits: &mut Vec<Edit>,
-    ops: &mut JobOps,
 ) -> Result<()> {
-    let append_at = jobs_append_at(existing, jobs);
+    if plan.adds.is_empty() {
+        return Ok(());
+    }
+    let (offset, indent) =
+        jobs_append_at(existing, jobs).ok_or_else(|| uneditable(plan.path))?;
     let mut rendered = String::new();
     for id in plan.adds {
-        let Some(canonical) = get(plan.canonical, id) else {
-            continue;
-        };
-        match append_at {
-            Some((_, indent)) => {
-                let entry = render_entry(id, canonical)?;
-                rendered.push_str(&indent_by(&entry, indent));
-            }
-            None => ops.add.push(id.clone()),
-        }
-        counts.added += 1;
+        let canonical = get(plan.canonical, id).context("canonical output for a planned job")?;
+        rendered.push_str(&indent_by(&render_entry(id, canonical)?, indent));
     }
-    if let (Some((offset, _)), false) = (append_at, rendered.is_empty()) {
-        edits.push((offset..offset, rendered));
-    }
+    counts.added += plan.adds.len();
+    edits.push((offset..offset, rendered));
     Ok(())
 }
 
@@ -853,14 +738,7 @@ fn text_phase(
     let mut edits = block_edits(blocks, plan.canonical, counts)?;
     let mut ops = JobOps::default();
     conform_jobs(region, existing, plan, counts, &mut edits, &mut ops)?;
-    add_jobs(
-        existing,
-        region.node.as_ref(),
-        plan,
-        counts,
-        &mut edits,
-        &mut ops,
-    )?;
+    add_jobs(existing, region.node.as_ref(), plan, counts, &mut edits)?;
     Ok(TextPhase { edits, ops })
 }
 
@@ -868,7 +746,9 @@ impl TextPhase {
     /// Apply the replacements, then run the tree phase: [`JobOps`] on the
     /// job region `at` names, then the platform's own `edit_root`, which
     /// `root_work` says has anything to do. With no tree work at all, the
-    /// text the text phase produced is the answer already.
+    /// text the text phase produced is the answer already: reparsing it costs
+    /// as much as the original parse did, and rendering the tree back costs
+    /// about as much again.
     fn finish(
         self,
         existing: &str,
@@ -876,24 +756,22 @@ impl TextPhase {
         at: JobsAt,
         plan: &JobsPlan,
         root_work: bool,
-        edit_root: impl FnOnce(&Mapping, &mut Changes) -> Result<()>,
+        edit_root: impl FnOnce(&Mapping) -> Result<()>,
     ) -> Result<String> {
         let edited = apply_edits(existing, self.edits);
-        let text = edited.as_deref().unwrap_or(existing);
         if self.ops.is_empty() && !root_work {
-            return Ok(text.to_string());
+            return Ok(edited.unwrap_or_else(|| existing.to_string()));
         }
-        let reparsed = Parse::after_edits(edited.as_deref(), plan.path)?;
+        // Failing to reparse is cibox's fault, not the file's: everything the
+        // text phase wrote is canonical output it rendered itself
+        let reparsed = edited
+            .map(|text| Parse::of(&text, plan.path))
+            .transpose()
+            .context("the text phase's own output reparses")?;
         let parse = reparsed.as_ref().unwrap_or(parse);
-        let mut changes = Changes::default();
-        apply_job_ops(
-            &at.resolve(parse, plan.path)?,
-            &self.ops,
-            plan,
-            &mut changes,
-        )?;
-        edit_root(&parse.root()?, &mut changes)?;
-        Ok(changes.render(&parse.tree, text))
+        apply_job_ops(&at.resolve(parse, plan.path)?, &self.ops, plan)?;
+        edit_root(&parse.root()?)?;
+        Ok(parse.tree.to_string())
     }
 }
 
@@ -986,10 +864,10 @@ fn merge_github(
         JobsAt::JobsKey,
         &plan,
         !scaffold.is_empty(),
-        |root, changes| {
+        |root| {
             for (key, value) in scaffold {
                 let (_doc, node) = fragment(key, value)?;
-                changes.insert_before(root, "jobs", key, node);
+                root.insert_before("jobs", key, node);
             }
             Ok(())
         },
@@ -1158,19 +1036,21 @@ fn merge_gitlab(
         JobsAt::Root,
         &plan,
         root_work,
-        |root, changes| {
+        |root| {
             if let Some(workflow) = workflow {
                 let (_doc, node) = fragment("workflow", workflow)?;
                 match preamble {
-                    Some(key) => changes.insert_after(root, key, "workflow", node),
-                    None => changes.set(root, "workflow", node),
+                    Some(key) => {
+                        root.insert_after(key, "workflow", node);
+                    }
+                    None => root.set("workflow", node),
                 }
             }
             if !stages_work {
                 return Ok(());
             }
             if stages.is_empty() {
-                changes.remove(root, "stages");
+                root.remove("stages");
             } else if declared.is_some_and(Value::is_sequence) {
                 // In place, not replaced wholesale, so the list keeps the
                 // user's flow or block style, item indentation and comments
@@ -1179,17 +1059,17 @@ fn merge_gitlab(
                     .context("`stages` parsed as a list but has no list node")?;
                 for (at, stage) in existing_stages.iter().enumerate().rev() {
                     if !stages.contains(stage) {
-                        changes.remove_item(&seq, at);
+                        seq.remove(at);
                     }
                 }
                 for (at, stage) in stages.iter().enumerate() {
                     if let (false, Some(name)) = (existing_stages.contains(stage), stage.as_str()) {
-                        changes.insert_item(&seq, at, name);
+                        seq.insert(at, name);
                     }
                 }
             } else {
                 let (_doc, node) = fragment("stages", &Value::Sequence(stages))?;
-                changes.set(root, "stages", node);
+                root.set("stages", node);
             }
             Ok(())
         },
@@ -1461,11 +1341,11 @@ fn merge_circleci(
         JobsAt::JobsKey,
         &plan,
         root_work,
-        |root, changes| {
+        |root| {
             let workflows = root.get_mapping("workflows");
             for name in drop_workflows {
                 if let Some(workflows) = &workflows {
-                    changes.remove(workflows, name);
+                    workflows.remove(name);
                 }
             }
             // Whole-value replacement, because yaml-edit's per-item sequence
@@ -1480,7 +1360,7 @@ fn merge_circleci(
                     (None, None) => (root, "workflows", nest(name, nest("jobs", jobs))),
                 };
                 let (_doc, node) = fragment(key, &value)?;
-                changes.set(parent, key, node);
+                parent.set(key, node);
             }
             Ok(())
         },
@@ -2047,6 +1927,28 @@ jobs:
                 // The same merge as on the LF file, line endings aside
                 assert_eq!(content, crlf(&lf), "{label}");
             }
+        }
+    }
+
+    /// Jobs missing from a `jobs:` cibox can't edit used to be dropped
+    /// without a word, and CircleCI's workflow got the entries of jobs the
+    /// file didn't have
+    #[test]
+    fn test_merge_refuses_jobs_it_has_no_lines_to_add_to() {
+        let facts = full_facts();
+        let resolved = resolve(&facts, &CiboxConfig::default());
+        let filter = no_selection(&resolved);
+        for (platform, existing) in [
+            (Platform::GitHub, "on: push\njobs: null\n"),
+            (Platform::GitHub, "on: push\njobs: ~\n"),
+            (Platform::GitHub, "x: &j\n  mine:\n    runs-on: x\njobs: *j\n"),
+            (Platform::GitHub, "on: push\njobs: {mine: {runs-on: x}}\n"),
+            (Platform::GitLab, "{mine: {script: [x]}}\n"),
+            (Platform::CircleCI, "version: 2.1\njobs: null\n"),
+        ] {
+            let file = planned_file(platform, &resolved, 0);
+            let error = merge_file(platform, &file, &filter, existing).unwrap_err();
+            assert!(error.to_string().contains("--force"), "{existing}: {error}");
         }
     }
 
