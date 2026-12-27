@@ -8,8 +8,10 @@
 //! their defaults and appends new ones, and leaves every other byte of the
 //! file as it was.
 
-use super::{parse_config, serialize_config, CiboxConfig};
+use super::{parse_config, ron_options, serialize_config, CiboxConfig};
 use anyhow::Result;
+use ron::value::RawValue;
+use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use std::ops::Range;
 
 /// The text of `original` updated to say what `config` says.
@@ -51,7 +53,7 @@ fn splice(original: &str, config: &CiboxConfig, serialized: &str) -> Option<Stri
         // Before the line the closing paren is on, so the comments between
         // the last field and the paren stay where they are
         let line_start = original[..doc.close].rfind('\n').map_or(0, |i| i + 1);
-        if original[line_start..doc.close].trim().is_empty() && line_start > doc.open {
+        if original[line_start..doc.close].trim().is_empty() {
             edits.push((line_start..line_start, added));
         } else {
             edits.push((doc.close..doc.close, format!("\n{added}")));
@@ -93,8 +95,6 @@ fn deletion(text: &str, field: &Field) -> Range<usize> {
 
 /// The top-level fields of a cibox.ron document, by byte offset
 struct Document {
-    /// Offset of the opening paren
-    open: usize,
     /// Offset of the closing paren
     close: usize,
     fields: Vec<Field>,
@@ -124,188 +124,59 @@ impl Field {
     }
 }
 
-/// Find the top-level fields of a RON struct document: an optional
-/// `#![enable(..)]` header and struct name, then `(name: value, ...)`.
-/// `None` for anything else.
+/// Find the top-level fields of a document [`parse_config`] can read. ron
+/// does the parsing and hands back slices of `text`, whose addresses say
+/// where in it they are.
 fn scan(text: &str) -> Option<Document> {
-    let b = text.as_bytes();
-    let mut i = skip_trivia(b, 0)?;
-    while b.get(i) == Some(&b'#') {
-        i = skip_trivia(b, i + 1)?;
-        if b.get(i) == Some(&b'!') {
-            i = skip_trivia(b, i + 1)?;
-        }
-        if b.get(i) != Some(&b'[') {
-            return None;
-        }
-        i = skip_trivia(b, skip_group(b, i)?)?;
-    }
-    if b.get(i).is_some_and(|c| is_ident(*c)) {
-        i = skip_trivia(b, token_end(b, i)?)?;
-    }
-    if b.get(i) != Some(&b'(') {
-        return None;
-    }
-    let open = i;
-    let mut fields = Vec::new();
-    i += 1;
-    loop {
-        i = skip_trivia(b, i)?;
-        match b.get(i)? {
-            b')' => break,
-            c if is_ident(*c) => {}
-            _ => return None,
-        }
-        let start = i;
-        let name_end = token_end(b, i)?;
-        i = skip_trivia(b, name_end)?;
-        if b.get(i) != Some(&b':') {
-            return None;
-        }
-        let (end, next) = skip_value(b, skip_trivia(b, i + 1)?)?;
-        let comma = b.get(next) == Some(&b',');
-        let after = if comma { next + 1 } else { end };
-        fields.push(Field {
-            name: text[start..name_end].to_string(),
-            start,
+    let range = |part: &str| {
+        let start = part.as_ptr() as usize - text.as_ptr() as usize;
+        start..start + part.len()
+    };
+    let document: &RawValue = ron_options().from_str(text).ok()?;
+    let RawFields(fields) = ron_options().from_str(text).ok()?;
+    let fields = fields.into_iter().map(|(name, value)| {
+        let end = range(value.trim().get_ron()).end;
+        // The untrimmed value runs on over the comments in front of the comma
+        let next = range(value.get_ron()).end;
+        let rest = text[next..].trim_start();
+        let comma = rest.starts_with(',');
+        Field {
+            name: name.to_string(),
+            start: range(name).start,
             end,
-            after,
+            after: if comma { range(rest).start + 1 } else { end },
             comma,
-        });
-        i = after;
-    }
+        }
+    });
     Some(Document {
-        open,
-        close: i,
-        fields,
+        close: range(document.trim().get_ron()).end - 1,
+        fields: fields.collect(),
     })
 }
 
-/// Skip one value starting at `i`, up to the `,` or `)` that ends it at
-/// this depth. Returns the offset past its last token and the offset of the
-/// token after it.
-fn skip_value(b: &[u8], mut i: usize) -> Option<(usize, usize)> {
-    let mut depth = 0usize;
-    let mut end = None;
-    loop {
-        let c = *b.get(i)?;
-        if depth == 0 && matches!(c, b',' | b')') {
-            return Some((end?, i));
-        }
-        match c {
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => depth = depth.checked_sub(1)?,
-            _ => {}
-        }
-        let token = token_end(b, i)?;
-        end = Some(token);
-        i = skip_trivia(b, token)?;
-    }
-}
+/// The fields of a RON struct with their values unparsed, both borrowed from
+/// the document
+struct RawFields<'a>(Vec<(&'a str, &'a RawValue)>);
 
-/// Offset just past the bracketed group starting at `i`
-fn skip_group(b: &[u8], mut i: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    loop {
-        match *b.get(i)? {
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => depth = depth.checked_sub(1)?,
-            _ => {}
-        }
-        i = token_end(b, i)?;
-        if depth == 0 {
-            return Some(i);
-        }
-        i = skip_trivia(b, i)?;
-    }
-}
+impl<'de> Deserialize<'de> for RawFields<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Fields;
+        impl<'de> Visitor<'de> for Fields {
+            type Value = RawFields<'de>;
 
-/// Offset just past the token starting at `i`
-fn token_end(b: &[u8], i: usize) -> Option<usize> {
-    let c = *b.get(i)?;
-    // Raw strings: r"..", r#".."#, br#".."#
-    let raw = match c {
-        b'r' => Some(i + 1),
-        b'b' if b.get(i + 1) == Some(&b'r') => Some(i + 2),
-        _ => None,
-    };
-    if let Some(mut j) = raw {
-        let hashes = b[j..].iter().take_while(|c| **c == b'#').count();
-        j += hashes;
-        if b.get(j) == Some(&b'"') {
-            let closing: Vec<u8> = std::iter::once(b'"')
-                .chain(std::iter::repeat_n(b'#', hashes))
-                .collect();
-            let len = b[j + 1..]
-                .windows(closing.len())
-                .position(|w| w == closing)?;
-            return Some(j + 1 + len + closing.len());
-        }
-    }
-    let quoted = match c {
-        b'"' | b'\'' => Some(i),
-        b'b' if matches!(b.get(i + 1), Some(b'"' | b'\'')) => Some(i + 1),
-        _ => None,
-    };
-    if let Some(q) = quoted {
-        let quote = b[q];
-        let mut j = q + 1;
-        loop {
-            match *b.get(j)? {
-                b'\\' => j += 2,
-                c if c == quote => return Some(j + 1),
-                _ => j += 1,
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a cibox.ron document")
             }
-        }
-    }
-    if is_ident(c) {
-        return Some(
-            i + b[i..]
-                .iter()
-                .take_while(|c| is_ident(**c) || matches!(c, b'.' | b'+' | b'-'))
-                .count(),
-        );
-    }
-    Some(i + 1)
-}
 
-fn is_ident(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || c == b'_'
-}
-
-/// Skip whitespace and comments (`//` lines, nested `/* */` blocks).
-/// `None` for an unterminated block comment.
-fn skip_trivia(b: &[u8], mut i: usize) -> Option<usize> {
-    loop {
-        match (b.get(i), b.get(i + 1)) {
-            (Some(c), _) if c.is_ascii_whitespace() => i += 1,
-            (Some(b'/'), Some(b'/')) => {
-                i += b[i..]
-                    .iter()
-                    .position(|c| *c == b'\n')
-                    .unwrap_or(b.len() - i);
-            }
-            (Some(b'/'), Some(b'*')) => {
-                let mut depth = 0usize;
-                loop {
-                    match (b.get(i)?, b.get(i + 1)) {
-                        (b'/', Some(b'*')) => {
-                            depth += 1;
-                            i += 2;
-                        }
-                        (b'*', Some(b'/')) => {
-                            depth -= 1;
-                            i += 2;
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                        _ => i += 1,
-                    }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut fields = Vec::new();
+                while let Some(field) = map.next_entry()? {
+                    fields.push(field);
                 }
+                Ok(RawFields(fields))
             }
-            _ => return Some(i),
         }
+        deserializer.deserialize_struct("CiboxConfig", &[], Fields)
     }
 }
 
