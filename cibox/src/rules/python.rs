@@ -278,6 +278,28 @@ fn install_steps(facts: &ProjectFacts) -> Vec<Step> {
     steps
 }
 
+/// How the test job starts pytest.
+///
+/// `pytest` puts only the directory of a test file on `sys.path`, so in a
+/// project the job doesn't install, `tests/test_app.py` can't import the
+/// `app.py` beside `tests/`. `python -m pytest` adds the root of the checkout.
+///
+/// After `pip install .` the root has to stay off the path: the package in the
+/// checkout would hide the installed one, which alone has the compiled
+/// extensions. Poetry installs the project in place, or not at all under
+/// `package-mode = false`, so there the root is right either way.
+fn pytest_command(facts: &ProjectFacts) -> &'static str {
+    let pip_installs_project = facts
+        .python
+        .as_ref()
+        .is_some_and(|py| py.installable && py.poetry_test_group.is_none());
+    if pip_installs_project {
+        "pytest"
+    } else {
+        "python -m pytest"
+    }
+}
+
 /// Run the test suite with pytest
 #[derive(Default)]
 pub struct PythonTest {
@@ -308,7 +330,7 @@ impl Rule for PythonTest {
         let mut steps = vec![Step::checkout()];
         steps.extend(install_steps(facts));
         steps.push(Step::run("Install pytest", "pip install pytest"));
-        steps.push(Step::run("Run tests", "pytest"));
+        steps.push(Step::run("Run tests", pytest_command(facts)));
         let job = Job::new(self.id(), self.name(), Stage::Test)
             .with_shell(shell(package(facts)))
             .with_timeout(30)
@@ -522,6 +544,33 @@ mod tests {
         assert_eq!(install_commands(&facts), [PROJECT]);
     }
 
+    /// Without the project installed, `tests/test_app.py` can import `app.py`
+    /// from the root of the checkout only if the root is on `sys.path`. With
+    /// it installed, the checkout must not hide the installed package.
+    #[test]
+    fn test_pytest_sees_the_checkout_unless_the_project_is_installed() {
+        let app = "[project]\nname = \"app\"\nversion = \"0.1.0\"\n";
+        let poetry = "[tool.poetry]\npackage-mode = false\n\
+                      [tool.poetry.group.dev.dependencies]\npytest = \"*\"\n";
+        let packaged_poetry = format!("{PACKAGE}[tool.poetry.group.dev.dependencies]\n");
+        for (file, contents, expected) in [
+            ("requirements.txt", "flask\n", "python -m pytest"),
+            ("pyproject.toml", app, "python -m pytest"),
+            ("pyproject.toml", poetry, "python -m pytest"),
+            ("pyproject.toml", &packaged_poetry, "python -m pytest"),
+            ("pyproject.toml", PACKAGE, "pytest"),
+            ("setup.py", "from setuptools import setup\nsetup()\n", "pytest"),
+        ] {
+            let facts = facts_with(&[(file, contents)]);
+            let jobs = PythonTest::default().jobs(&facts);
+            assert_eq!(
+                jobs[0].steps.last(),
+                Some(&Step::run("Run tests", expected)),
+                "{file}: {contents}"
+            );
+        }
+    }
+
     /// `pip install -r requirements.txt` against a project that has no
     /// requirements file fails the job on its first step
     #[test]
@@ -646,7 +695,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(commands, ["pip install pytest", "pytest"]);
+        assert_eq!(commands, ["pip install pytest", "python -m pytest"]);
     }
 
     fn package_for(requires_python: &str) -> &'static str {
