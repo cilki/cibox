@@ -86,6 +86,26 @@ CIBOX_ENV_FILE=$work/project/env.sh \
 check "a project shell.nix composes with the job's packages" "Hello, world! jq 1 a b" \
     "$(BASH_ENV=$work/project/env.sh step 'echo "$(hello) $(basename "$(command -v jq)") $FROM_PROJECT $GREETING"')"
 
+# venvShellHook and its like install a shell hook of their own only while
+# shellHook is empty, so the job's hook must not get in its way
+cat > shell.nix << 'EOF'
+with import <nixpkgs> { };
+mkShell {
+  packages = [
+    (makeSetupHook { name = "brings-a-hook"; } (writeScript "hook.sh" ''
+      if [ -z "''${shellHook-}" ]; then shellHook="export ORDER=package"; fi
+    ''))
+  ];
+}
+EOF
+# shellcheck disable=SC2016
+CIBOX_ENV_FILE=$work/setup-hook/env.sh \
+    CIBOX_SHELL='(import ./shell.nix).overrideAttrs (old: { ciboxHook = "ORDER=\"$ORDER job\""; postHook = old.postHook or "" + "\nshellHook+=\"\n$ciboxHook\""; })' \
+    cibox-env 2> /dev/null
+# shellcheck disable=SC2016
+check "the job's hook runs after one a package installs" "package job" \
+    "$(BASH_ENV=$work/setup-hook/env.sh step 'echo "$ORDER"')"
+
 # A shell that doesn't evaluate fails the step and leaves no file behind
 status=0
 CIBOX_ENV_FILE=$work/broken/env.sh CIBOX_SHELL='mkShell { packages = [ no-such-package ]; }' \

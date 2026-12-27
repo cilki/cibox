@@ -370,7 +370,9 @@ The job's shell is the project's with `overrideAttrs` applied:
 ```
 
 - The project's packages, variables and shell hook all apply. The job's hook
-  runs after the project's.
+  runs after the project's. It is added through `postHook`, not as a
+  `shellHook` attribute, which would turn off the hook that a package like
+  `venvShellHook` installs when the shell has none.
 - The job's tools come first on PATH, so a `cargo` or `python` in the project's
   shell doesn't replace the one the job was generated for (stable, the MSRV,
   a leg of `versions`).

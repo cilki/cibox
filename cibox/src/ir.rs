@@ -168,6 +168,11 @@ impl Shell {
     /// The variables `base` may well set too are exported by the hook. As
     /// attributes they would replace its value, or fail the evaluation when
     /// `base` has them in `env`.
+    ///
+    /// The job's hook is appended to `shellHook` by `postHook`, the last thing
+    /// stdenv's setup runs. Packages like `venvShellHook` bring a shell hook
+    /// of their own, but only install it when `shellHook` is still empty as
+    /// they are set up, so setting the attribute here would turn them off.
     fn extend(&self, base: &str) -> String {
         let mut attrs = Vec::new();
         if !self.packages.is_empty() {
@@ -195,7 +200,7 @@ impl Shell {
         hook.extend(self.hook.as_deref().map(nix_string));
         if !hook.is_empty() {
             attrs.push(format!(
-                r#"shellHook = old.shellHook or "" + "\n" + {};"#,
+                r#"ciboxHook = {}; postHook = old.postHook or "" + "\nshellHook+=\"\n$ciboxHook\"";"#,
                 hook.join(" + ")
             ));
         }
@@ -524,8 +529,8 @@ mod tests {
             shell.expr(),
             "(import ./shell.nix { }).overrideAttrs (old: { \
              nativeBuildInputs = [ python313 ] ++ old.nativeBuildInputs or [ ]; \
-             RUSTUP_TOOLCHAIN = \"1.85\"; shellHook = old.shellHook or \"\" + \"\\n\" + \
-             \"echo \\\"\\${HOME}\\\\n\\\"\"; })"
+             RUSTUP_TOOLCHAIN = \"1.85\"; ciboxHook = \"echo \\\"\\${HOME}\\\\n\\\"\"; \
+             postHook = old.postHook or \"\" + \"\\nshellHook+=\\\"\\n$ciboxHook\\\"\"; })"
         );
     }
 

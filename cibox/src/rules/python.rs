@@ -22,8 +22,12 @@ const DEFAULT_MINOR: u64 = 12;
 /// own shell, pip would take pytest for installed and leave the job with one
 /// that can't see the virtualenv, or that was built for another Python. So
 /// the entries in the nix store go, and the project's own (`src`, say) stay.
+///
+/// The project's hook may have activated a virtualenv already, whose `python`
+/// is then the first on PATH and whichever version the project made it with.
+/// The job's own is the first one in the nix store.
 const VENV_HOOK: &str = "[ -z \"${PYTHONPATH:-}\" ] || export PYTHONPATH=\"$(printf %s \"$PYTHONPATH\" | tr : '\\n' | sed '/^\\/nix\\/store\\//d' | paste -sd :)\"; \
-                         [ -d \"$HOME/.cibox-venv\" ] || python -m venv \"$HOME/.cibox-venv\"; \
+                         [ -d \"$HOME/.cibox-venv\" ] || \"$(type -aP python | grep -m 1 ^/nix/store/)\" -m venv \"$HOME/.cibox-venv\"; \
                          . \"$HOME/.cibox-venv/bin/activate\"";
 
 /// The dev shell of a job that installs with pip, on the interpreter
@@ -830,28 +834,51 @@ mod tests {
         }
     }
 
-    /// Runs the hook itself, with a `python` that creates an empty virtualenv
+    /// Runs the hook in a scratch home, whose `store` directory stands in for
+    /// the nix store and has the job's `python`. It creates a virtualenv that
+    /// says which `python` made it. Prints that and `PYTHONPATH`.
+    fn run_venv_hook(setup: &str, pythonpath: Option<&str>) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        for bin in ["store/bin", ".venv/bin"] {
+            let python = home.path().join(bin).join("python");
+            fs::create_dir_all(python.parent().unwrap()).unwrap();
+            let made = format!("mkdir -p \"$3/bin\"; echo MADE_BY={bin} > \"$3/bin/activate\"");
+            fs::write(&python, format!("#!/bin/sh\n{made}\n")).unwrap();
+            fs::set_permissions(&python, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let store = format!("^{}/store/", home.path().display());
+        let hook = VENV_HOOK.replace("^/nix/store/", &store);
+        let script = format!(
+            "PATH=\"$HOME/store/bin:$PATH\"\n{setup}\n{hook}\necho \"$MADE_BY ${{PYTHONPATH-unset}}\""
+        );
+        let mut bash = std::process::Command::new("bash");
+        bash.env("HOME", home.path()).env_remove("BASH_ENV").env_remove("PYTHONPATH");
+        if let Some(value) = pythonpath {
+            bash.env("PYTHONPATH", value);
+        }
+        let output = bash.args(["-euo", "pipefail", "-c", &script]).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap().trim_end_matches('\n').to_string()
+    }
+
     #[test]
     fn test_venv_hook_drops_the_dev_shells_python_packages() {
-        let home = tempfile::tempdir().unwrap();
-        let run = |pythonpath: Option<&str>| {
-            let mut bash = std::process::Command::new("bash");
-            bash.env("HOME", home.path()).env_remove("BASH_ENV").env_remove("PYTHONPATH");
-            if let Some(value) = pythonpath {
-                bash.env("PYTHONPATH", value);
-            }
-            let script = format!(
-                "python() {{ mkdir -p \"$3/bin\" && echo 'ACTIVE=yes' > \"$3/bin/activate\"; }}\n\
-                 {VENV_HOOK}\necho \"$ACTIVE ${{PYTHONPATH-unset}}\""
-            );
-            let output = bash.args(["-euo", "pipefail", "-c", &script]).output().unwrap();
-            assert!(output.status.success(), "{output:?}");
-            String::from_utf8(output.stdout).unwrap().trim_end_matches('\n').to_string()
-        };
         const PYTEST: &str = "/nix/store/x-pytest/lib/python3.14/site-packages";
-        assert_eq!(run(None), "yes unset");
-        assert_eq!(run(Some(PYTEST)), "yes ");
-        assert_eq!(run(Some(&format!("src:{PYTEST}:/a b/lib:{PYTEST}"))), "yes src:/a b/lib");
+        let run = |pythonpath| run_venv_hook("", pythonpath);
+        assert_eq!(run(None), "store/bin unset");
+        assert_eq!(run(Some(PYTEST)), "store/bin ");
+        assert_eq!(
+            run(Some(&format!("src:{PYTEST}:/a b/lib:{PYTEST}"))),
+            "store/bin src:/a b/lib"
+        );
+    }
+
+    /// A project's hook that activates a virtualenv puts its `python` first
+    /// on PATH, which may be another version than the job is for
+    #[test]
+    fn test_venv_hook_uses_the_jobs_python_over_an_active_virtualenv() {
+        assert_eq!(run_venv_hook("PATH=\"$HOME/.venv/bin:$PATH\"", None), "store/bin unset");
     }
 
     /// ruff is one program from nixpkgs: its jobs install nothing, so they
