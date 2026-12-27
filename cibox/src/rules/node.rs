@@ -49,15 +49,19 @@ fn shell(n: &NodeFacts, package: &str) -> Shell {
 /// `engines.node` excludes the running Node (npm only warns, unless
 /// `engine-strict` is set), so a fixed default fails every job's install step
 /// for a project that needs a newer line (`"engines": {"node": ">=24"}`) or
-/// names one exactly (`26.x`). The default stands whenever the project
-/// allows it; otherwise [`nearest_package`] picks among the majors it does
-/// allow.
+/// names one exactly (`26.x`).
+///
+/// The major aimed for is the one `.nvmrc` or `.node-version` pins, else the
+/// default. It stands whenever the project allows it; otherwise
+/// [`nearest_package`] picks among the majors it does allow. A pin outside
+/// the listed majors gets the nearest one listed.
 fn package(n: &NodeFacts) -> &'static str {
     if n.package_manager == NodePackageManager::Bun {
         return BUN_PACKAGE;
     }
     let range = n.engines_node.as_deref();
-    nearest_package(&PACKAGES, DEFAULT_MAJOR, |major| {
+    let target = n.pinned_major.unwrap_or(DEFAULT_MAJOR);
+    nearest_package(&PACKAGES, target, |major| {
         range.is_none_or(|range| allows(range, major) == Some(true))
     })
 }
@@ -706,6 +710,27 @@ mod tests {
             assert_eq!(package_for(range), "nodejs_22", "{range:?}");
         }
         assert_eq!(default_package(&ProjectFacts::default()), "nodejs_22");
+    }
+
+    /// A project written on Node 24 may use what 22 doesn't have, and
+    /// `.nvmrc` is often the only place that says so
+    #[test]
+    fn test_package_follows_the_pinned_version() {
+        let package_for = |engines: &str, pin: &str| {
+            let manifest = serde_json::json!({"engines": {"node": engines}}).to_string();
+            default_package(&facts_with(&[("package.json", &manifest), (".nvmrc", pin)]))
+        };
+        assert_eq!(package_for("*", "v24.1.0\n"), "nodejs_24");
+        assert_eq!(package_for(">=20", "26"), "nodejs_26");
+        // Not listed: the nearest that is
+        assert_eq!(package_for("*", "18"), "nodejs_22");
+        assert_eq!(package_for("*", "25"), "nodejs_26");
+        // `engines` is a bound, the pin isn't
+        assert_eq!(package_for("^22", "24"), "nodejs_22");
+        assert_eq!(package_for(">=24", "22"), "nodejs_24");
+        // bun projects don't run on node
+        let bun = facts_with(&[("package.json", "{}"), ("bun.lock", ""), (".nvmrc", "24")]);
+        assert_eq!(default_package(&bun), BUN_PACKAGE);
     }
 
     /// Every node job runs on the admitted package, and bun keeps its own

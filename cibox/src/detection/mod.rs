@@ -128,6 +128,17 @@ pub fn gather_facts(path: &Path) -> ProjectFacts {
     }
 }
 
+/// The version in a version manager's file (`.python-version`, `.nvmrc`): its
+/// first line that isn't blank, without `#` comments
+fn pinned_version(file: &Path) -> Option<String> {
+    std::fs::read_to_string(file)
+        .ok()?
+        .lines()
+        .map(|line| line.split('#').next().unwrap_or_default().trim())
+        .find(|line| !line.is_empty())
+        .map(str::to_string)
+}
+
 /// Platforms that already have CI configuration in the repository
 fn existing_ci(path: &Path) -> Vec<Platform> {
     let present = |p: Platform| -> bool {

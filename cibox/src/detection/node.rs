@@ -45,6 +45,10 @@ pub struct NodeFacts {
     /// project declares it runs on. pnpm and Yarn Classic refuse to install a
     /// project whose own `engines` excludes the running Node.
     pub engines_node: Option<String>,
+    /// The Node major `.nvmrc` or `.node-version` pins (`24` for `v24.1.0`):
+    /// the one the project is developed on, as nvm, fnm and the like read it.
+    /// Unlike `engines.node` it is a preference, not a bound.
+    pub pinned_major: Option<u64>,
     /// The pnpm major to install the project with, when its lockfile needs
     /// one older than the newest and package.json doesn't name a version
     pub pnpm_major: Option<u32>,
@@ -81,9 +85,29 @@ pub(super) fn gather(path: &Path) -> Option<NodeFacts> {
             .and_then(|e| e.get("node"))
             .and_then(|v| v.as_str())
             .map(str::to_string),
+        pinned_major: pinned_major(path),
         pnpm_major: (package_manager == NodePackageManager::Pnpm)
             .then(|| pnpm_major(path, &manifest))
             .flatten(),
+    })
+}
+
+/// The Node major the project at `path` pins, see [`NodeFacts::pinned_major`].
+/// A file that names no fixed release (`lts/*`, `node`, `system`) is ignored.
+fn pinned_major(path: &Path) -> Option<u64> {
+    [".nvmrc", ".node-version"].iter().find_map(|file| {
+        let version = super::pinned_version(&path.join(file))?.to_ascii_lowercase();
+        // The codenames of the LTS lines there is a package for, as far as
+        // they differ from what a project without a pin gets
+        if version == "lts/krypton" {
+            return Some(24);
+        }
+        let version = version.strip_prefix('v').unwrap_or(&version);
+        let parts = version
+            .split('.')
+            .map(|part| part.parse().ok())
+            .collect::<Option<Vec<u64>>>()?;
+        (parts.len() <= 3).then(|| parts[0])
     })
 }
 
@@ -534,5 +558,38 @@ mod tests {
         )
         .unwrap();
         assert_eq!(gather(dir.path()).unwrap().engines_node, None);
+    }
+
+    #[test]
+    fn test_pinned_major() {
+        let pinned = |files: &[(&str, &str)]| {
+            let dir = tempdir().unwrap();
+            fs::write(dir.path().join("package.json"), "{}").unwrap();
+            for (name, contents) in files {
+                fs::write(dir.path().join(name), contents).unwrap();
+            }
+            gather(dir.path()).unwrap().pinned_major
+        };
+        for (contents, major) in [
+            ("24", Some(24)),
+            ("v24.1.0\n", Some(24)),
+            ("24.1\r\n", Some(24)),
+            ("# what production runs\n\n26 # current\n", Some(26)),
+            ("lts/krypton\n", Some(24)),
+            ("lts/Krypton\n", Some(24)),
+            ("lts/*\n", None),
+            ("node\n", None),
+            ("24.x\n", None),
+            ("24.1.0.2\n", None),
+            ("v\n", None),
+            ("", None),
+        ] {
+            assert_eq!(pinned(&[(".nvmrc", contents)]), major, "{contents:?}");
+            assert_eq!(pinned(&[(".node-version", contents)]), major, "{contents:?}");
+        }
+        assert_eq!(pinned(&[]), None);
+        // .nvmrc comes first, unless it names no release
+        assert_eq!(pinned(&[(".nvmrc", "24"), (".node-version", "26")]), Some(24));
+        assert_eq!(pinned(&[(".nvmrc", "lts/*"), (".node-version", "26")]), Some(26));
     }
 }

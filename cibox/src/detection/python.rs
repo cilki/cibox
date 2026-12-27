@@ -188,11 +188,7 @@ fn test_requirements_file(path: &Path) -> Option<String> {
 /// `pypy3.10`, `system`, a virtualenv name, a pre-release — names no
 /// CPython release the jobs could run on and is ignored.
 fn pinned_minor(path: &Path) -> Option<u64> {
-    let contents = fs::read_to_string(path.join(".python-version")).ok()?;
-    let version = contents
-        .lines()
-        .map(|line| line.split('#').next().unwrap_or_default().trim())
-        .find(|line| !line.is_empty())?;
+    let version = super::pinned_version(&path.join(".python-version"))?;
     let mut parts = version.split('.');
     let numeric = |part: Option<&str>| {
         part.filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
