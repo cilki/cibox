@@ -122,12 +122,10 @@ fn merge_lf(
     let split = split_plan(&file.jobs, &region.keys, scan.blocks, filter);
     let current = parse.values()?;
     let canonical = match platform {
-        Platform::GitHub | Platform::Gitea => serde_yaml::to_value(lower_github_gated(
-            &split.kept(),
-            file.kind,
-            tag_gate(file, current),
-            platform,
-        )),
+        Platform::GitHub | Platform::Gitea => serde_yaml::to_value(
+            lower_github_gated(&split.kept(), file.kind, tag_gate(file, current), platform)
+                .with_default_branch(file.default_branch.as_deref()),
+        ),
         Platform::GitLab => serde_yaml::to_value(lower_gitlab(&split.kept())),
         Platform::CircleCI => serde_yaml::to_value(lower_circleci(&split.kept())),
     }?;

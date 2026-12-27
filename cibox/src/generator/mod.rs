@@ -66,6 +66,9 @@ pub struct PlannedFile {
     pub path: PathBuf,
     pub jobs: Vec<Job>,
     pub kind: WorkflowKind,
+    /// The repository's default branch where it is known, for the triggers of
+    /// a GitHub/Gitea workflow. [`pending_updates`] fills it in.
+    pub default_branch: Option<String>,
 }
 
 /// Plan the output files for one platform without rendering them.
@@ -94,11 +97,13 @@ pub fn plan(resolved: &[ResolvedRule], platform: Platform) -> Result<Vec<Planned
                     path: ci_path,
                     jobs: ci,
                     kind: WorkflowKind::Ci,
+                    default_branch: None,
                 },
                 PlannedFile {
                     path: release_path,
                     jobs: release,
                     kind: WorkflowKind::Release,
+                    default_branch: None,
                 },
             ])
         }
@@ -114,6 +119,7 @@ pub fn plan(resolved: &[ResolvedRule], platform: Platform) -> Result<Vec<Planned
                 path: platform.output_path(),
                 jobs,
                 kind: WorkflowKind::Ci,
+                default_branch: None,
             }])
         }
     }
@@ -124,7 +130,9 @@ pub fn render_file(platform: Platform, file: &PlannedFile) -> Result<String> {
     // Gitea Actions uses the GitHub Actions workflow format
     let mut content = match platform {
         Platform::GitHub | Platform::Gitea => {
-            serde_yaml::to_string(&lower_github(&file.jobs, file.kind, platform))?
+            let workflow = lower_github(&file.jobs, file.kind, platform)
+                .with_default_branch(file.default_branch.as_deref());
+            serde_yaml::to_string(&workflow)?
         }
         Platform::GitLab => serde_yaml::to_string(&lower_gitlab(&file.jobs))?,
         Platform::CircleCI => serde_yaml::to_string(&lower_circleci(&file.jobs))?,
@@ -231,6 +239,7 @@ pub fn pending_updates(
     filter: &JobFilter,
     force: bool,
 ) -> Result<Vec<FileUpdate>> {
+    let default_branch = crate::detection::default_branch(working_dir);
     // Every platform is planned before any file is read, so one refusing a
     // job (e.g. a Windows runner on GitLab) is reported ahead of whatever a
     // merge has to say
@@ -242,7 +251,10 @@ pub fn pending_updates(
                 platform.name()
             ))
         })?;
-        planned.extend(files.into_iter().map(|file| (platform, file)));
+        planned.extend(files.into_iter().map(|file| {
+            let default_branch = default_branch.clone();
+            (platform, PlannedFile { default_branch, ..file })
+        }));
     }
 
     let mut updates = Vec::new();

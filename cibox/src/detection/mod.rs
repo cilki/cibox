@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 pub use android::AndroidFacts;
 pub use cmake::CmakeFacts;
 pub use docker::DockerFacts;
+pub use git::default_branch;
 pub use go::GoFacts;
 pub use nix::DevShell;
 pub use node::{NodeFacts, NodePackageManager};

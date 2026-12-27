@@ -21,6 +21,21 @@ pub struct GitHubWorkflow {
     pub jobs: BTreeMap<String, GitHubJob>,
 }
 
+impl GitHubWorkflow {
+    /// Add the repository's default branch to every trigger that lists
+    /// branches, unless it is there already. The list is `main` and `master`
+    /// otherwise, and a project that merges into `develop` would get a
+    /// workflow that never runs.
+    pub fn with_default_branch(mut self, branch: Option<&str>) -> Self {
+        for branches in self.on.values_mut().filter_map(|on| on.branches.as_mut()) {
+            if let Some(branch) = branch.filter(|b| !branches.iter().any(|known| known == b)) {
+                branches.push(branch.to_string());
+            }
+        }
+        self
+    }
+}
+
 /// A workflow-level `concurrency:` block. A run entering a group cancels the
 /// run already in it when `cancel-in-progress` is set.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

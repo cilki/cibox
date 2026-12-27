@@ -41,6 +41,15 @@ pub(super) fn submodules(path: &Path) -> Vec<String> {
         .collect()
 }
 
+/// The branch origin calls its default, from the `refs/remotes/origin/HEAD`
+/// that `git clone` writes (and `git fetch`, since 2.48). `None` without one:
+/// the branch checked out here may be any, so it isn't a guess worth making.
+pub fn default_branch(path: &Path) -> Option<String> {
+    let head = fs::read_to_string(config_dir(path)?.join("refs/remotes/origin/HEAD")).ok()?;
+    let branch = head.trim().strip_prefix("ref: refs/remotes/origin/")?;
+    Some(branch.to_string())
+}
+
 /// The directory holding the repository's `config`. Usually `<path>/.git`,
 /// but `.git` is a *file* holding `gitdir: <path>` in a linked worktree or a
 /// submodule, and a linked worktree's own git dir keeps no config — it shares
@@ -409,6 +418,13 @@ mod tests {
         assert!(facts.is_repo);
         assert_eq!(facts.remote_host, Some(Platform::GitHub));
         assert_eq!(facts.repo_slug.as_deref(), Some("fossable/cibox"));
+
+        // So are the refs of the remote
+        assert_eq!(default_branch(&worktree), None);
+        let refs = git_dir.join("refs/remotes/origin");
+        fs::create_dir_all(&refs).unwrap();
+        fs::write(refs.join("HEAD"), "ref: refs/remotes/origin/release/next\n").unwrap();
+        assert_eq!(default_branch(&worktree).as_deref(), Some("release/next"));
     }
 
     /// A submodule's `.git` file points straight at a git dir with a config,

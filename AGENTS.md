@@ -452,6 +452,20 @@ every platform rejects an empty pipeline. A job the user keeps in the file
 GitLab `include:` or a CircleCI workflow entry cibox doesn't manage (an orb's
 job), since those can supply jobs the file doesn't list.
 
+### Which branches run
+
+On GitHub and Gitea, `ci.yml` runs on pushes to `main`, `master` and the
+repository's default branch, and on pull requests into them. The default branch
+is read from `refs/remotes/origin/HEAD`, which `git clone` writes, and
+`git fetch` too since git 2.48. In a repository without it (nothing fetched
+yet, or an older git), the list is `main` and `master` only.
+`git remote set-head origin -a` writes it by hand. GitLab and CircleCI
+pipelines have no branch filter.
+
+`cibox update` writes the triggers only into a file that has none, so a user
+who edits the list keeps it, and a file generated before the default branch
+changed keeps the old one until the user edits it or runs `--force`.
+
 ### Superseded runs
 
 A run for a commit that a newer push has already replaced reports on something

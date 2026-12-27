@@ -776,3 +776,42 @@ fn test_docker_stages_add_steps_to_the_docker_jobs() {
         assert!(content.contains("docker build --target app -t a/app ."), "{file}: {content}");
     }
 }
+
+/// `ci.yml` filters its runs by branch, so a project that merges into
+/// something other than `main` or `master` needs that branch in the list
+#[test]
+fn test_ci_runs_on_the_default_branch() {
+    let dir = project();
+    let branches = |file: &str, event: &str| {
+        serde_yaml::to_string(&read_yaml(&dir.path().join(file))["on"][event]).unwrap()
+    };
+    let default = |branch: &str| {
+        let origin = dir.path().join(".git/refs/remotes/origin");
+        fs::create_dir_all(&origin).unwrap();
+        fs::write(origin.join("HEAD"), format!("ref: refs/remotes/origin/{branch}\n")).unwrap();
+    };
+
+    default("master");
+    update(dir.path()).assert().success();
+    assert_eq!(branches(CI_YML, "push"), "branches:\n- main\n- master\n");
+
+    default("develop");
+    // The triggers in a file that has some are the user's
+    update(dir.path()).assert().success();
+    assert_eq!(branches(CI_YML, "push"), "branches:\n- main\n- master\n");
+
+    let mut without_triggers = read_yaml(&dir.path().join(CI_YML));
+    without_triggers.as_mapping_mut().unwrap().shift_remove("on").unwrap();
+    write_yaml(&dir.path().join(CI_YML), &without_triggers);
+    for flag in [None, Some("--force")] {
+        update(dir.path()).args(flag).assert().success();
+        for event in ["push", "pull_request"] {
+            assert_eq!(
+                branches(CI_YML, event),
+                "branches:\n- main\n- master\n- develop\n",
+                "{flag:?} {event}"
+            );
+        }
+    }
+    assert_eq!(branches(RELEASE_YML, "push"), "tags:\n- v*\n");
+}
