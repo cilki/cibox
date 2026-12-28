@@ -108,6 +108,12 @@ left in the cached `target/`), `go-build` the `go install` binaries,
 `zig-build` the `zig build --release=safe` install outputs, and `android-build`
 the release APK.
 
+In a Cargo workspace, `rust-test`, `rust-clippy` and `rust-doc` cover every
+member. A root `Cargo.toml` that is a package too makes cargo leave the others
+out, so the jobs pass `--workspace` there. A workspace that sets
+`default-members` gets those members only: that is how a project keeps one that
+can't build in CI out of the jobs.
+
 ### Linked blocks
 
 `blockwatch` runs [blockwatch](https://blockwatch.sh) on every push. It checks

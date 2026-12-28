@@ -7,6 +7,10 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Default)]
 pub struct RustFacts {
     pub is_workspace: bool,
+    /// The root manifest is a package and a workspace at once and names no
+    /// `default-members`, so a cargo command run there leaves out every
+    /// member but the root package unless it is told `--workspace`
+    pub root_hides_members: bool,
     /// The root package exists and is not `publish = false`
     pub publishable: bool,
     /// A bare `cargo publish` of the root package goes to crates.io. Not so
@@ -188,6 +192,11 @@ pub(super) fn gather(path: &Path) -> Option<RustFacts> {
 
     Some(RustFacts {
         is_workspace: manifest.workspace.is_some(),
+        root_hides_members: package.is_some()
+            && manifest
+                .workspace
+                .as_ref()
+                .is_some_and(|w| w.default_members.is_empty()),
         publishable,
         publishes_to_crates_io,
         package_name: package.map(|p| p.name().to_string()),

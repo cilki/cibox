@@ -78,6 +78,15 @@ fn is_rust(facts: &ProjectFacts) -> bool {
     facts.rust.is_some()
 }
 
+/// `cargo <subcommand>` with the flag that makes it cover the workspace's
+/// members, where the root package would hide them. A project that names
+/// `default-members` has said which ones a plain command is for.
+fn cargo_all_members(facts: &ProjectFacts, subcommand: &str) -> String {
+    let hidden = facts.rust.as_ref().is_some_and(|r| r.root_hides_members);
+    let flag = if hidden { " --workspace" } else { "" };
+    format!("cargo {subcommand}{flag}")
+}
+
 /// Cache `paths` under `key` and relocate CARGO_HOME, so the cargo home entry
 /// among them is the directory cargo actually writes to.
 fn with_cargo_cache(job: Job, key: &str, paths: &[&str]) -> Job {
@@ -140,7 +149,10 @@ impl Rule for RustTest {
         .with_steps(vec![
             Step::checkout(),
             install,
-            Step::run("Run tests", "cargo test --all-features"),
+            Step::run(
+                "Run tests",
+                format!("{} --all-features", cargo_all_members(facts, "test")),
+            ),
         ]);
         vec![with_versions(job, &self.versions, shell)]
     }
@@ -199,7 +211,7 @@ impl Rule for RustClippy {
         is_rust(facts)
     }
 
-    fn jobs(&self, _facts: &ProjectFacts) -> Vec<Job> {
+    fn jobs(&self, facts: &ProjectFacts) -> Vec<Job> {
         vec![with_cargo_cache(
             Job::new(self.id(), self.name(), Stage::Lint)
                 .with_shell(shell(DEFAULT_TOOLCHAIN))
@@ -210,7 +222,13 @@ impl Rule for RustClippy {
         .with_steps(vec![
             Step::checkout(),
             install_toolchain(&["clippy"]),
-            Step::run("Run clippy", "cargo clippy --all-features -- -D warnings"),
+            Step::run(
+                "Run clippy",
+                format!(
+                    "{} --all-features -- -D warnings",
+                    cargo_all_members(facts, "clippy")
+                ),
+            ),
         ])]
     }
 }
@@ -293,7 +311,10 @@ impl Rule for RustDoc {
         .with_steps(vec![
             Step::checkout(),
             install,
-            Step::run("Build docs", "cargo doc --no-deps --all-features"),
+            Step::run(
+                "Build docs",
+                format!("{} --no-deps --all-features", cargo_all_members(facts, "doc")),
+            ),
         ])]
     }
 }
@@ -1075,6 +1096,46 @@ mod tests {
         );
         assert!(jobs[0].cache.is_some());
         assert!(!jobs[0].tags_only);
+    }
+
+    /// At a root that is a package too, cargo leaves the other members out:
+    /// their failing tests would pass CI without having run
+    #[test]
+    fn test_jobs_cover_the_members_a_root_package_hides() {
+        let commands = |cargo_toml: &str| -> Vec<String> {
+            let facts = facts(cargo_toml);
+            [
+                RustTest::default().jobs(&facts),
+                RustClippy.jobs(&facts),
+                RustDoc.jobs(&facts),
+            ]
+            .iter()
+            .map(|jobs| run_commands(&jobs[0]).last().unwrap().to_string())
+            .collect()
+        };
+        let plain = [
+            "cargo test --all-features",
+            "cargo clippy --all-features -- -D warnings",
+            "cargo doc --no-deps --all-features",
+        ];
+        let package = "[package]\nname = \"a\"\nversion = \"0.1.0\"\n";
+        let workspace = "[workspace]\nmembers = [\"b\"]\n";
+
+        assert_eq!(
+            commands(&format!("{package}{workspace}")),
+            [
+                "cargo test --workspace --all-features",
+                "cargo clippy --workspace --all-features -- -D warnings",
+                "cargo doc --workspace --no-deps --all-features",
+            ]
+        );
+        // No members, all of them by default, or the project's own choice
+        assert_eq!(commands(package), plain);
+        assert_eq!(commands(workspace), plain);
+        assert_eq!(
+            commands(&format!("{package}{workspace}default-members = [\".\"]\n")),
+            plain
+        );
     }
 
     /// The shell's rustup starts out with no toolchain at all, so every job
