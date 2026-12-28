@@ -23,6 +23,21 @@ fn is_go(facts: &ProjectFacts) -> bool {
     facts.go.is_some()
 }
 
+fn is_workspace(facts: &ProjectFacts) -> bool {
+    facts.go.as_ref().is_some_and(|go| go.is_workspace)
+}
+
+/// The packages of the project. In a go.work workspace `./...` stops at the
+/// module in the current directory, and fails when there is none. `work`
+/// (Go 1.25 and later) is every package of every module go.work names.
+fn packages(facts: &ProjectFacts) -> &'static str {
+    if is_workspace(facts) {
+        "work"
+    } else {
+        "./..."
+    }
+}
+
 /// Declare the shared workspace-local cache. Paired with
 /// [`redirect_caches`], which has to run before any other go command.
 fn cached(job: Job) -> Job {
@@ -72,7 +87,7 @@ impl Rule for GoTest {
         is_go(facts)
     }
 
-    fn jobs(&self, _facts: &ProjectFacts) -> Vec<Job> {
+    fn jobs(&self, facts: &ProjectFacts) -> Vec<Job> {
         let job = cached(Job::new(self.id(), self.name(), Stage::Test))
             .with_shell(shell(PACKAGE, &[]))
             .with_timeout(30)
@@ -80,7 +95,7 @@ impl Rule for GoTest {
                 Step::checkout(),
                 redirect_caches(),
                 Step::run("Download dependencies", "go mod download"),
-                Step::run("Run tests", "go test -v ./..."),
+                Step::run("Run tests", format!("go test -v {}", packages(facts))),
             ]);
         // A version that names no nixpkgs attribute was rejected by
         // `parse_config`; one that still gets here falls back to the default
@@ -111,7 +126,7 @@ impl Rule for GoBuild {
         is_go(facts)
     }
 
-    fn jobs(&self, _facts: &ProjectFacts) -> Vec<Job> {
+    fn jobs(&self, facts: &ProjectFacts) -> Vec<Job> {
         vec![cached(Job::new(self.id(), self.name(), Stage::Build))
             .with_shell(shell(PACKAGE, &[]))
             .with_timeout(15)
@@ -123,7 +138,10 @@ impl Rule for GoBuild {
             .with_steps(vec![
                 Step::checkout(),
                 redirect_caches(),
-                Step::run("Build", "GOBIN=\"$PWD/bin\" go install -v ./..."),
+                Step::run(
+                    "Build",
+                    format!("GOBIN=\"$PWD/bin\" go install -v {}", packages(facts)),
+                ),
             ])]
     }
 }
@@ -148,7 +166,14 @@ impl Rule for GoLint {
         is_go(facts)
     }
 
-    fn jobs(&self, _facts: &ProjectFacts) -> Vec<Job> {
+    fn jobs(&self, facts: &ProjectFacts) -> Vec<Job> {
+        // It takes directories and doesn't know `work`, so a workspace's
+        // modules are listed for it
+        let command = if is_workspace(facts) {
+            "golangci-lint run $(go list -m -f '{{.Dir}}/...')"
+        } else {
+            "golangci-lint run"
+        };
         // golangci-lint comes built from nixpkgs, against the same Go
         vec![cached(Job::new(self.id(), self.name(), Stage::Lint))
             .with_shell(shell(PACKAGE, &["golangci-lint"]))
@@ -156,7 +181,7 @@ impl Rule for GoLint {
             .with_steps(vec![
                 Step::checkout(),
                 redirect_caches(),
-                Step::run("Run golangci-lint", "golangci-lint run"),
+                Step::run("Run golangci-lint", command),
             ])]
     }
 }
@@ -195,7 +220,8 @@ impl Rule for GoAudit {
                 // the project's dependencies, which it loads to type-check
                 // the code — and fails a clean project on thousands of
                 // third-party findings, long after the job's timeout. The
-                // argument is a regex, hence the escaped dot.
+                // argument is a regex, hence the escaped dot. The walk
+                // also reaches every module of a workspace.
                 Step::run(
                     "Run gosec",
                     format!("gosec -exclude-dir='\\{CACHE_DIR}' ./..."),
@@ -239,6 +265,30 @@ mod tests {
             Step::Run { command, .. } if command == "GOBIN=\"$PWD/bin\" go install -v ./..."
         )));
         assert_eq!(build.artifacts, vec!["bin/"]);
+    }
+
+    #[test]
+    fn test_workspace_jobs_cover_every_module() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("go.work"), "go 1.24\n\nuse ./app\n").unwrap();
+        let facts = crate::detection::gather_facts(dir.path());
+        let rules: [(&dyn Rule, &str); 4] = [
+            (&GoTest::default(), "go test -v work"),
+            (&GoBuild, "GOBIN=\"$PWD/bin\" go install -v work"),
+            (&GoLint, "golangci-lint run $(go list -m -f '{{.Dir}}/...')"),
+            // gosec does its own walk, which doesn't stop at a module
+            (&GoAudit, r"gosec -exclude-dir='\.go-cache' ./..."),
+        ];
+        for (rule, expected) in rules {
+            assert!(rule.detect(&facts), "{}", rule.id());
+            let jobs = rule.jobs(&facts);
+            assert!(
+                matches!(jobs[0].steps.last(), Some(Step::Run { command, .. }) if command == expected),
+                "{}: {:?}",
+                rule.id(),
+                jobs[0].steps.last()
+            );
+        }
     }
 
     #[test]

@@ -236,12 +236,13 @@ pub fn handle_detect(dir: &str) -> Result<()> {
     }
     if let Some(go) = &facts.go {
         println!(
-            "  {} Go{}",
+            "  {} Go{}{}",
             "✓".green(),
             go.module_path
                 .as_deref()
                 .map(|m| format!(" ({m})"))
-                .unwrap_or_default()
+                .unwrap_or_default(),
+            if go.is_workspace { " [workspace]" } else { "" },
         );
     }
     if let Some(node) = &facts.node {
