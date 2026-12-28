@@ -15,7 +15,8 @@ pub struct PythonFacts {
     /// pyproject.toml carrying nothing but tool config (`[tool.ruff]`, …) is
     /// not one — there `pip install .` builds an empty `UNKNOWN-0.0.0`
     /// distribution and installs none of the project's dependencies. Never
-    /// set for an [`application`](Self::application).
+    /// set for an [`application`](Self::application), nor for a project that
+    /// is [`poetry_only`](Self::poetry_only).
     pub installable: bool,
     /// pyproject.toml's `[project]` describes an application rather than a
     /// package: there is no `[build-system]` (or `tool.uv.package` /
@@ -26,6 +27,11 @@ pub struct PythonFacts {
     /// top-level package (`app/` beside `migrations/`, a Django project's
     /// site and its apps) and fails the job before a test runs.
     pub application: bool,
+    /// Poetry is the only tool that can install the project's dependencies:
+    /// either `package-mode = false` makes poetry-core refuse to build it for
+    /// pip, or there is a `[tool.poetry]` package without the
+    /// `[build-system]` that would tell pip to use poetry-core.
+    pub poetry_only: bool,
     /// pyproject.toml names a package, so it can be built and uploaded to
     /// PyPI: in `[project]` alongside a `[build-system]`, or in
     /// `[tool.poetry]` when poetry-core is the build backend (Poetry before
@@ -246,13 +252,13 @@ pub(super) fn gather(path: &Path) -> Option<PythonFacts> {
             .or(pdm_distribution)
             .unwrap_or_else(|| table.contains_key("build-system"))
     });
+    let named = |section: Option<&toml::Value>| section.is_some_and(|s| s.get("name").is_some());
+    // `package-mode = false` is Poetry's switch for a project that only
+    // uses it to manage dependencies: there is no package to build or upload
+    let package_mode = poetry
+        .and_then(|poetry| poetry.get("package-mode")?.as_bool())
+        .unwrap_or(true);
     let publishable = pyproject.as_ref().is_some_and(|table| {
-        let named = |section: Option<&toml::Value>| section.is_some_and(|s| s.get("name").is_some());
-        // `package-mode = false` is Poetry's switch for a project that only
-        // uses it to manage dependencies: there is no package to upload
-        let package_mode = poetry
-            .and_then(|poetry| poetry.get("package-mode")?.as_bool())
-            .unwrap_or(true);
         // Poetry before 2.0 keeps the metadata in `[tool.poetry]` rather
         // than `[project]`. poetry-core reads it from there, so `python -m
         // build` builds the distribution all the same — but only with
@@ -297,17 +303,24 @@ pub(super) fn gather(path: &Path) -> Option<PythonFacts> {
             .then(|| "dev".to_string())
     });
     let has_tests = has_tests(path, pyproject.as_ref());
-    let application = declares("project") && !package && !has_setup_py;
+    let poetry_only = !package_mode
+        || (named(poetry)
+            && !declares("project")
+            && !declares("build-system")
+            && !has_setup_py);
+    let application = declares("project") && !package && !has_setup_py && !poetry_only;
 
     Some(PythonFacts {
         has_pyproject,
         has_requirements_txt,
         installable: !application
+            && !poetry_only
             && (has_setup_py
                 || unparsed_pyproject
                 || declares("project")
                 || declares("build-system")),
         application,
+        poetry_only,
         publishable,
         requires_python,
         poetry_python,
@@ -416,6 +429,30 @@ mod tests {
             "{POETRY_CORE}[project]\nname = \"p\"\n[tool.poetry]\npackage-mode = false\n"
         ));
         assert!(!facts.publishable);
+    }
+
+    #[test]
+    fn test_poetry_only_is_what_pip_cannot_install() {
+        // poetry-core refuses to build a project out of package mode
+        for project in ["", "[project]\nname = \"p\"\n"] {
+            for backend in ["", POETRY_CORE] {
+                let facts = pyproject_facts(&format!(
+                    "{project}{backend}[tool.poetry]\npackage-mode = false\n"
+                ));
+                assert!(facts.poetry_only, "{project}{backend}");
+                assert!(!facts.installable && !facts.application, "{project}{backend}");
+            }
+        }
+
+        // Without a backend, pip would use setuptools, which doesn't read
+        // the dependencies in `[tool.poetry]`
+        let named = "[tool.poetry]\nname = \"p\"\nversion = \"0.1.0\"\n";
+        assert!(pyproject_facts(named).poetry_only);
+
+        // pip builds a Poetry package that names its backend, and settings
+        // for Poetry alone don't make a project one of Poetry's
+        assert!(!pyproject_facts(&format!("{POETRY_CORE}{named}")).poetry_only);
+        assert!(!pyproject_facts("[tool.poetry.requires-plugins]\nx = \"*\"\n").poetry_only);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use super::{nearest_package, with_versions, Rule};
-use crate::detection::ProjectFacts;
+use crate::detection::{ProjectFacts, PythonFacts};
 use crate::ir::{Job, Shell, Stage, Step};
 use pep440_rs::{release_specifiers_to_ranges, VersionSpecifier, VersionSpecifiers};
 
@@ -223,7 +223,7 @@ fn application_install_command(extra: Option<&str>) -> String {
 /// dependency group named like one of the detector's `TEST_SETS` (`test`,
 /// `tests`, `testing`, `dev`) — come along: pytest plugins live there, and a suite written against
 /// pytest-asyncio or a fixture plugin fails outright without them. A Poetry
-/// project keeps them in a Poetry group instead, which only Poetry installs.
+/// project may keep them in a Poetry group instead, which only Poetry installs.
 fn install_steps(facts: &ProjectFacts) -> Vec<Step> {
     let Some(py) = &facts.python else {
         return Vec::new();
@@ -243,17 +243,22 @@ fn install_steps(facts: &ProjectFacts) -> Vec<Step> {
             format!("pip install -r {file}"),
         ));
     }
-    if let Some(group) = &py.poetry_test_group {
-        // pip can't read a Poetry group, so Poetry installs the project, its
-        // dependencies and the group, at the versions poetry.lock pins. It
+    if poetry_installs(py) {
+        // Poetry installs the project, its dependencies and its test
+        // requirements, at the versions poetry.lock pins. It
         // installs into the job's virtualenv rather than one of its own, so
         // the plain `pytest` below sees all of it. Poetry also leaves
         // the project out by itself under `package-mode = false`, which has
         // no build backend for `pip install .` to use.
-        steps.push(Step::run(
-            "Install project with Poetry",
-            format!("pip install poetry && POETRY_VIRTUALENVS_CREATE=false poetry install --with {group}"),
-        ));
+        let mut command =
+            "pip install poetry && POETRY_VIRTUALENVS_CREATE=false poetry install".to_string();
+        if let Some(group) = &py.poetry_test_group {
+            command += &format!(" --with {group}");
+        }
+        if let Some(extra) = &py.test_extra {
+            command += &format!(" --extras {extra}");
+        }
+        steps.push(Step::run("Install project with Poetry", command));
     } else if py.application {
         steps.push(Step::run(
             "Install project dependencies",
@@ -278,6 +283,12 @@ fn install_steps(facts: &ProjectFacts) -> Vec<Step> {
     steps
 }
 
+/// Whether the test job installs the project with Poetry: pip can't install it,
+/// or can't read the Poetry group its test requirements are in.
+fn poetry_installs(py: &PythonFacts) -> bool {
+    py.poetry_only || py.poetry_test_group.is_some()
+}
+
 /// How the test job starts pytest.
 ///
 /// `pytest` puts only the directory of a test file on `sys.path`, so in a
@@ -292,7 +303,7 @@ fn pytest_command(facts: &ProjectFacts) -> &'static str {
     let pip_installs_project = facts
         .python
         .as_ref()
-        .is_some_and(|py| py.installable && py.poetry_test_group.is_none());
+        .is_some_and(|py| py.installable && !poetry_installs(py));
     if pip_installs_project {
         "pytest"
     } else {
@@ -678,6 +689,29 @@ mod tests {
             "[tool.poetry]\npackage-mode = false\n[tool.poetry.dev-dependencies]\npytest = \"*\"\n",
         )]);
         assert_eq!(install_commands(&facts), [POETRY]);
+    }
+
+    /// `pip install .` fails on a project out of Poetry's package mode, group
+    /// or no group, so Poetry installs it along with its test extra. pip
+    /// adds a PEP 735 group as for any other project.
+    #[test]
+    fn test_poetry_installs_what_pip_cannot() {
+        const POETRY: &str =
+            "pip install poetry && POETRY_VIRTUALENVS_CREATE=false poetry install";
+        let app = format!("{PACKAGE}[tool.poetry]\npackage-mode = false\n");
+        let facts = facts_with(&[("pyproject.toml", &app)]);
+        assert_eq!(install_commands(&facts), [POETRY]);
+        assert_eq!(pytest_command(&facts), "python -m pytest");
+
+        let extra = format!("{app}[project.optional-dependencies]\ntest = [\"pytest-mock\"]\n");
+        let facts = facts_with(&[("pyproject.toml", &extra)]);
+        assert_eq!(install_commands(&facts), [format!("{POETRY} --extras test")]);
+
+        let group = format!("{app}[dependency-groups]\ndev = [\"pytest-mock\"]\n");
+        let facts = facts_with(&[("pyproject.toml", &group)]);
+        let commands = install_commands(&facts);
+        assert_eq!(commands[0], POETRY);
+        assert!(commands[1].ends_with("pip install --group dev"), "{commands:?}");
     }
 
     /// Force-enabling the rule on a project with no Python at all leaves the
