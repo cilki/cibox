@@ -1261,6 +1261,7 @@ mod tests {
     use crate::detection::ProjectFacts;
     use crate::generator::{plan, render_file};
     use crate::rules::{resolve, ResolvedRule};
+    use std::collections::BTreeSet;
     use std::fs;
     use tempfile::tempdir;
 
@@ -1288,24 +1289,91 @@ mod tests {
         crate::detection::gather_facts(dir.path())
     }
 
-    fn planned_file(platform: Platform, resolved: &[ResolvedRule], index: usize) -> PlannedFile {
-        plan(resolved, platform).unwrap().swap_remove(index)
+    /// One pipeline file as cibox plans it for a project, to merge the text of
+    /// an existing one into
+    struct Planned {
+        platform: Platform,
+        resolved: Vec<ResolvedRule>,
+        file: PlannedFile,
+        /// The rule named with `--rule`
+        selection: Option<BTreeSet<String>>,
     }
 
-    fn no_selection(resolved: &[ResolvedRule]) -> JobFilter<'_> {
-        JobFilter {
-            resolved,
-            selection: None,
+    impl Planned {
+        /// Every file of the platform: `ci.yml` and `release.yml` on GitHub and
+        /// Gitea, the one pipeline elsewhere
+        fn files(platform: Platform, facts: &ProjectFacts, config: &CiboxConfig) -> Vec<Self> {
+            plan(&resolve(facts, config), platform)
+                .unwrap()
+                .into_iter()
+                .map(|file| Self {
+                    platform,
+                    resolved: resolve(facts, config),
+                    file,
+                    selection: None,
+                })
+                .collect()
+        }
+
+        /// Every file of every platform
+        fn everywhere(facts: &ProjectFacts, config: &CiboxConfig) -> Vec<Self> {
+            let platforms = Platform::all().into_iter();
+            platforms.flat_map(|p| Self::files(p, facts, config)).collect()
+        }
+
+        fn ci(platform: Platform, facts: &ProjectFacts, config: &CiboxConfig) -> Self {
+            Self::files(platform, facts, config).swap_remove(0)
+        }
+
+        fn release(platform: Platform, facts: &ProjectFacts, config: &CiboxConfig) -> Self {
+            Self::files(platform, facts, config).swap_remove(1)
+        }
+
+        fn select(mut self, rule: &str) -> Self {
+            self.selection = Some(BTreeSet::from([rule.to_string()]));
+            self
+        }
+
+        /// The file as cibox writes it from scratch
+        fn canonical(&self) -> String {
+            render_file(self.platform, &self.file).unwrap()
+        }
+
+        fn try_merge(&self, existing: &str) -> Result<MergeOutcome> {
+            let filter = JobFilter {
+                resolved: &self.resolved,
+                selection: self.selection.as_ref(),
+            };
+            merge_file(self.platform, &self.file, &filter, existing)
+        }
+
+        /// The content and counts of a merge that is expected to have changed
+        /// something
+        #[track_caller]
+        fn merge(&self, existing: &str) -> (String, Counts) {
+            match self.try_merge(existing).unwrap() {
+                MergeOutcome::Merged { content, counts } => (content, counts),
+                other => panic!("expected Merged, got {other:?}"),
+            }
+        }
+
+        #[track_caller]
+        fn assert_unchanged(&self, existing: &str) {
+            let outcome = self.try_merge(existing).unwrap();
+            assert!(
+                matches!(outcome, MergeOutcome::Unchanged),
+                "{:?} {}: {outcome:?} for\n{existing}",
+                self.platform,
+                self.file.path.display()
+            );
         }
     }
 
-    /// The content and counts of a merge that is expected to have changed
-    /// something
-    fn merged(outcome: MergeOutcome) -> (String, Counts) {
-        match outcome {
-            MergeOutcome::Merged { content, counts } => (content, counts),
-            other => panic!("expected Merged, got {other:?}"),
-        }
+    /// The strings of a YAML list
+    #[track_caller]
+    fn strings(list: &Value) -> Vec<&str> {
+        let list = list.as_sequence().expect("a list");
+        list.iter().filter_map(Value::as_str).collect()
     }
 
     /// Comment one job's block out of canonical output, `# ` style at the
@@ -1338,10 +1406,8 @@ mod tests {
 
     #[test]
     fn test_github_conform_preserve_and_readd() {
-        let facts = full_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = planned_file(Platform::GitHub, &resolved, 0);
-        assert!(file.jobs.iter().any(|j| j.id == "rust-fmt"), "fixture rot");
+        let planned = Planned::ci(Platform::GitHub, &full_facts(), &CiboxConfig::default());
+        assert!(planned.file.jobs.iter().any(|j| j.id == "rust-fmt"), "fixture rot");
 
         // rust-test has stale content, rust-fmt was deleted by the user, a
         // custom job and a custom trigger block were added
@@ -1360,8 +1426,7 @@ jobs:
       - run: echo mine
 "#;
 
-        let filter = no_selection(&resolved);
-        let (content, counts) = merged(merge_file(Platform::GitHub, &file, &filter, existing).unwrap());
+        let (content, counts) = planned.merge(existing);
 
         assert!(!content.contains("echo stale"), "{}", content);
         assert!(content.contains("cargo test"), "{}", content);
@@ -1371,17 +1436,15 @@ jobs:
         assert!(content.contains("My CI"), "{}", content);
         assert!(content.contains("develop"), "{}", content);
         assert_eq!(counts.conformed, 1);
-        assert_eq!(counts.added, file.jobs.len() - 1);
+        assert_eq!(counts.added, planned.file.jobs.len() - 1);
         assert_eq!((counts.removed, counts.disabled, counts.preserved), (0, 0, 1));
     }
 
     #[test]
     fn test_github_disabled_rule_job_removed() {
-        let facts = full_facts();
         let mut config = CiboxConfig::default();
         config.rust_fmt.enabled = Some(false);
-        let resolved = resolve(&facts, &config);
-        let file = planned_file(Platform::GitHub, &resolved, 0);
+        let planned = Planned::ci(Platform::GitHub, &full_facts(), &config);
 
         let existing = r#"name: CI
 on: [push]
@@ -1396,8 +1459,7 @@ jobs:
       - run: cargo fmt --check
 "#;
 
-        let filter = no_selection(&resolved);
-        let (content, counts) = merged(merge_file(Platform::GitHub, &file, &filter, existing).unwrap());
+        let (content, counts) = planned.merge(existing);
         assert!(!content.contains("rust-fmt"), "{}", content);
         assert_eq!(counts.removed, 1);
     }
@@ -1421,11 +1483,8 @@ jobs:
     /// the jobs gated instead.
     #[test]
     fn test_github_release_merge_gates_jobs_the_triggers_do_not() {
-        let facts = full_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = planned_file(Platform::GitHub, &resolved, 1);
-        assert!(file.jobs.iter().all(|j| j.tags_only), "fixture rot");
-        let filter = no_selection(&resolved);
+        let planned = Planned::release(Platform::GitHub, &full_facts(), &CiboxConfig::default());
+        assert!(planned.file.jobs.iter().all(|j| j.tags_only), "fixture rot");
 
         // A release.yml that was not cibox's: it builds on pull requests and
         // pushes to main, and holds a stale copy of a managed job
@@ -1441,10 +1500,10 @@ jobs:
       - run: echo stale
 "#;
 
-        let (content, _) = merged(merge_file(Platform::GitHub, &file, &filter, existing).unwrap());
+        let (content, _) = planned.merge(existing);
         // The user's triggers survive, so every managed job carries the gate
         assert!(content.contains("pull_request"), "{content}");
-        for job in &file.jobs {
+        for job in &planned.file.jobs {
             assert_eq!(
                 gated_on_tags(&content, &job.id),
                 (true, false),
@@ -1456,20 +1515,14 @@ jobs:
 
     #[test]
     fn test_github_release_merge_leaves_a_tag_gated_file_alone() {
-        let facts = full_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = planned_file(Platform::GitHub, &resolved, 1);
-        let filter = no_selection(&resolved);
+        let planned = Planned::release(Platform::GitHub, &full_facts(), &CiboxConfig::default());
 
         // cibox's own output: the workflow is the gate, so adding an `if:`
         // to every job would be noise — and would rewrite the file on an
         // `update` that has nothing to do
-        let canonical = render_file(Platform::GitHub, &file).unwrap();
-        assert!(matches!(
-            merge_file(Platform::GitHub, &file, &filter, &canonical).unwrap(),
-            MergeOutcome::Unchanged
-        ));
-        for job in &file.jobs {
+        let canonical = planned.canonical();
+        planned.assert_unchanged(&canonical);
+        for job in &planned.file.jobs {
             assert_eq!(
                 gated_on_tags(&canonical, &job.id),
                 (false, true),
@@ -1489,7 +1542,7 @@ jobs:
     steps:
       - run: echo stale
 "#;
-        let (content, _) = merged(merge_file(Platform::GitHub, &file, &filter, existing).unwrap());
+        let (content, _) = planned.merge(existing);
         assert_eq!(
             gated_on_tags(&content, "rust-release"),
             (false, true),
@@ -1501,12 +1554,7 @@ jobs:
     /// gate it — the jobs need nothing
     #[test]
     fn test_github_release_merge_without_triggers_scaffolds_the_tag_trigger() {
-        let facts = cargo_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = plan(&resolved, Platform::GitHub)
-            .unwrap()
-            .swap_remove(1);
-        let filter = no_selection(&resolved);
+        let planned = Planned::release(Platform::GitHub, &cargo_facts(), &CiboxConfig::default());
 
         let existing = r#"jobs:
   rust-release:
@@ -1514,7 +1562,7 @@ jobs:
     steps:
       - run: echo stale
 "#;
-        let (content, _) = merged(merge_file(Platform::GitHub, &file, &filter, existing).unwrap());
+        let (content, _) = planned.merge(existing);
         assert_eq!(
             gated_on_tags(&content, "rust-release"),
             (false, true),
@@ -1524,15 +1572,13 @@ jobs:
 
     #[test]
     fn test_github_deleted_dependency_comes_back_with_needs() {
-        let facts = full_facts();
         let mut config = CiboxConfig::default();
         config.docker_release.platforms = Some(vec![
             "linux/amd64".to_string(),
             "windows/amd64".to_string(),
         ]);
-        let resolved = resolve(&facts, &config);
-        let file = planned_file(Platform::GitHub, &resolved, 1);
-        assert!(file.jobs.iter().any(|j| j.id == "docker-release-linux"));
+        let planned = Planned::release(Platform::GitHub, &full_facts(), &config);
+        assert!(planned.file.jobs.iter().any(|j| j.id == "docker-release-linux"));
 
         // The user deleted docker-release-linux but kept the manifest job
         let existing = r#"name: Release
@@ -1551,48 +1597,34 @@ jobs:
       - run: echo stale
 "#;
 
-        let filter = no_selection(&resolved);
-        let (content, _) = merged(merge_file(Platform::GitHub, &file, &filter, existing).unwrap());
+        let (content, _) = planned.merge(existing);
         // The deleted leg is re-added, so the manifest keeps depending on it
         let doc: Value = serde_yaml::from_str(&content).unwrap();
         assert!(doc["jobs"]["docker-release-linux"].is_mapping(), "{}", content);
-        let needs: Vec<&str> = doc["jobs"]["docker-release"]["needs"]
-            .as_sequence()
-            .unwrap()
-            .iter()
-            .filter_map(Value::as_str)
-            .collect();
+        let needs = strings(&doc["jobs"]["docker-release"]["needs"]);
         assert!(needs.contains(&"docker-release-linux"), "{}", content);
         assert!(needs.contains(&"docker-release-windows"), "{}", content);
     }
 
     #[test]
     fn test_github_needs_pruned_when_dependency_commented_out() {
-        let facts = full_facts();
         let mut config = CiboxConfig::default();
         config.docker_release.platforms = Some(vec![
             "linux/amd64".to_string(),
             "windows/amd64".to_string(),
         ]);
-        let resolved = resolve(&facts, &config);
-        let file = planned_file(Platform::GitHub, &resolved, 1);
-        let filter = no_selection(&resolved);
+        let planned = Planned::release(Platform::GitHub, &full_facts(), &config);
 
-        let canonical = render_file(Platform::GitHub, &file).unwrap();
+        let canonical = planned.canonical();
         let existing = comment_out_job(&canonical, "docker-release-linux");
 
-        let (content, counts) = merged(merge_file(Platform::GitHub, &file, &filter, &existing).unwrap());
+        let (content, counts) = planned.merge(&existing);
         assert_eq!(counts.disabled, 1, "{}", content);
         let doc: Value = serde_yaml::from_str(&content).unwrap();
         // Not an active job anymore...
         assert!(doc["jobs"]["docker-release-linux"].is_null(), "{}", content);
         // ...so the live manifest job must not depend on it
-        let needs: Vec<&str> = doc["jobs"]["docker-release"]["needs"]
-            .as_sequence()
-            .unwrap()
-            .iter()
-            .filter_map(Value::as_str)
-            .collect();
+        let needs = strings(&doc["jobs"]["docker-release"]["needs"]);
         assert!(!needs.contains(&"docker-release-linux"), "{}", content);
         assert!(needs.contains(&"docker-release-windows"), "{}", content);
         // The commented block itself survives
@@ -1603,10 +1635,7 @@ jobs:
     fn test_github_strip_to_empty_leaves_file_alone() {
         // Nothing detected: every rule is off, so nothing gets re-added and
         // pruning the last job would leave an empty workflow
-        let facts = ProjectFacts::default();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = plan(&resolved, Platform::GitHub).unwrap().swap_remove(0);
-        let filter = no_selection(&resolved);
+        let planned = Planned::ci(Platform::GitHub, &ProjectFacts::default(), &CiboxConfig::default());
 
         let existing = r#"name: CI
 on: [push]
@@ -1617,10 +1646,7 @@ jobs:
       - run: cargo fmt --check
 "#;
 
-        assert!(matches!(
-            merge_file(Platform::GitHub, &file, &filter, existing).unwrap(),
-            MergeOutcome::WouldEmpty
-        ));
+        assert!(matches!(planned.try_merge(existing).unwrap(), MergeOutcome::WouldEmpty));
     }
 
     /// The same as [`test_github_strip_to_empty_leaves_file_alone`] for
@@ -1629,31 +1655,23 @@ jobs:
     /// not a job, and doesn't save it.
     #[test]
     fn test_gitlab_strip_to_empty_leaves_file_alone() {
-        let facts = ProjectFacts::default();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = plan(&resolved, Platform::GitLab).unwrap().swap_remove(0);
-        let filter = no_selection(&resolved);
+        let planned = Planned::ci(Platform::GitLab, &ProjectFacts::default(), &CiboxConfig::default());
 
         let existing = "stages: [lint]\n.template:\n  tags: [docker]\n\
                         rust-fmt:\n  stage: lint\n  script: [cargo fmt --check]\n";
-        assert!(matches!(
-            merge_file(Platform::GitLab, &file, &filter, existing).unwrap(),
-            MergeOutcome::WouldEmpty
-        ));
+        assert!(matches!(planned.try_merge(existing).unwrap(), MergeOutcome::WouldEmpty));
 
         // A job of the user's own keeps the pipeline valid, so the managed
         // one is pruned as usual
         let with_own = format!("{existing}mine:\n  stage: lint\n  script: [echo mine]\n");
-        let (content, counts) =
-            merged(merge_file(Platform::GitLab, &file, &filter, &with_own).unwrap());
+        let (content, counts) = planned.merge(&with_own);
         assert!(!content.contains("rust-fmt"), "{content}");
         assert!(content.contains("echo mine"), "{content}");
         assert_eq!((counts.removed, counts.preserved), (1, 1));
 
         // So does an `include:`, which may bring jobs this file doesn't show
         let with_include = format!("include: ci/jobs.yml\n{existing}");
-        let (content, _) =
-            merged(merge_file(Platform::GitLab, &file, &filter, &with_include).unwrap());
+        let (content, _) = planned.merge(&with_include);
         assert!(!content.contains("rust-fmt"), "{content}");
     }
 
@@ -1662,21 +1680,14 @@ jobs:
     /// an orb's job still has something to run.
     #[test]
     fn test_circleci_strip_to_empty_leaves_file_alone() {
-        let facts = ProjectFacts::default();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = plan(&resolved, Platform::CircleCI).unwrap().swap_remove(0);
-        let filter = no_selection(&resolved);
+        let planned = Planned::ci(Platform::CircleCI, &ProjectFacts::default(), &CiboxConfig::default());
 
         let existing = "version: 2.1\njobs:\n  rust-fmt:\n    docker:\n    - image: rust\n    \
                         steps: [checkout]\nworkflows:\n  main:\n    jobs:\n    - rust-fmt\n";
-        assert!(matches!(
-            merge_file(Platform::CircleCI, &file, &filter, existing).unwrap(),
-            MergeOutcome::WouldEmpty
-        ));
+        assert!(matches!(planned.try_merge(existing).unwrap(), MergeOutcome::WouldEmpty));
 
         let with_orb = format!("orbs:\n  node: circleci/node@5\n{existing}    - node/test\n");
-        let (content, counts) =
-            merged(merge_file(Platform::CircleCI, &file, &filter, &with_orb).unwrap());
+        let (content, counts) = planned.merge(&with_orb);
         assert!(!content.contains("rust-fmt"), "{content}");
         assert!(content.contains("node/test"), "{content}");
         assert_eq!(counts.removed, 1);
@@ -1684,10 +1695,7 @@ jobs:
 
     #[test]
     fn test_github_scaffolds_permissions_but_never_overrides_them() {
-        let facts = full_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = planned_file(Platform::GitHub, &resolved, 0);
-        let filter = no_selection(&resolved);
+        let planned = Planned::ci(Platform::GitHub, &full_facts(), &CiboxConfig::default());
 
         // A workflow predating the permissions block gets the read-only
         // default, so the update actually fixes an over-privileged token
@@ -1699,7 +1707,7 @@ jobs:
     steps:
       - run: echo stale
 "#;
-        let (content, _) = merged(merge_file(Platform::GitHub, &file, &filter, without).unwrap());
+        let (content, _) = planned.merge(without);
         let doc: Value = serde_yaml::from_str(&content).unwrap();
         assert_eq!(doc["permissions"]["contents"].as_str(), Some("read"));
         // Scaffolded keys land in the preamble, not after the job list
@@ -1721,7 +1729,7 @@ jobs:
     steps:
       - run: echo stale
 "#;
-        let (content, _) = merged(merge_file(Platform::GitHub, &file, &filter, with).unwrap());
+        let (content, _) = planned.merge(with);
         let doc: Value = serde_yaml::from_str(&content).unwrap();
         assert_eq!(doc["permissions"]["contents"].as_str(), Some("write"));
         assert_eq!(doc["permissions"]["id-token"].as_str(), Some("write"));
@@ -1729,23 +1737,11 @@ jobs:
 
     #[test]
     fn test_merge_is_idempotent_on_canonical_output() {
-        let facts = full_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let filter = no_selection(&resolved);
-        for platform in Platform::all() {
-            for file in plan(&resolved, platform).unwrap() {
-                if file.jobs.is_empty() {
-                    continue;
-                }
-                let canonical = render_file(platform, &file).unwrap();
-                assert!(
-                    matches!(
-                        merge_file(platform, &file, &filter, &canonical).unwrap(),
-                        MergeOutcome::Unchanged
-                    ),
-                    "{platform:?} {} not idempotent",
-                    file.path.display()
-                );
+        let mut matrix = CiboxConfig::default();
+        matrix.rust_test.versions = Some(vec!["1.85".to_string(), "nightly".to_string()]);
+        for config in [CiboxConfig::default(), matrix] {
+            for planned in Planned::everywhere(&full_facts(), &config) {
+                planned.assert_unchanged(&planned.canonical());
             }
         }
     }
@@ -1755,46 +1751,34 @@ jobs:
     /// regenerated commented-out block — were LF, everything else CRLF
     #[test]
     fn test_merge_keeps_crlf_line_endings() {
-        let facts = full_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let filter = no_selection(&resolved);
-        for platform in Platform::all() {
-            for file in plan(&resolved, platform).unwrap() {
-                if file.jobs.len() < 2 {
-                    continue;
-                }
-                let canonical = render_file(platform, &file).unwrap();
-                let crlf = |text: &str| text.replace('\n', "\r\n");
-                let label = format!("{platform:?} {}", file.path.display());
-
-                // Current jobs in CRLF are as current as in LF
-                assert!(
-                    matches!(
-                        merge_file(platform, &file, &filter, &crlf(&canonical)).unwrap(),
-                        MergeOutcome::Unchanged
-                    ),
-                    "{label}: CRLF canonical output not idempotent"
-                );
-
-                // One job with a stale key in it, one commented out
-                let header = format!("{}:\n", file.jobs[0].id);
-                let at = canonical.find(&header).expect("the job's key") + header.len();
-                let indent = canonical[at..].len() - canonical[at..].trim_start().len();
-                let mut stale = canonical.clone();
-                stale.insert_str(at, &format!("{}stale-key: x\n", " ".repeat(indent)));
-                let existing = comment_out_job(&stale, &file.jobs[1].id);
-                let (lf, _) = merged(merge_file(platform, &file, &filter, &existing).unwrap());
-                let (content, _) =
-                    merged(merge_file(platform, &file, &filter, &crlf(&existing)).unwrap());
-                assert!(!content.contains("stale-key"), "{label}: {content}");
-                assert_eq!(
-                    content.matches('\n').count(),
-                    content.matches("\r\n").count(),
-                    "{label}: bare LF in {content:?}"
-                );
-                // The same merge as on the LF file, line endings aside
-                assert_eq!(content, crlf(&lf), "{label}");
+        for planned in Planned::everywhere(&full_facts(), &CiboxConfig::default()) {
+            if planned.file.jobs.len() < 2 {
+                continue;
             }
+            let canonical = planned.canonical();
+            let crlf = |text: &str| text.replace('\n', "\r\n");
+            let label = format!("{:?} {}", planned.platform, planned.file.path.display());
+
+            // Current jobs in CRLF are as current as in LF
+            planned.assert_unchanged(&crlf(&canonical));
+
+            // One job with a stale key in it, one commented out
+            let header = format!("{}:\n", planned.file.jobs[0].id);
+            let at = canonical.find(&header).expect("the job's key") + header.len();
+            let indent = canonical[at..].len() - canonical[at..].trim_start().len();
+            let mut stale = canonical.clone();
+            stale.insert_str(at, &format!("{}stale-key: x\n", " ".repeat(indent)));
+            let existing = comment_out_job(&stale, &planned.file.jobs[1].id);
+            let (lf, _) = planned.merge(&existing);
+            let (content, _) = planned.merge(&crlf(&existing));
+            assert!(!content.contains("stale-key"), "{label}: {content}");
+            assert_eq!(
+                content.matches('\n').count(),
+                content.matches("\r\n").count(),
+                "{label}: bare LF in {content:?}"
+            );
+            // The same merge as on the LF file, line endings aside
+            assert_eq!(content, crlf(&lf), "{label}");
         }
     }
 
@@ -1804,8 +1788,6 @@ jobs:
     #[test]
     fn test_merge_refuses_jobs_it_has_no_lines_to_add_to() {
         let facts = full_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let filter = no_selection(&resolved);
         for (platform, existing) in [
             (Platform::GitHub, "on: push\njobs: null\n"),
             (Platform::GitHub, "on: push\njobs: ~\n"),
@@ -1814,8 +1796,8 @@ jobs:
             (Platform::GitLab, "{mine: {script: [x]}}\n"),
             (Platform::CircleCI, "version: 2.1\njobs: null\n"),
         ] {
-            let file = planned_file(platform, &resolved, 0);
-            let error = merge_file(platform, &file, &filter, existing).unwrap_err();
+            let planned = Planned::ci(platform, &facts, &CiboxConfig::default());
+            let error = planned.try_merge(existing).unwrap_err();
             assert!(error.to_string().contains("--force"), "{existing}: {error}");
         }
     }
@@ -1824,59 +1806,39 @@ jobs:
     /// a final newline: `timeout: 30mrust-test:`
     #[test]
     fn test_merge_into_a_file_without_a_final_newline() {
-        let facts = full_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let filter = no_selection(&resolved);
-        for platform in Platform::all() {
-            for file in plan(&resolved, platform).unwrap() {
-                let label = format!("{platform:?} {}", file.path.display());
+        for planned in Planned::everywhere(&full_facts(), &CiboxConfig::default()) {
+            let label = format!("{:?} {}", planned.platform, planned.file.path.display());
 
-                // Nothing to do is still nothing to do
-                let canonical = render_file(platform, &file).unwrap();
-                assert!(
-                    matches!(
-                        merge_file(platform, &file, &filter, canonical.trim_end()).unwrap(),
-                        MergeOutcome::Unchanged
-                    ),
-                    "{label}: canonical output not idempotent"
-                );
+            // Nothing to do is still nothing to do
+            let canonical = planned.canonical();
+            planned.assert_unchanged(canonical.trim_end());
 
-                // The user deleted the first job
-                let mut without_first = file.clone();
-                let readded = without_first.jobs.remove(0).id;
-                let existing = render_file(platform, &without_first).unwrap();
-                let (expected, _) =
-                    merged(merge_file(platform, &file, &filter, &existing).unwrap());
-                assert!(expected.contains(&format!("{readded}:\n")), "{label}");
-                for existing in [existing.clone(), existing.replace('\n', "\r\n")] {
-                    let (content, _) = merged(
-                        merge_file(platform, &file, &filter, existing.trim_end()).unwrap(),
-                    );
-                    assert_eq!(content.replace("\r\n", "\n"), expected, "{label}");
-                }
+            // The user deleted the first job
+            let mut without_first = planned.file.clone();
+            let readded = without_first.jobs.remove(0).id;
+            let existing = render_file(planned.platform, &without_first).unwrap();
+            let (expected, _) = planned.merge(&existing);
+            assert!(expected.contains(&format!("{readded}:\n")), "{label}");
+            for existing in [existing.clone(), existing.replace('\n', "\r\n")] {
+                let (content, _) = planned.merge(existing.trim_end());
+                assert_eq!(content.replace("\r\n", "\n"), expected, "{label}");
             }
         }
     }
 
     #[test]
     fn test_invalid_yaml_suggests_force() {
-        let facts = full_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = planned_file(Platform::GitHub, &resolved, 0);
-        let filter = no_selection(&resolved);
+        let planned = Planned::ci(Platform::GitHub, &full_facts(), &CiboxConfig::default());
 
         for bad in ["jobs: [unclosed", "- a scalar list, not a mapping"] {
-            let err = merge_file(Platform::GitHub, &file, &filter, bad).unwrap_err();
+            let err = planned.try_merge(bad).unwrap_err();
             assert!(format!("{err:#}").contains("--force"), "{err:#}");
         }
     }
 
     #[test]
     fn test_merge_preserves_user_comments_and_formatting() {
-        let facts = full_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = planned_file(Platform::GitHub, &resolved, 0);
-        let filter = no_selection(&resolved);
+        let planned = Planned::ci(Platform::GitHub, &full_facts(), &CiboxConfig::default());
 
         let existing = r#"name: My CI   # named with care
 # trigger notes live here
@@ -1894,7 +1856,7 @@ jobs:
       # keep this hack until the flake is fixed
       - run: echo mine
 "#;
-        let (content, _) = merged(merge_file(Platform::GitHub, &file, &filter, existing).unwrap());
+        let (content, _) = planned.merge(existing);
         assert!(content.contains("# named with care"), "{}", content);
         assert!(content.contains("# trigger notes live here"), "{}", content);
         assert!(content.contains("# keep this hack"), "{}", content);
@@ -1907,10 +1869,7 @@ jobs:
     /// crushed against it and flush with the left margin.
     #[test]
     fn test_conform_leaves_what_follows_the_job_alone() {
-        let facts = full_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = planned_file(Platform::GitHub, &resolved, 0);
-        let filter = no_selection(&resolved);
+        let planned = Planned::ci(Platform::GitHub, &full_facts(), &CiboxConfig::default());
 
         let existing = r#"name: CI
 on:
@@ -1928,7 +1887,7 @@ jobs:
     steps:
       - run: echo mine
 "#;
-        let (content, counts) = merged(merge_file(Platform::GitHub, &file, &filter, existing).unwrap());
+        let (content, counts) = planned.merge(existing);
         assert_eq!(counts.conformed, 1, "{}", content);
         assert!(!content.contains("echo stale"), "{}", content);
         assert!(
@@ -1948,12 +1907,9 @@ jobs:
     /// it puts the job at the top level
     #[test]
     fn test_conform_leaves_a_trailing_disabled_block_indented() {
-        let facts = full_facts();
         let mut config = CiboxConfig::default();
         config.rust_clippy.enabled = Some(false);
-        let resolved = resolve(&facts, &config);
-        let file = planned_file(Platform::GitHub, &resolved, 0);
-        let filter = no_selection(&resolved);
+        let planned = Planned::ci(Platform::GitHub, &full_facts(), &config);
 
         let existing = r#"name: CI
 on:
@@ -1970,7 +1926,7 @@ jobs:
   #   steps:
   #   - run: cargo fmt -- --check
 "#;
-        let (content, counts) = merged(merge_file(Platform::GitHub, &file, &filter, existing).unwrap());
+        let (content, counts) = planned.merge(existing);
         assert_eq!((counts.conformed, counts.disabled), (1, 1), "{}", content);
         assert!(content.contains("\n  # rust-fmt:\n"), "{}", content);
         assert!(!content.contains("\n# rust-fmt:\n"), "{}", content);
@@ -1982,8 +1938,6 @@ jobs:
     #[test]
     fn test_conform_keeps_aliases_into_the_job_resolving() {
         let facts = cargo_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let filter = no_selection(&resolved);
         let values = |text: &str| -> Value { serde_yaml::from_str(text).unwrap() };
 
         let github = r#"name: CI
@@ -2019,9 +1973,8 @@ mine:
   - echo mine
 "#;
         for (platform, existing) in [(Platform::GitHub, github), (Platform::GitLab, gitlab)] {
-            let file = plan(&resolved, platform).unwrap().swap_remove(0);
-            let (content, counts) =
-                merged(merge_file(platform, &file, &filter, existing).unwrap());
+            let planned = Planned::ci(platform, &facts, &CiboxConfig::default());
+            let (content, counts) = planned.merge(existing);
             assert_eq!((counts.conformed, counts.preserved), (1, 1), "{content}");
             assert!(!content.contains("echo stale"), "{content}");
 
@@ -2032,21 +1985,13 @@ mine:
             };
             assert!(mine(&before).is_mapping(), "fixture rot");
             assert_eq!(mine(&after), mine(&before), "{content}");
-            assert!(matches!(
-                merge_file(platform, &file, &filter, &content).unwrap(),
-                MergeOutcome::Unchanged
-            ));
+            planned.assert_unchanged(&content);
         }
     }
 
     #[test]
     fn test_gitlab_conform_leaves_what_follows_the_job_alone() {
-        let facts = cargo_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = plan(&resolved, Platform::GitLab)
-            .unwrap()
-            .swap_remove(0);
-        let filter = no_selection(&resolved);
+        let planned = Planned::ci(Platform::GitLab, &cargo_facts(), &CiboxConfig::default());
 
         let existing = r#"stages:
 - test
@@ -2063,7 +2008,7 @@ my-job:
   script:
   - echo mine
 "#;
-        let (content, counts) = merged(merge_file(Platform::GitLab, &file, &filter, existing).unwrap());
+        let (content, counts) = planned.merge(existing);
         assert_eq!(counts.conformed, 1, "{}", content);
         assert!(!content.contains("echo stale"), "{}", content);
         assert!(
@@ -2075,17 +2020,14 @@ my-job:
 
     #[test]
     fn test_github_commented_job_updates_but_stays_commented() {
-        let facts = full_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = planned_file(Platform::GitHub, &resolved, 0);
-        let filter = no_selection(&resolved);
+        let planned = Planned::ci(Platform::GitHub, &full_facts(), &CiboxConfig::default());
 
-        let canonical = render_file(Platform::GitHub, &file).unwrap();
+        let canonical = planned.canonical();
         let mut existing = comment_out_job(&canonical, "rust-test");
         // Make the commented content stale
         existing = existing.replace("cargo test", "cargo test --old-flag");
 
-        let (content, counts) = merged(merge_file(Platform::GitHub, &file, &filter, &existing).unwrap());
+        let (content, counts) = planned.merge(&existing);
         assert_eq!(counts.disabled, 1, "{}", content);
         assert_eq!(counts.conformed, 0, "{}", content);
         assert!(content.contains("# rust-test:"), "{}", content);
@@ -2095,50 +2037,34 @@ my-job:
         assert!(doc["jobs"]["rust-test"].is_null(), "{}", content);
 
         // Merging the output again is a no-op
-        assert!(matches!(
-            merge_file(Platform::GitHub, &file, &filter, &content).unwrap(),
-            MergeOutcome::Unchanged
-        ));
+        planned.assert_unchanged(&content);
     }
 
     #[test]
     fn test_github_canonical_commented_job_is_unchanged_in_any_style() {
-        let facts = full_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = planned_file(Platform::GitHub, &resolved, 0);
-        let filter = no_selection(&resolved);
-        let canonical = render_file(Platform::GitHub, &file).unwrap();
+        let planned = Planned::ci(Platform::GitHub, &full_facts(), &CiboxConfig::default());
+        let canonical = planned.canonical();
 
         // `# ` style, and the user's own `#` style: both stay untouched when
         // the content is current
         let ours = comment_out_job(&canonical, "rust-fmt");
         let theirs = ours.replace("  # ", "  #");
         for existing in [ours, theirs] {
-            assert!(
-                matches!(
-                    merge_file(Platform::GitHub, &file, &filter, &existing).unwrap(),
-                    MergeOutcome::Unchanged
-                ),
-                "{existing}"
-            );
+            planned.assert_unchanged(&existing);
         }
     }
 
     #[test]
     fn test_github_commented_job_pruned_when_rule_disabled() {
         let facts = full_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = planned_file(Platform::GitHub, &resolved, 0);
-        let canonical = render_file(Platform::GitHub, &file).unwrap();
+        let canonical = Planned::ci(Platform::GitHub, &facts, &CiboxConfig::default()).canonical();
         let existing = comment_out_job(&canonical, "rust-fmt");
 
         let mut config = CiboxConfig::default();
         config.rust_fmt.enabled = Some(false);
-        let resolved = resolve(&facts, &config);
-        let file = planned_file(Platform::GitHub, &resolved, 0);
-        let filter = no_selection(&resolved);
+        let planned = Planned::ci(Platform::GitHub, &facts, &config);
 
-        let (content, counts) = merged(merge_file(Platform::GitHub, &file, &filter, &existing).unwrap());
+        let (content, counts) = planned.merge(&existing);
         assert_eq!(counts.removed, 1, "{}", content);
         assert_eq!(counts.disabled, 0, "{}", content);
         assert!(!content.contains("rust-fmt"), "{}", content);
@@ -2146,19 +2072,16 @@ my-job:
 
     #[test]
     fn test_github_all_jobs_commented_still_updates() {
-        let facts = full_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = planned_file(Platform::GitHub, &resolved, 0);
-        let filter = no_selection(&resolved);
+        let planned = Planned::ci(Platform::GitHub, &full_facts(), &CiboxConfig::default());
 
-        let mut existing = render_file(Platform::GitHub, &file).unwrap();
-        for job in &file.jobs {
+        let mut existing = planned.canonical();
+        for job in &planned.file.jobs {
             existing = comment_out_job(&existing, &job.id);
         }
         let existing = existing.replace("cargo test", "cargo test --old-flag");
 
-        let (content, counts) = merged(merge_file(Platform::GitHub, &file, &filter, &existing).unwrap());
-        assert_eq!(counts.disabled, file.jobs.len(), "{}", content);
+        let (content, counts) = planned.merge(&existing);
+        assert_eq!(counts.disabled, planned.file.jobs.len(), "{}", content);
         assert!(!content.contains("--old-flag"), "{}", content);
         let doc: Value = serde_yaml::from_str(&content).unwrap();
         assert!(doc["jobs"].is_null(), "{}", content);
@@ -2166,15 +2089,7 @@ my-job:
 
     #[test]
     fn test_rule_selection_only_touches_selected_jobs() {
-        let facts = full_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = planned_file(Platform::GitHub, &resolved, 0);
-        let selection: std::collections::BTreeSet<String> =
-            std::iter::once("rust-test".to_string()).collect();
-        let filter = JobFilter {
-            resolved: &resolved,
-            selection: Some(&selection),
-        };
+        let planned = Planned::ci(Platform::GitHub, &full_facts(), &CiboxConfig::default()).select("rust-test");
 
         let existing = r#"name: CI
 on: [push]
@@ -2193,7 +2108,7 @@ jobs:
       - run: echo mine
 "#;
 
-        let (content, counts) = merged(merge_file(Platform::GitHub, &file, &filter, existing).unwrap());
+        let (content, counts) = planned.merge(existing);
         assert_eq!(counts.conformed, 1, "{}", content);
         // Unselected cibox jobs are left exactly as found, and missing ones
         // are not added
@@ -2205,17 +2120,9 @@ jobs:
 
     #[test]
     fn test_rule_selection_shields_unselected_jobs_from_pruning() {
-        let facts = full_facts();
         let mut config = CiboxConfig::default();
         config.rust_fmt.enabled = Some(false);
-        let resolved = resolve(&facts, &config);
-        let file = planned_file(Platform::GitHub, &resolved, 0);
-        let selection: std::collections::BTreeSet<String> =
-            std::iter::once("rust-test".to_string()).collect();
-        let filter = JobFilter {
-            resolved: &resolved,
-            selection: Some(&selection),
-        };
+        let planned = Planned::ci(Platform::GitHub, &full_facts(), &config).select("rust-test");
 
         let existing = r#"name: CI
 on: [push]
@@ -2230,7 +2137,7 @@ jobs:
       - run: cargo fmt --check
 "#;
 
-        let (content, counts) = merged(merge_file(Platform::GitHub, &file, &filter, existing).unwrap());
+        let (content, counts) = planned.merge(existing);
         // rust-fmt's rule is disabled, but it isn't selected, so it stays
         assert!(content.contains("rust-fmt"), "{}", content);
         assert_eq!(counts.removed, 0, "{}", content);
@@ -2238,10 +2145,7 @@ jobs:
 
     #[test]
     fn test_gitlab_preserves_custom_config_and_conforms_managed() {
-        let facts = full_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = planned_file(Platform::GitLab, &resolved, 0);
-        let filter = no_selection(&resolved);
+        let planned = Planned::ci(Platform::GitLab, &full_facts(), &CiboxConfig::default());
 
         let existing = r#"include:
   - local: extra.yml
@@ -2258,7 +2162,7 @@ my-job:
   script: [echo mine]
 "#;
 
-        let (content, counts) = merged(merge_file(Platform::GitLab, &file, &filter, existing).unwrap());
+        let (content, counts) = planned.merge(existing);
 
         assert!(content.contains("extra.yml"), "{}", content);
         assert!(content.contains(".hidden-template"), "{}", content);
@@ -2269,7 +2173,7 @@ my-job:
         // The custom stage survives because my-job references it
         assert!(content.contains("custom"), "{}", content);
         assert_eq!(counts.conformed, 1);
-        assert_eq!(counts.added, file.jobs.len() - 1);
+        assert_eq!(counts.added, planned.file.jobs.len() - 1);
         assert_eq!((counts.removed, counts.preserved), (0, 1));
     }
 
@@ -2291,10 +2195,7 @@ my-job:
     /// every user job and comment still there.
     #[test]
     fn test_gitlab_merge_of_a_pipeline_big_enough_to_parse_in_parallel() {
-        let facts = full_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = planned_file(Platform::GitLab, &resolved, 0);
-        let filter = no_selection(&resolved);
+        let planned = Planned::ci(Platform::GitLab, &full_facts(), &CiboxConfig::default());
 
         let small = padded_gitlab_pipeline(4);
         let big = padded_gitlab_pipeline(300);
@@ -2302,8 +2203,7 @@ my-job:
         assert!(big.len() >= PARALLEL_PARSE_FROM, "fixture rot: {}", big.len());
 
         for (label, existing, users) in [("small", &small, 4), ("big", &big, 300)] {
-            let (content, counts) =
-                merged(merge_file(Platform::GitLab, &file, &filter, existing).unwrap());
+            let (content, counts) = planned.merge(existing);
             assert!(content.contains("cargo test"), "{label}");
             assert!(!content.contains("echo stale"), "{label}");
             for i in 0..users {
@@ -2311,7 +2211,7 @@ my-job:
                 assert!(content.contains(&format!("what mine-{i} is for")), "{label} comment {i}");
             }
             assert_eq!(counts.conformed, 1, "{label}");
-            assert_eq!(counts.added, file.jobs.len() - 1, "{label}");
+            assert_eq!(counts.added, planned.file.jobs.len() - 1, "{label}");
             assert_eq!((counts.removed, counts.disabled, counts.preserved), (0, 0, users), "{label}");
         }
     }
@@ -2320,17 +2220,14 @@ my-job:
     /// carried the parses
     #[test]
     fn test_invalid_yaml_is_reported_at_every_size() {
-        let facts = full_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = planned_file(Platform::GitLab, &resolved, 0);
-        let filter = no_selection(&resolved);
+        let planned = Planned::ci(Platform::GitLab, &full_facts(), &CiboxConfig::default());
 
         for pad in [0, 400] {
             let mut text = padded_gitlab_pipeline(pad);
             text.push_str("broken:\n  script: [unclosed\n");
             let big = text.len() >= PARALLEL_PARSE_FROM;
             assert_eq!(big, pad > 0, "fixture rot: {}", text.len());
-            let err = merge_file(Platform::GitLab, &file, &filter, &text).unwrap_err();
+            let err = planned.try_merge(&text).unwrap_err();
             assert!(
                 format!("{err:#}").contains("is not valid YAML; use --force to overwrite it"),
                 "pad {pad}: {err:#}"
@@ -2340,10 +2237,7 @@ my-job:
 
     #[test]
     fn test_gitlab_update_narrows_any_tag_release_gating() {
-        let facts = full_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = planned_file(Platform::GitLab, &resolved, 0);
-        let filter = no_selection(&resolved);
+        let planned = Planned::ci(Platform::GitLab, &full_facts(), &CiboxConfig::default());
 
         // A pipeline generated before release jobs were gated on `v*`
         let existing = "stages: [deploy]\n\
@@ -2351,7 +2245,7 @@ my-job:
                         only:\n    refs: [tags]\n\
                         my-release:\n  stage: deploy\n  script: [echo mine]\n  \
                         only:\n    refs: [tags]\n";
-        let (content, _) = merged(merge_file(Platform::GitLab, &file, &filter, existing).unwrap());
+        let (content, _) = planned.merge(existing);
         let doc: Value = serde_yaml::from_str(&content).unwrap();
 
         assert_eq!(
@@ -2365,18 +2259,9 @@ my-job:
 
     #[test]
     fn test_gitlab_update_inserts_added_stages_in_pipeline_order() {
-        let facts = full_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = planned_file(Platform::GitLab, &resolved, 0);
-        let filter = no_selection(&resolved);
-        let canonical: Value =
-            serde_yaml::from_str(&render_file(Platform::GitLab, &file).unwrap()).unwrap();
-        let canonical: Vec<&str> = canonical["stages"]
-            .as_sequence()
-            .unwrap()
-            .iter()
-            .filter_map(Value::as_str)
-            .collect();
+        let planned = Planned::ci(Platform::GitLab, &full_facts(), &CiboxConfig::default());
+        let canonical: Value = serde_yaml::from_str(&planned.canonical()).unwrap();
+        let canonical: Vec<&str> = strings(&canonical["stages"]);
         assert_eq!(
             canonical.last(),
             Some(&"deploy"),
@@ -2387,14 +2272,9 @@ my-job:
         // put their stages after `deploy`, which would publish first
         let existing = "stages: [test, custom, deploy]\n\
                         my-job:\n  stage: custom\n  script: [echo mine]\n";
-        let (content, _) = merged(merge_file(Platform::GitLab, &file, &filter, existing).unwrap());
+        let (content, _) = planned.merge(existing);
         let doc: Value = serde_yaml::from_str(&content).unwrap();
-        let stages: Vec<&str> = doc["stages"]
-            .as_sequence()
-            .unwrap()
-            .iter()
-            .filter_map(Value::as_str)
-            .collect();
+        let stages = strings(&doc["stages"]);
 
         // The user's stage keeps its place, cibox's follow their own order
         assert_eq!(&stages[..2], ["test", "custom"], "{content}");
@@ -2408,19 +2288,11 @@ my-job:
     /// one, and comments on the user's own stages were lost.
     #[test]
     fn test_gitlab_stages_edit_keeps_the_list_style() {
-        let facts = full_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = planned_file(Platform::GitLab, &resolved, 0);
-        let filter = no_selection(&resolved);
-        let canonical = render_file(Platform::GitLab, &file).unwrap();
+        let planned = Planned::ci(Platform::GitLab, &full_facts(), &CiboxConfig::default());
+        let canonical = planned.canonical();
         let declared = |content: &str| -> Vec<String> {
             let doc: Value = serde_yaml::from_str(content).unwrap();
-            doc["stages"]
-                .as_sequence()
-                .unwrap()
-                .iter()
-                .filter_map(|s| s.as_str().map(str::to_string))
-                .collect()
+            strings(&doc["stages"]).into_iter().map(str::to_string).collect()
         };
         let want = declared(&canonical);
 
@@ -2431,7 +2303,7 @@ my-job:
             .replacen("- test\n", "", 1)
             .replacen("- deploy\n", "- deploy\n- e2e # mine\n", 1)
             + "e2e-job:\n  stage: e2e\n  script: [echo mine]\n";
-        let (content, _) = merged(merge_file(Platform::GitLab, &file, &filter, &block).unwrap());
+        let (content, _) = planned.merge(&block);
         let mut expected = want.clone();
         expected.push("e2e".to_string());
         assert_eq!(declared(&content), expected, "{content}");
@@ -2446,7 +2318,7 @@ my-job:
 
         let flow = "stages: [gone, custom]\n\
                     my-job:\n  stage: custom\n  script: [echo mine]\n";
-        let (content, _) = merged(merge_file(Platform::GitLab, &file, &filter, flow).unwrap());
+        let (content, _) = planned.merge(flow);
         let line = content.lines().find(|l| l.starts_with("stages:")).unwrap();
         assert!(line.starts_with("stages: [custom, "), "{content}");
         assert!(line.ends_with(']'), "{content}");
@@ -2459,13 +2331,11 @@ my-job:
     fn test_merge_reconciles_required_variables_header() {
         // Without a Dockerfile the only secret-bearing job is rust-release
         let facts = cargo_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = plan(&resolved, Platform::GitLab).unwrap().swap_remove(0);
-        let filter = no_selection(&resolved);
+        let planned = Planned::ci(Platform::GitLab, &facts, &CiboxConfig::default());
 
         // The secret-bearing job gets re-added, so the header appears
         let existing = "stages: [test]\nrust-test:\n  stage: test\n  script: [echo stale]\n";
-        let (content, _) = merged(merge_file(Platform::GitLab, &file, &filter, existing).unwrap());
+        let (content, _) = planned.merge(existing);
         assert!(
             content.starts_with("# Required CI variables: CARGO_REGISTRY_TOKEN\n"),
             "{}",
@@ -2473,94 +2343,62 @@ my-job:
         );
         // ...exactly once, even though the next merge starts from a file
         // that already carries it
-        let (twice, _) = merged(
-            merge_file(
-                Platform::GitLab,
-                &file,
-                &filter,
-                &content.replace("cargo publish", "echo stale"),
-            )
-            .unwrap(),
-        );
+        let (twice, _) = planned.merge(&content.replace("cargo publish", "echo stale"));
         assert_eq!(twice.matches("Required CI variables").count(), 1);
 
         // No secret-bearing job left: the header goes away
         let mut config = CiboxConfig::default();
         config.rust_release.enabled = Some(false);
-        let resolved = resolve(&facts, &config);
-        let file = plan(&resolved, Platform::GitLab).unwrap().swap_remove(0);
-        let filter = no_selection(&resolved);
-        let (content, _) = merged(merge_file(Platform::GitLab, &file, &filter, &content).unwrap());
+        let planned = Planned::ci(Platform::GitLab, &facts, &config);
+        let (content, _) = planned.merge(&content);
         assert!(!content.contains("Required CI variables"), "{}", content);
 
         // GitHub workflows name their secrets inline, so no header there
-        let facts = full_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = planned_file(Platform::GitHub, &resolved, 1);
-        let filter = no_selection(&resolved);
+        let planned = Planned::release(Platform::GitHub, &full_facts(), &CiboxConfig::default());
         let existing = "name: Release\non:\n  push:\n    tags: [v*]\njobs:\n  \
                         rust-release:\n    runs-on: ubuntu-latest\n    steps:\n      \
                         - run: echo stale\n";
-        let (content, _) = merged(merge_file(Platform::GitHub, &file, &filter, existing).unwrap());
+        let (content, _) = planned.merge(existing);
         assert!(!content.contains("Required CI variables"), "{}", content);
     }
 
     #[test]
     fn test_gitlab_commented_job_keeps_stage_and_sheds_secrets() {
-        let facts = cargo_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = plan(&resolved, Platform::GitLab).unwrap().swap_remove(0);
-        let filter = no_selection(&resolved);
+        let planned = Planned::ci(Platform::GitLab, &cargo_facts(), &CiboxConfig::default());
 
-        let canonical = render_file(Platform::GitLab, &file).unwrap();
+        let canonical = planned.canonical();
         let existing = comment_out_job(&canonical, "rust-release");
 
-        let (content, counts) = merged(merge_file(Platform::GitLab, &file, &filter, &existing).unwrap());
+        let (content, counts) = planned.merge(&existing);
         assert_eq!(counts.disabled, 1, "{}", content);
         // A commented job doesn't run, so its secret isn't required...
         assert!(!content.contains("Required CI variables"), "{}", content);
         assert!(content.contains("# rust-release:"), "{}", content);
         // ...but its stage stays declared, so uncommenting just works
         let doc: Value = serde_yaml::from_str(&content).unwrap();
-        let stages: Vec<&str> = doc["stages"]
-            .as_sequence()
-            .unwrap()
-            .iter()
-            .filter_map(Value::as_str)
-            .collect();
+        let stages = strings(&doc["stages"]);
         assert!(stages.contains(&"deploy"), "{}", content);
 
-        assert!(matches!(
-            merge_file(Platform::GitLab, &file, &filter, &content).unwrap(),
-            MergeOutcome::Unchanged
-        ));
+        planned.assert_unchanged(&content);
     }
 
     #[test]
     fn test_gitlab_commented_job_stage_keeps_its_place_among_the_users() {
-        let facts = cargo_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = plan(&resolved, Platform::GitLab).unwrap().swap_remove(0);
-        let filter = no_selection(&resolved);
+        let planned = Planned::ci(Platform::GitLab, &cargo_facts(), &CiboxConfig::default());
 
         // The user runs their own stage after cibox's `deploy`, whose only
         // job they commented out
-        let canonical = render_file(Platform::GitLab, &file).unwrap();
+        let canonical = planned.canonical();
         assert!(canonical.contains("- deploy\n"), "fixture rot: {canonical}");
         let existing = comment_out_job(&canonical, "rust-release")
             .replacen("- deploy\n", "- deploy\n- notify\n", 1)
             + "my-job:\n  stage: notify\n  script: [echo mine]\n";
 
-        let (content, _) = merged(merge_file(Platform::GitLab, &file, &filter, &existing).unwrap());
+        let (content, _) = planned.merge(&existing);
         // Moving `deploy` after `notify` would run the release after the
         // user's job meant to follow it
         let doc: Value = serde_yaml::from_str(&content).unwrap();
-        let stages: Vec<&str> = doc["stages"]
-            .as_sequence()
-            .unwrap()
-            .iter()
-            .filter_map(Value::as_str)
-            .collect();
+        let stages = strings(&doc["stages"]);
         assert_eq!(&stages[stages.len() - 2..], ["deploy", "notify"], "{content}");
         // ...and the list is left exactly as the user wrote it
         let declared = |text: &str| -> Vec<String> {
@@ -2574,39 +2412,14 @@ my-job:
     }
 
     #[test]
-    fn test_merge_is_idempotent_with_versions() {
-        let facts = full_facts();
-        let mut config = CiboxConfig::default();
-        config.rust_test.versions = Some(vec!["1.85".to_string(), "nightly".to_string()]);
-        let resolved = resolve(&facts, &config);
-        let filter = no_selection(&resolved);
-        for platform in Platform::all() {
-            for file in plan(&resolved, platform).unwrap() {
-                let canonical = render_file(platform, &file).unwrap();
-                assert!(
-                    matches!(
-                        merge_file(platform, &file, &filter, &canonical).unwrap(),
-                        MergeOutcome::Unchanged
-                    ),
-                    "{platform:?} {} not idempotent",
-                    file.path.display()
-                );
-            }
-        }
-    }
-
-    #[test]
     fn test_github_matrix_body_conforms() {
-        let facts = full_facts();
         let mut config = CiboxConfig::default();
         config.rust_test.versions = Some(vec!["1.85".to_string(), "nightly".to_string()]);
-        let resolved = resolve(&facts, &config);
-        let file = planned_file(Platform::GitHub, &resolved, 0);
-        let filter = no_selection(&resolved);
+        let planned = Planned::ci(Platform::GitHub, &full_facts(), &config);
 
         let existing = "name: CI\non: [push]\njobs:\n  rust-test:\n    \
                         runs-on: ubuntu-latest\n    steps:\n      - run: echo stale\n";
-        let (content, _) = merged(merge_file(Platform::GitHub, &file, &filter, existing).unwrap());
+        let (content, _) = planned.merge(existing);
         assert!(content.contains("strategy:"), "{}", content);
         assert!(content.contains("fail-fast: false"), "{}", content);
         assert!(content.contains("CIBOX_RUST_TOOLCHAIN = \"nightly\""), "{}", content);
@@ -2616,12 +2429,9 @@ my-job:
 
     #[test]
     fn test_circleci_matrix_expands_workflow_invocations() {
-        let facts = full_facts();
         let mut config = CiboxConfig::default();
         config.rust_test.versions = Some(vec!["1.85".to_string(), "nightly".to_string()]);
-        let resolved = resolve(&facts, &config);
-        let file = planned_file(Platform::CircleCI, &resolved, 0);
-        let filter = no_selection(&resolved);
+        let planned = Planned::ci(Platform::CircleCI, &full_facts(), &config);
 
         let existing = r#"version: "2.1"
 jobs:
@@ -2638,28 +2448,22 @@ workflows:
       - my-job
 "#;
 
-        let (content, _) = merged(merge_file(Platform::CircleCI, &file, &filter, existing).unwrap());
+        let (content, _) = planned.merge(existing);
         assert!(content.contains("rust-test-1.85"), "{}", content);
         assert!(content.contains("rust-test-nightly"), "{}", content);
         assert!(content.contains("my-job"), "{}", content);
         assert!(content.contains("<< parameters.shell >>"), "{}", content);
         // Merging the merged output again is a no-op: the expanded
         // invocations map back onto the same canonical entries
-        assert!(matches!(
-            merge_file(Platform::CircleCI, &file, &filter, &content).unwrap(),
-            MergeOutcome::Unchanged
-        ));
+        planned.assert_unchanged(&content);
     }
 
     #[test]
     fn test_circleci_stale_matrix_invocations_collapse() {
-        let facts = full_facts();
         // One version left: the job collapses back to a single invocation
         let mut config = CiboxConfig::default();
         config.rust_test.versions = Some(vec!["1.85".to_string()]);
-        let resolved = resolve(&facts, &config);
-        let file = planned_file(Platform::CircleCI, &resolved, 0);
-        let filter = no_selection(&resolved);
+        let planned = Planned::ci(Platform::CircleCI, &full_facts(), &config);
 
         let existing = r#"version: "2.1"
 jobs:
@@ -2682,7 +2486,7 @@ workflows:
           image: rustlang/rust:nightly
 "#;
 
-        let (content, _) = merged(merge_file(Platform::CircleCI, &file, &filter, existing).unwrap());
+        let (content, _) = planned.merge(existing);
         assert!(!content.contains("rust-test-nightly"), "{}", content);
         assert!(!content.contains("parameters"), "{}", content);
         assert!(content.contains("CIBOX_RUST_TOOLCHAIN = \"1.85\""), "{}", content);
@@ -2692,12 +2496,9 @@ workflows:
 
     #[test]
     fn test_circleci_conforms_both_jobs_and_workflow_entries() {
-        let facts = full_facts();
         let mut config = CiboxConfig::default();
         config.rust_fmt.enabled = Some(false);
-        let resolved = resolve(&facts, &config);
-        let file = planned_file(Platform::CircleCI, &resolved, 0);
-        let filter = no_selection(&resolved);
+        let planned = Planned::ci(Platform::CircleCI, &full_facts(), &config);
 
         let existing = r#"version: "2.1"
 jobs:
@@ -2725,7 +2526,7 @@ workflows:
       - rust-fmt
 "#;
 
-        let (content, counts) = merged(merge_file(Platform::CircleCI, &file, &filter, existing).unwrap());
+        let (content, counts) = planned.merge(existing);
 
         assert!(!content.contains("rust-fmt"), "{}", content);
         assert!(content.contains("my-job"), "{}", content);
@@ -2739,34 +2540,25 @@ workflows:
 
     #[test]
     fn test_circleci_commented_job_and_entries_stay_commented() {
-        let facts = full_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = planned_file(Platform::CircleCI, &resolved, 0);
-        let filter = no_selection(&resolved);
+        let planned = Planned::ci(Platform::CircleCI, &full_facts(), &CiboxConfig::default());
 
-        let canonical = render_file(Platform::CircleCI, &file).unwrap();
+        let canonical = planned.canonical();
         // Comment out the job definition and its workflow invocation
         let mut existing = comment_out_job(&canonical, "rust-test");
         assert!(existing.contains("    - rust-test\n"), "fixture rot: {existing}");
         existing = existing.replace("    - rust-test\n", "    # - rust-test\n");
 
         // Both commented pieces are already canonical: nothing to write
-        assert!(matches!(
-            merge_file(Platform::CircleCI, &file, &filter, &existing).unwrap(),
-            MergeOutcome::Unchanged
-        ));
+        planned.assert_unchanged(&existing);
 
         // Stale commented content gets regenerated, still commented
         let stale = existing.replace("cargo test", "cargo test --old-flag");
-        let (content, counts) = merged(merge_file(Platform::CircleCI, &file, &filter, &stale).unwrap());
+        let (content, counts) = planned.merge(&stale);
         assert_eq!(counts.disabled, 1, "{}", content);
         assert!(!content.contains("--old-flag"), "{}", content);
         assert!(content.contains("# rust-test:"), "{}", content);
         assert!(content.contains("# - rust-test"), "{}", content);
-        assert!(matches!(
-            merge_file(Platform::CircleCI, &file, &filter, &content).unwrap(),
-            MergeOutcome::Unchanged
-        ));
+        planned.assert_unchanged(&content);
     }
 
     /// The merges below each leave a file where the only thing out of date
@@ -2777,49 +2569,33 @@ workflows:
     /// something to render has to count every one of them.
     #[test]
     fn test_github_scaffolding_is_the_only_change_needed() {
-        let facts = full_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = planned_file(Platform::GitHub, &resolved, 0);
-        let filter = no_selection(&resolved);
+        let planned = Planned::ci(Platform::GitHub, &full_facts(), &CiboxConfig::default());
 
         // A workflow from before cibox pinned the token down: current in
         // every other respect
-        let canonical = render_file(Platform::GitHub, &file).unwrap();
+        let canonical = planned.canonical();
         let existing = canonical.replace("permissions:\n  contents: read\n", "");
         assert!(!existing.contains("permissions:"), "fixture rot: {existing}");
 
-        let (content, counts) = merged(merge_file(Platform::GitHub, &file, &filter, &existing).unwrap());
+        let (content, counts) = planned.merge(&existing);
         assert_eq!(
             (counts.conformed, counts.added, counts.removed),
             (0, 0, 0),
             "{content}"
         );
         assert!(content.contains("permissions:\n  contents: read\n"), "{content}");
-        assert!(matches!(
-            merge_file(Platform::GitHub, &file, &filter, &content).unwrap(),
-            MergeOutcome::Unchanged
-        ));
+        planned.assert_unchanged(&content);
     }
 
     /// A job body written inline has no lines of its own to rewrite, so the
     /// text phase cannot address it and the tree phase is what conforms it
     #[test]
     fn test_github_inline_job_body_is_the_only_change_needed() {
-        let facts = cargo_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let selection: std::collections::BTreeSet<String> =
-            std::iter::once("rust-fmt".to_string()).collect();
-        let filter = JobFilter {
-            resolved: &resolved,
-            selection: Some(&selection),
-        };
-        let file = plan(&resolved, Platform::GitHub)
-            .unwrap()
-            .swap_remove(0);
+        let planned = Planned::ci(Platform::GitHub, &cargo_facts(), &CiboxConfig::default()).select("rust-fmt");
 
         let existing = "name: CI\non: [push]\npermissions:\n  contents: read\njobs:\n  \
                         rust-fmt: {runs-on: ubuntu-latest, steps: [{run: echo stale}]}\n";
-        let (content, counts) = merged(merge_file(Platform::GitHub, &file, &filter, existing).unwrap());
+        let (content, counts) = planned.merge(existing);
         assert_eq!(counts.conformed, 1, "{content}");
         assert!(!content.contains("echo stale"), "{content}");
         assert!(content.contains("cargo fmt"), "{content}");
@@ -2827,23 +2603,17 @@ workflows:
 
     #[test]
     fn test_gitlab_stage_list_is_the_only_change_needed() {
-        let facts = full_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = planned_file(Platform::GitLab, &resolved, 0);
-        let filter = no_selection(&resolved);
+        let planned = Planned::ci(Platform::GitLab, &full_facts(), &CiboxConfig::default());
 
         // A stage left over from a job that is gone: no job references it,
         // so declaring it only confuses the pipeline view
-        let canonical = render_file(Platform::GitLab, &file).unwrap();
+        let canonical = planned.canonical();
         let existing = canonical.replacen("stages:\n", "stages:\n- gone\n", 1);
         assert!(existing.contains("- gone"), "fixture rot: {existing}");
 
-        let (content, _) = merged(merge_file(Platform::GitLab, &file, &filter, &existing).unwrap());
+        let (content, _) = planned.merge(&existing);
         assert!(!content.contains("- gone"), "{content}");
-        assert!(matches!(
-            merge_file(Platform::GitLab, &file, &filter, &content).unwrap(),
-            MergeOutcome::Unchanged
-        ));
+        planned.assert_unchanged(&content);
     }
 
     /// A `deploy` stage of the user's own, with no cibox job in it: the
@@ -2851,34 +2621,20 @@ workflows:
     /// before any test did
     #[test]
     fn test_gitlab_added_stages_go_before_the_users_deploy() {
-        let facts = cargo_facts();
         let mut config = CiboxConfig::default();
         config.rust_release.enabled = Some(false);
-        let resolved = resolve(&facts, &config);
-        let file = plan(&resolved, Platform::GitLab)
-            .unwrap()
-            .swap_remove(0);
-        let filter = no_selection(&resolved);
-        let canonical: Value =
-            serde_yaml::from_str(&render_file(Platform::GitLab, &file).unwrap()).unwrap();
+        let planned = Planned::ci(Platform::GitLab, &cargo_facts(), &config);
+        let canonical: Value = serde_yaml::from_str(&planned.canonical()).unwrap();
         assert!(
-            !canonical["stages"]
-                .as_sequence()
-                .unwrap()
-                .contains(&Value::from("deploy")),
+            !strings(&canonical["stages"]).contains(&"deploy"),
             "fixture rot: {canonical:?}"
         );
 
         let existing = "stages:\n- deploy\n\
                         deploy-prod:\n  stage: deploy\n  script: [./deploy.sh]\n";
-        let (content, _) = merged(merge_file(Platform::GitLab, &file, &filter, existing).unwrap());
+        let (content, _) = planned.merge(existing);
         let doc: Value = serde_yaml::from_str(&content).unwrap();
-        let stages: Vec<&str> = doc["stages"]
-            .as_sequence()
-            .unwrap()
-            .iter()
-            .filter_map(Value::as_str)
-            .collect();
+        let stages = strings(&doc["stages"]);
         assert!(stages.len() > 1, "{content}");
         assert_eq!(stages.last(), Some(&"deploy"), "{content}");
     }
@@ -2890,124 +2646,80 @@ workflows:
     /// ("chosen stage does not exist").
     #[test]
     fn test_gitlab_stage_of_an_extended_template_is_kept() {
-        let facts = cargo_facts();
         let mut config = CiboxConfig::default();
         config.rust_release.enabled = Some(false);
-        let resolved = resolve(&facts, &config);
-        let file = plan(&resolved, Platform::GitLab)
-            .unwrap()
-            .swap_remove(0);
-        let filter = no_selection(&resolved);
+        let planned = Planned::ci(Platform::GitLab, &cargo_facts(), &config);
 
         let existing = "stages:\n- test\n- deploy\n\
                         .deploy_template:\n  stage: deploy\n  image: alpine:latest\n\
                         deploy-prod:\n  extends: .deploy_template\n  script: [echo deploying]\n";
-        let (content, _) = merged(merge_file(Platform::GitLab, &file, &filter, existing).unwrap());
+        let (content, _) = planned.merge(existing);
 
         let doc: Value = serde_yaml::from_str(&content).unwrap();
-        let stages: Vec<&str> = doc["stages"]
-            .as_sequence()
-            .unwrap()
-            .iter()
-            .filter_map(Value::as_str)
-            .collect();
+        let stages = strings(&doc["stages"]);
         assert!(stages.contains(&"deploy"), "{content}");
-        assert!(matches!(
-            merge_file(Platform::GitLab, &file, &filter, &content).unwrap(),
-            MergeOutcome::Unchanged
-        ));
+        planned.assert_unchanged(&content);
     }
 
     /// The jobs an `include:` brings in are invisible here, so which stages
     /// are still referenced is unknowable and nothing may be pruned
     #[test]
     fn test_gitlab_stages_are_not_pruned_beside_an_include() {
-        let facts = cargo_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = plan(&resolved, Platform::GitLab)
-            .unwrap()
-            .swap_remove(0);
-        let filter = no_selection(&resolved);
+        let planned = Planned::ci(Platform::GitLab, &cargo_facts(), &CiboxConfig::default());
 
         let existing = "include:\n- local: /ci/common.yml\nstages:\n- test\n- integration\n";
-        let (content, _) = merged(merge_file(Platform::GitLab, &file, &filter, existing).unwrap());
+        let (content, _) = planned.merge(existing);
 
         let doc: Value = serde_yaml::from_str(&content).unwrap();
-        let stages: Vec<&str> = doc["stages"]
-            .as_sequence()
-            .unwrap()
-            .iter()
-            .filter_map(Value::as_str)
-            .collect();
+        let stages = strings(&doc["stages"]);
         assert!(stages.contains(&"integration"), "{content}");
         // cibox's own jobs still get the stages they need appended
         assert!(stages.contains(&"lint"), "{content}");
-        assert!(matches!(
-            merge_file(Platform::GitLab, &file, &filter, &content).unwrap(),
-            MergeOutcome::Unchanged
-        ));
+        planned.assert_unchanged(&content);
     }
 
     #[test]
     fn test_gitlab_never_touches_the_users_global_variables() {
-        let facts = full_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = planned_file(Platform::GitLab, &resolved, 0);
-        let filter = no_selection(&resolved);
+        let planned = Planned::ci(Platform::GitLab, &full_facts(), &CiboxConfig::default());
 
         // Top-level `variables:` is the user's, even where a name matches one
         // cibox sets on its own jobs: those set it again for themselves
-        let canonical = render_file(Platform::GitLab, &file).unwrap();
+        let canonical = planned.canonical();
         let existing = canonical.replacen("stages:\n", "variables:\n  CARGO_HOME: .cargo\nstages:\n", 1);
-        assert!(matches!(
-            merge_file(Platform::GitLab, &file, &filter, &existing).unwrap(),
-            MergeOutcome::Unchanged
-        ));
+        planned.assert_unchanged(&existing);
     }
 
     #[test]
     fn test_circleci_missing_workflow_is_the_only_change_needed() {
-        let facts = full_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = planned_file(Platform::CircleCI, &resolved, 0);
-        let filter = no_selection(&resolved);
+        let planned = Planned::ci(Platform::CircleCI, &full_facts(), &CiboxConfig::default());
 
         // Every job is current but nothing invokes any of them: without a
         // workflow CircleCI runs none of this
-        let canonical = render_file(Platform::CircleCI, &file).unwrap();
+        let canonical = planned.canonical();
         let existing = canonical[..canonical.find("workflows:").unwrap()].to_string();
 
-        let (content, _) = merged(merge_file(Platform::CircleCI, &file, &filter, &existing).unwrap());
+        let (content, _) = planned.merge(&existing);
         assert!(content.contains("workflows:"), "{content}");
-        for job in &file.jobs {
+        for job in &planned.file.jobs {
             assert!(content.contains(&format!("- {}", job.id)), "{}: {content}", job.id);
         }
-        assert!(matches!(
-            merge_file(Platform::CircleCI, &file, &filter, &content).unwrap(),
-            MergeOutcome::Unchanged
-        ));
+        planned.assert_unchanged(&content);
     }
 
     #[test]
     fn test_circleci_emptied_workflow_is_the_only_change_needed() {
-        let facts = full_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = planned_file(Platform::CircleCI, &resolved, 0);
-        let filter = no_selection(&resolved);
+        let planned = Planned::ci(Platform::CircleCI, &full_facts(), &CiboxConfig::default());
 
         // A workflow invoking only a job cibox no longer generates: left
         // alone CircleCI rejects the config for the dangling reference
-        let canonical = render_file(Platform::CircleCI, &file).unwrap();
+        let canonical = planned.canonical();
         assert!(!canonical.contains("rust-msrv"), "fixture rot: {canonical}");
         let existing = format!("{canonical}  stale-only:\n    jobs:\n    - rust-msrv\n");
 
-        let (content, _) = merged(merge_file(Platform::CircleCI, &file, &filter, &existing).unwrap());
+        let (content, _) = planned.merge(&existing);
         assert!(!content.contains("stale-only"), "{content}");
         assert!(!content.contains("rust-msrv"), "{content}");
-        assert!(matches!(
-            merge_file(Platform::CircleCI, &file, &filter, &content).unwrap(),
-            MergeOutcome::Unchanged
-        ));
+        planned.assert_unchanged(&content);
     }
 
     /// A flow-style invocation list has no lines of its own to edit, so the
@@ -3016,10 +2728,7 @@ workflows:
     /// rewritten whole instead, keeping the entries it already held.
     #[test]
     fn test_circleci_flow_workflow_list_gains_the_missing_invocations() {
-        let facts = full_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = planned_file(Platform::CircleCI, &resolved, 0);
-        let filter = no_selection(&resolved);
+        let planned = Planned::ci(Platform::CircleCI, &full_facts(), &CiboxConfig::default());
 
         let existing = r#"version: "2.1"
 jobs:
@@ -3034,7 +2743,7 @@ workflows:
     jobs: [rust-test, my-job]
 "#;
 
-        let (content, _) = merged(merge_file(Platform::CircleCI, &file, &filter, existing).unwrap());
+        let (content, _) = planned.merge(existing);
         let doc: Value = serde_yaml::from_str(&content)
             .unwrap_or_else(|e| panic!("merged output is not YAML: {e}\n{content}"));
         let entries = doc["workflows"]["main"]["jobs"]
@@ -3043,26 +2752,20 @@ workflows:
         let invoked: Vec<String> = entries.iter().filter_map(entry_id).collect();
         // The user's own entry survives, and every generated job is invoked
         assert!(invoked.contains(&"my-job".to_string()), "{content}");
-        for job in &file.jobs {
+        for job in &planned.file.jobs {
             assert!(invoked.contains(&job.id), "{} not invoked: {content}", job.id);
         }
-        assert!(matches!(
-            merge_file(Platform::CircleCI, &file, &filter, &content).unwrap(),
-            MergeOutcome::Unchanged
-        ));
+        planned.assert_unchanged(&content);
     }
 
     /// Whatever state `main` is in, a merge leaves it invoking every
     /// generated job, and leaves the rest of the workflow alone
     #[test]
     fn test_circleci_main_gains_the_missing_invocations() {
-        let facts = full_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = planned_file(Platform::CircleCI, &resolved, 0);
-        let filter = no_selection(&resolved);
-        assert!(!file.jobs.iter().any(|j| j.id == "rust-msrv"), "fixture rot");
+        let planned = Planned::ci(Platform::CircleCI, &full_facts(), &CiboxConfig::default());
+        assert!(!planned.file.jobs.iter().any(|j| j.id == "rust-msrv"), "fixture rot");
 
-        let canonical = render_file(Platform::CircleCI, &file).unwrap();
+        let canonical = planned.canonical();
         let jobs = &canonical[..canonical.find("workflows:").unwrap()];
         for workflows in [
             // Its only invocation is of a job no longer generated
@@ -3080,8 +2783,7 @@ workflows:
             "  other:\n    jobs:\n    - rust-test\n",
         ] {
             let existing = format!("{jobs}workflows:\n{workflows}");
-            let (content, _) =
-                merged(merge_file(Platform::CircleCI, &file, &filter, &existing).unwrap());
+            let (content, _) = planned.merge(&existing);
             let doc: Value = serde_yaml::from_str(&content)
                 .unwrap_or_else(|e| panic!("not YAML: {e}\n{workflows}\n{content}"));
             let after = &content[content.find("workflows:").unwrap()..];
@@ -3093,20 +2795,14 @@ workflows:
                 .flatten()
                 .filter_map(entry_id)
                 .collect();
-            for job in &file.jobs {
+            for job in &planned.file.jobs {
                 assert!(invoked.contains(&job.id), "{} for\n{workflows}\n{after}", job.id);
             }
             assert!(!after.contains("rust-msrv"), "{after}");
             for kept in ["when:", "# none yet", "# nothing here"] {
                 assert_eq!(after.contains(kept), workflows.contains(kept), "{kept}: {after}");
             }
-            assert!(
-                matches!(
-                    merge_file(Platform::CircleCI, &file, &filter, &content).unwrap(),
-                    MergeOutcome::Unchanged
-                ),
-                "not idempotent:\n{after}"
-            );
+            planned.assert_unchanged(&content);
         }
     }
 
@@ -3124,26 +2820,21 @@ workflows:
     #[test]
     fn test_github_scaffolds_concurrency_into_ci_only() {
         let facts = full_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let filter = no_selection(&resolved);
         for platform in [Platform::GitHub, Platform::Gitea] {
-            let ci = planned_file(platform, &resolved, 0);
-            let canonical = render_file(platform, &ci).unwrap();
+            let ci = Planned::ci(platform, &facts, &CiboxConfig::default());
+            let canonical = ci.canonical();
             let existing = canonical.replace(github_concurrency_block(&canonical), "");
             assert!(!existing.contains("concurrency"), "fixture rot: {existing}");
 
-            let (content, counts) = merged(merge_file(platform, &ci, &filter, &existing).unwrap());
+            let (content, counts) = ci.merge(&existing);
             assert_eq!(content, canonical);
             assert_eq!((counts.conformed, counts.added, counts.removed), (0, 0, 0));
 
             // release.yml publishes: it has no block, and an update adds none
-            let release = planned_file(platform, &resolved, 1);
-            let canonical = render_file(platform, &release).unwrap();
+            let release = Planned::release(platform, &facts, &CiboxConfig::default());
+            let canonical = release.canonical();
             assert!(!canonical.contains("concurrency"), "{canonical}");
-            assert!(matches!(
-                merge_file(platform, &release, &filter, &canonical).unwrap(),
-                MergeOutcome::Unchanged
-            ));
+            release.assert_unchanged(&canonical);
         }
     }
 
@@ -3151,21 +2842,15 @@ workflows:
     /// off, or regrouping it, is the user's call and has to stick
     #[test]
     fn test_github_never_overrides_the_users_concurrency() {
-        let facts = full_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = planned_file(Platform::GitHub, &resolved, 0);
-        let filter = no_selection(&resolved);
+        let planned = Planned::ci(Platform::GitHub, &full_facts(), &CiboxConfig::default());
 
-        let canonical = render_file(Platform::GitHub, &file).unwrap();
+        let canonical = planned.canonical();
         let theirs =
             "# every run counts\nconcurrency:\n  group: mine\n  cancel-in-progress: false\n";
         let existing = canonical.replace(github_concurrency_block(&canonical), theirs);
         assert!(existing.contains(theirs), "fixture rot: {existing}");
 
-        assert!(matches!(
-            merge_file(Platform::GitHub, &file, &filter, &existing).unwrap(),
-            MergeOutcome::Unchanged
-        ));
+        planned.assert_unchanged(&existing);
     }
 
     /// With every rule off, update prunes cibox's jobs and hands the
@@ -3173,30 +2858,21 @@ workflows:
     /// user's file.
     #[test]
     fn test_no_cancelling_is_scaffolded_into_a_pipeline_cibox_is_leaving() {
-        let dir = tempdir().unwrap();
-        let facts = crate::detection::gather_facts(dir.path());
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let filter = no_selection(&resolved);
+        let facts = ProjectFacts::default();
 
         let github = "name: CI\non: [push]\npermissions:\n  contents: read\njobs:\n  mine:\n    \
                       runs-on: ubuntu-latest\n    steps:\n      - run: echo mine\n  rust-test:\n    \
                       runs-on: ubuntu-latest\n    steps:\n      - run: echo stale\n";
-        let file = plan(&resolved, Platform::GitHub)
-            .unwrap()
-            .swap_remove(0);
-        assert!(file.jobs.is_empty(), "fixture rot");
-        let (content, counts) =
-            merged(merge_file(Platform::GitHub, &file, &filter, github).unwrap());
+        let planned = Planned::ci(Platform::GitHub, &facts, &CiboxConfig::default());
+        assert!(planned.file.jobs.is_empty(), "fixture rot");
+        let (content, counts) = planned.merge(github);
         assert_eq!(counts.removed, 1, "{content}");
         assert!(!content.contains("concurrency"), "{content}");
 
         let gitlab = "stages: [test, custom]\nmine:\n  stage: custom\n  script: [echo mine]\n\
                       rust-test:\n  stage: test\n  script: [echo stale]\n";
-        let file = plan(&resolved, Platform::GitLab)
-            .unwrap()
-            .swap_remove(0);
-        let (content, counts) =
-            merged(merge_file(Platform::GitLab, &file, &filter, gitlab).unwrap());
+        let planned = Planned::ci(Platform::GitLab, &facts, &CiboxConfig::default());
+        let (content, counts) = planned.merge(gitlab);
         assert_eq!(counts.removed, 1, "{content}");
         assert!(!content.contains("workflow"), "{content}");
         assert!(!content.contains("interruptible"), "{content}");
@@ -3221,21 +2897,17 @@ workflows:
 
     #[test]
     fn test_gitlab_update_starts_cancelling_superseded_pipelines() {
-        let facts = full_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = planned_file(Platform::GitLab, &resolved, 0);
-        let filter = no_selection(&resolved);
+        let planned = Planned::ci(Platform::GitLab, &full_facts(), &CiboxConfig::default());
 
-        let canonical = render_file(Platform::GitLab, &file).unwrap();
+        let canonical = planned.canonical();
         let existing = gitlab_before_cancelling(&canonical);
 
-        let (content, counts) =
-            merged(merge_file(Platform::GitLab, &file, &filter, &existing).unwrap());
+        let (content, counts) = planned.merge(&existing);
         // The same pipeline a fresh run writes, block placement included
         assert_eq!(content, canonical);
         // Only the release jobs had nothing to gain
-        let checks = file.jobs.iter().filter(|j| !j.tags_only).count();
-        assert!(checks > 0 && checks < file.jobs.len(), "fixture rot");
+        let checks = planned.file.jobs.iter().filter(|j| !j.tags_only).count();
+        assert!(checks > 0 && checks < planned.file.jobs.len(), "fixture rot");
         assert_eq!(counts.conformed, checks);
     }
 
@@ -3244,19 +2916,15 @@ workflows:
     /// comes back, and is the merge's only edit.
     #[test]
     fn test_gitlab_workflow_is_the_only_change_needed() {
-        let facts = full_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = planned_file(Platform::GitLab, &resolved, 0);
-        let filter = no_selection(&resolved);
+        let planned = Planned::ci(Platform::GitLab, &full_facts(), &CiboxConfig::default());
 
-        let canonical = render_file(Platform::GitLab, &file).unwrap();
+        let canonical = planned.canonical();
         let start = canonical.find("workflow:\n").unwrap();
         let end = canonical.find("\n  - when: always\n").unwrap() + "\n  - when: always\n".len();
         let existing = format!("{}{}", &canonical[..start], &canonical[end..]);
         assert!(!existing.contains("auto_cancel"), "fixture rot: {existing}");
 
-        let (content, counts) =
-            merged(merge_file(Platform::GitLab, &file, &filter, &existing).unwrap());
+        let (content, counts) = planned.merge(&existing);
         assert_eq!((counts.conformed, counts.added, counts.removed), (0, 0, 0));
         assert_eq!(content, canonical);
     }
@@ -3266,10 +2934,7 @@ workflows:
     /// left exactly as written; the jobs still become interruptible.
     #[test]
     fn test_gitlab_never_touches_the_users_workflow() {
-        let facts = full_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = planned_file(Platform::GitLab, &resolved, 0);
-        let filter = no_selection(&resolved);
+        let planned = Planned::ci(Platform::GitLab, &full_facts(), &CiboxConfig::default());
 
         let theirs =
             "workflow:\n  rules:\n    - if: $CI_PIPELINE_SOURCE == \"merge_request_event\"\n    \
@@ -3277,26 +2942,20 @@ workflows:
         let existing =
             format!("{theirs}stages: [test]\nrust-test:\n  stage: test\n  script: [echo stale]\n");
 
-        let (content, _) = merged(merge_file(Platform::GitLab, &file, &filter, &existing).unwrap());
+        let (content, _) = planned.merge(&existing);
         assert!(content.contains(theirs), "{content}");
         assert_eq!(content.matches("workflow:").count(), 1, "{content}");
         assert!(!content.contains("auto_cancel"), "{content}");
         let doc: Value = serde_yaml::from_str(&content).unwrap();
         assert_eq!(doc["rust-test"]["interruptible"], Value::Bool(true));
-        assert!(matches!(
-            merge_file(Platform::GitLab, &file, &filter, &content).unwrap(),
-            MergeOutcome::Unchanged
-        ));
+        planned.assert_unchanged(&content);
     }
 
     /// The scaffolded block joins the settings the file opens with, and the
     /// comments around them stay on the keys they were written for
     #[test]
     fn test_gitlab_workflow_lands_under_the_settings_without_moving_comments() {
-        let facts = full_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = planned_file(Platform::GitLab, &resolved, 0);
-        let filter = no_selection(&resolved);
+        let planned = Planned::ci(Platform::GitLab, &full_facts(), &CiboxConfig::default());
 
         let existing = r#"# Pipeline of the app
 
@@ -3314,7 +2973,7 @@ my-job:
   stage: custom
   script: [echo mine]
 "#;
-        let (content, _) = merged(merge_file(Platform::GitLab, &file, &filter, existing).unwrap());
+        let (content, _) = planned.merge(existing);
         let at = |needle: &str| {
             content
                 .find(needle)
@@ -3329,25 +2988,18 @@ my-job:
         ] {
             assert!(content.contains(kept), "{kept:?} missing from {content}");
         }
-        assert!(matches!(
-            merge_file(Platform::GitLab, &file, &filter, &content).unwrap(),
-            MergeOutcome::Unchanged
-        ));
+        planned.assert_unchanged(&content);
     }
 
     /// A pipeline that opens with a job has no settings to put the block
     /// under. It is appended, which leaves the job's comment on the job.
     #[test]
     fn test_gitlab_workflow_is_appended_to_a_pipeline_that_opens_with_a_job() {
-        let facts = full_facts();
-        let resolved = resolve(&facts, &CiboxConfig::default());
-        let file = planned_file(Platform::GitLab, &resolved, 0);
-        let filter = no_selection(&resolved);
+        let planned = Planned::ci(Platform::GitLab, &full_facts(), &CiboxConfig::default());
 
         // go-test is cibox's but not this project's: the first key is pruned
         let existing = "go-test:\n  script: [echo stale]\n# deploys the docs\nmy-job:\n  script: [echo mine]\n";
-        let (content, counts) =
-            merged(merge_file(Platform::GitLab, &file, &filter, existing).unwrap());
+        let (content, counts) = planned.merge(existing);
         assert_eq!(counts.removed, 1, "{content}");
         assert!(
             content.contains("# deploys the docs\nmy-job:\n"),
@@ -3363,9 +3015,6 @@ my-job:
             content.find("my-job:").unwrap() < content.find("workflow:").unwrap(),
             "{content}"
         );
-        assert!(matches!(
-            merge_file(Platform::GitLab, &file, &filter, &content).unwrap(),
-            MergeOutcome::Unchanged
-        ));
+        planned.assert_unchanged(&content);
     }
 }
