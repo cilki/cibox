@@ -14,7 +14,7 @@ const BUILDS: [(&dyn Rule, &str); 3] = [
     (&ZigBuild, "zig-out/bin"),
 ];
 
-/// Whether `pip install .` puts the project's commands on PATH
+/// Whether installing the project puts its commands on PATH
 fn is_python_package(facts: &ProjectFacts) -> bool {
     facts.python.as_ref().is_some_and(|py| py.installable)
 }
@@ -128,14 +128,15 @@ impl Rule for Vhs {
             }
             bin_dirs.push(*bin_dir);
         }
-        if is_python_package(facts) {
-            let python = python::shell(python::package(facts));
+        if let Some(py) = facts.python.as_ref().filter(|py| py.installable) {
+            let python = python::install_shell(facts, python::package(facts));
             shell.packages.extend(python.packages);
             shell.hook = python.hook;
             shell.prebuilt_libs = python.prebuilt_libs;
             // Activating the virtualenv would put its name in the prompt
             shell = shell.with_env("VIRTUAL_ENV_DISABLE_PROMPT", "1");
-            steps.push(Step::run("Install project", "pip install ."));
+            let install = if py.uv_only { python::UV_SYNC } else { "pip install ." };
+            steps.push(Step::run("Install project", install));
         }
 
         steps.push(Step::run("Record the tapes", record_command(&bin_dirs)));
@@ -242,6 +243,14 @@ mod tests {
         assert!(shell
             .env
             .contains(&("VIRTUAL_ENV_DISABLE_PROMPT".to_string(), "1".to_string())));
+    }
+
+    #[test]
+    fn test_python_package_with_uv_sources_is_installed_with_uv() {
+        let pyproject = format!("{}[tool.uv.sources]\nlib = {{ path = \"lib\" }}\n", PYPROJECT.1);
+        let job = &Vhs.jobs(&facts(&[("demo.tape", TAPE), ("pyproject.toml", &pyproject)]))[0];
+        assert_eq!(command(job, "Install project"), python::UV_SYNC);
+        assert_eq!(job.shell.as_ref().unwrap().packages.last().unwrap(), "uv");
     }
 
     /// A repository with a bare `origin`, and a `vhs` stub that records what

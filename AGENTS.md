@@ -178,7 +178,8 @@ Python package. Other projects have to enable it, because a tape that can't
 find the software records "command not found" and succeeds. A tape should say
 `Require <program>`, which fails the job instead.
 
-The job runs the build rules' own steps (`pip install .` for Python), puts the
+The job runs the build rules' own steps (`pip install .` for Python, or
+`uv sync` where `python-test` uses it), puts the
 executables on PATH and runs `vhs` on each tape from the root of the
 repository, so `Output` paths are relative to that. Tapes without an `Output`
 are skipped: they hold settings for others to `Source`. The GIF, WebM and MP4
@@ -334,6 +335,10 @@ What the shells hold:
   entries off `PYTHONPATH`: nixpkgs lists the Python packages of the project's
   own shell there, and pip would take them for installed. The ruff jobs get
   `ruff` alone.
+- A project whose `[tool.uv]` has a `workspace`, `sources` or an `index` also
+  gets `uv`, and `python-test` and `vhs` install it with `uv sync`, every
+  member of the workspace included. pip doesn't read those settings and would
+  look for each dependency on PyPI. Any other uv project is installed with pip.
 - Jobs that install with pip or run on `bun` also get libstdc++ and zlib on
   `LD_LIBRARY_PATH`. Prebuilt wheels (numpy) and Node-API addons (sharp)
   expect the system to have them, and nix-ld doesn't cover a library loaded

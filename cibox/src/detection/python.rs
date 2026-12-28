@@ -32,6 +32,10 @@ pub struct PythonFacts {
     /// pip, or there is a `[tool.poetry]` package without the
     /// `[build-system]` that would tell pip to use poetry-core.
     pub poetry_only: bool,
+    /// `[tool.uv]` says where dependencies come from: a workspace, `sources`
+    /// or an `index`. pip reads none of it and looks for all of them on PyPI,
+    /// where a workspace member's name is missing or somebody else's package.
+    pub uv_only: bool,
     /// pyproject.toml names a package, so it can be built and uploaded to
     /// PyPI: in `[project]` alongside a `[build-system]`, or in
     /// `[tool.poetry]` when poetry-core is the build backend (Poetry before
@@ -308,6 +312,15 @@ pub(super) fn gather(path: &Path) -> Option<PythonFacts> {
             && !declares("project")
             && !declares("build-system")
             && !has_setup_py);
+    // uv needs a `[project]` to sync, or a workspace of them
+    let uv_only = poetry.is_none()
+        && pyproject
+            .as_ref()
+            .and_then(|table| tool(table, "uv"))
+            .is_some_and(|uv| {
+                let has = |key: &str| uv.get(key).is_some();
+                has("workspace") || declares("project") && (has("sources") || has("index"))
+            });
     let application = declares("project") && !package && !has_setup_py && !poetry_only;
 
     Some(PythonFacts {
@@ -321,6 +334,7 @@ pub(super) fn gather(path: &Path) -> Option<PythonFacts> {
                 || declares("build-system")),
         application,
         poetry_only,
+        uv_only,
         publishable,
         requires_python,
         poetry_python,
@@ -685,6 +699,30 @@ mod tests {
 
     /// pytest exits 5 when it collects nothing, so a project without tests
     /// would get a test job that fails on every push
+    /// Where `[tool.uv]` sends pip's search for a dependency is lost on pip
+    #[test]
+    fn test_uv_only_is_what_pip_cannot_find() {
+        let uv_only = |pyproject: &str| {
+            let dir = tempdir().unwrap();
+            fs::write(dir.path().join("pyproject.toml"), pyproject).unwrap();
+            gather(dir.path()).unwrap().uv_only
+        };
+        const PROJECT: &str = "[project]\nname = \"p\"\n";
+        const SOURCES: &str = "[tool.uv.sources]\nlib = { path = \"lib\" }\n";
+        const INDEX: &str = "[[tool.uv.index]]\nurl = \"https://example.com/simple\"\n";
+        assert!(uv_only(&format!("{PROJECT}{SOURCES}")));
+        assert!(uv_only(&format!("{PROJECT}{INDEX}")));
+        // The root of a workspace needs no project of its own
+        assert!(uv_only("[tool.uv.workspace]\nmembers = [\"packages/*\"]\n"));
+
+        // Other settings change nothing about where pip has to look
+        assert!(!uv_only(PROJECT));
+        assert!(!uv_only(&format!("{PROJECT}[tool.uv]\npackage = true\n")));
+        // No project for uv to install, or one that is Poetry's
+        assert!(!uv_only(SOURCES));
+        assert!(!uv_only(&format!("{PROJECT}{SOURCES}[tool.poetry]\n")));
+    }
+
     #[test]
     fn test_project_without_tests_has_none() {
         assert!(!has_tests_with(&[]));

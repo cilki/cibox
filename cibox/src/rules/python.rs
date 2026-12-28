@@ -39,6 +39,26 @@ pub(crate) fn shell(package: &str) -> Shell {
         .with_hook(VENV_HOOK)
 }
 
+/// [`shell`] with what else the project is installed with
+pub(crate) fn install_shell(facts: &ProjectFacts, package: &str) -> Shell {
+    let mut shell = shell(package);
+    if facts.python.as_ref().is_some_and(|py| py.uv_only) {
+        shell.packages.push("uv".to_string());
+    }
+    shell
+}
+
+/// Installs the project, its dependencies and every other member of its
+/// workspace with uv, at the versions uv.lock pins.
+///
+/// They go into the job's virtualenv, beside whatever is in there already
+/// (`--inexact`; uv removes the rest otherwise, pip included). `--python`
+/// holds uv to the virtualenv's interpreter: it would replace the virtualenv
+/// with one of the version `.python-version` pins, and a leg of a `versions`
+/// matrix would run on that one.
+pub(crate) const UV_SYNC: &str =
+    "uv sync --active --inexact --python \"$VIRTUAL_ENV/bin/python\" --all-packages";
+
 /// The dev shell of the ruff jobs. ruff is a single program built by
 /// nixpkgs and needs no interpreter. The one PyPI ships is prebuilt
 /// for another loader.
@@ -224,6 +244,7 @@ fn application_install_command(extra: Option<&str>) -> String {
 /// `tests`, `testing`, `dev`) — come along: pytest plugins live there, and a suite written against
 /// pytest-asyncio or a fixture plugin fails outright without them. A Poetry
 /// project may keep them in a Poetry group instead, which only Poetry installs.
+/// uv installs a project that says where to find its dependencies in `[tool.uv]`.
 fn install_steps(facts: &ProjectFacts) -> Vec<Step> {
     let Some(py) = &facts.python else {
         return Vec::new();
@@ -259,6 +280,15 @@ fn install_steps(facts: &ProjectFacts) -> Vec<Step> {
             command += &format!(" --extras {extra}");
         }
         steps.push(Step::run("Install project with Poetry", command));
+    } else if py.uv_only {
+        let mut command = UV_SYNC.to_string();
+        if let Some(group) = &py.test_group {
+            command += &format!(" --group {group}");
+        }
+        if let Some(extra) = &py.test_extra {
+            command += &format!(" --extra {extra}");
+        }
+        steps.push(Step::run("Install project with uv", command));
     } else if py.application {
         steps.push(Step::run(
             "Install project dependencies",
@@ -272,7 +302,7 @@ fn install_steps(facts: &ProjectFacts) -> Vec<Step> {
         };
         steps.push(Step::run("Install project", command));
     }
-    if let Some(group) = &py.test_group {
+    if let Some(group) = py.test_group.as_ref().filter(|_| !py.uv_only) {
         // `--group` arrived in pip 25.1, newer than the pip an interpreter
         // may put into its virtualenv
         steps.push(Step::run(
@@ -297,13 +327,13 @@ fn poetry_installs(py: &PythonFacts) -> bool {
 ///
 /// After `pip install .` the root has to stay off the path: the package in the
 /// checkout would hide the installed one, which alone has the compiled
-/// extensions. Poetry installs the project in place, or not at all under
-/// `package-mode = false`, so there the root is right either way.
+/// extensions. Poetry and uv install the project in place, or not at all if it
+/// isn't a package, so there the root is right either way.
 fn pytest_command(facts: &ProjectFacts) -> &'static str {
     let pip_installs_project = facts
         .python
         .as_ref()
-        .is_some_and(|py| py.installable && !poetry_installs(py));
+        .is_some_and(|py| py.installable && !poetry_installs(py) && !py.uv_only);
     if pip_installs_project {
         "pytest"
     } else {
@@ -343,14 +373,14 @@ impl Rule for PythonTest {
         steps.push(Step::run("Install pytest", "pip install pytest"));
         steps.push(Step::run("Run tests", pytest_command(facts)));
         let job = Job::new(self.id(), self.name(), Stage::Test)
-            .with_shell(shell(package(facts)))
+            .with_shell(install_shell(facts, package(facts)))
             .with_timeout(30)
             .with_steps(steps);
         // A version that names no nixpkgs attribute was rejected by
         // `parse_config`; one that still gets here falls back to the default
         vec![with_versions(job, &self.versions, |v| {
             let configured = crate::config::nix::python_package(v);
-            shell(configured.as_deref().unwrap_or(package(facts)))
+            install_shell(facts, configured.as_deref().unwrap_or(package(facts)))
         })]
     }
 }
@@ -712,6 +742,35 @@ mod tests {
         let commands = install_commands(&facts);
         assert_eq!(commands[0], POETRY);
         assert!(commands[1].ends_with("pip install --group dev"), "{commands:?}");
+    }
+
+    /// pip knows nothing of `[tool.uv]` and asks PyPI for a dependency that is
+    /// another member of the workspace
+    #[test]
+    fn test_uv_installs_what_pip_cannot_find() {
+        const WORKSPACE: &str = "[tool.uv.sources]\nlib = { workspace = true }\n\
+                                 [tool.uv.workspace]\nmembers = [\"packages/*\"]\n";
+        let group = "[dependency-groups]\ndev = [\"pytest-mock\"]\n";
+        let extra = "[project.optional-dependencies]\ntest = [\"pytest-mock\"]\n";
+        for (pyproject, options) in [
+            (format!("{PACKAGE}{WORKSPACE}"), ""),
+            (format!("{PACKAGE}{WORKSPACE}{group}"), " --group dev"),
+            (format!("{PACKAGE}{extra}{WORKSPACE}"), " --extra test"),
+            (format!("[project]\nname = \"app\"\n{WORKSPACE}"), ""),
+            (format!("{group}{WORKSPACE}"), " --group dev"),
+        ] {
+            let facts = facts_with(&[("pyproject.toml", &pyproject)]);
+            assert_eq!(install_commands(&facts), [format!("{UV_SYNC}{options}")], "{pyproject}");
+            assert_eq!(pytest_command(&facts), "python -m pytest");
+
+            // Every leg of a matrix needs uv too
+            let rule = PythonTest {
+                versions: vec!["3.13".to_string(), "3.14".to_string()],
+            };
+            for leg in rule.jobs(&facts)[0].matrix.as_ref().unwrap() {
+                assert_eq!(leg.shell.packages.last().unwrap(), "uv", "{}", leg.version);
+            }
+        }
     }
 
     /// Force-enabling the rule on a project with no Python at all leaves the
