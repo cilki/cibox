@@ -15,10 +15,12 @@
 
 use crate::config::Platform;
 use crate::error::Result;
-use crate::generator::disabled::{self, DisabledBlock, Scan};
-use crate::generator::{JobFilter, PlannedFile};
+use crate::generator::disabled::{self, DisabledBlock, DisabledEntries};
+use crate::generator::{reconcile_required_variables, JobFilter, PlannedFile};
 use crate::ir::{Job, Stage};
-use crate::platforms::github::lower::{tag_gate as gate_of_triggers, TagGate};
+use crate::platforms::circleci::lower::lower_circleci;
+use crate::platforms::github::lower::{lower_github_gated, tag_gate as gate_of_triggers, TagGate};
+use crate::platforms::gitlab::lower::lower_gitlab;
 use anyhow::{anyhow, bail, Context};
 use serde_yaml::Value;
 use std::borrow::Cow;
@@ -116,21 +118,110 @@ fn merge_lf(
         );
     }
 
-    match platform {
-        Platform::GitHub | Platform::Gitea => {
-            merge_github(platform, file, filter, existing, &parse, scan)
-        }
-        Platform::GitLab => merge_gitlab(file, filter, existing, &parse, scan),
-        Platform::CircleCI => merge_circleci(file, filter, existing, &parse, scan),
+    let region = JobsRegion::of(platform, &parse, &file.path)?;
+    let split = split_plan(&file.jobs, &region.keys, scan.blocks, filter);
+    let current = parse.values()?;
+    let canonical = match platform {
+        Platform::GitHub | Platform::Gitea => serde_yaml::to_value(lower_github_gated(
+            &split.kept(),
+            file.kind,
+            tag_gate(file, current),
+            platform,
+        )),
+        Platform::GitLab => serde_yaml::to_value(lower_gitlab(&split.kept())),
+        Platform::CircleCI => serde_yaml::to_value(lower_circleci(&split.kept())),
+    }?;
+    let no_jobs = serde_yaml::Mapping::new();
+    let canonical_jobs = match platform {
+        Platform::GitLab => canonical.as_mapping(),
+        _ => canonical.get("jobs").and_then(Value::as_mapping),
     }
+    .unwrap_or(&no_jobs);
+    let plan = JobsPlan {
+        canonical: canonical_jobs,
+        adds: &split.adds,
+        filter,
+        path: &file.path,
+    };
+
+    // The text phase: the commented blocks live outside the YAML value tree,
+    // and conforming or adding a live job through the text is what keeps the
+    // blank lines and comments around it intact
+    let mut counts = Counts::default();
+    let mut edits = block_edits(&split.blocks, canonical_jobs, &mut counts)?;
+    let mut ops = JobOps::default();
+    conform_jobs(&region, existing, &plan, &mut counts, &mut edits, &mut ops)?;
+    add_jobs(existing, region.node.as_ref(), &plan, &mut counts, &mut edits)?;
+
+    // The text phase never writes a document key, so what the platforms read
+    // off this parse holds for its output too
+    let rest = match platform {
+        Platform::GitHub | Platform::Gitea => github_rest(current, &canonical),
+        Platform::GitLab => gitlab_rest(current, canonical_jobs, filter),
+        Platform::CircleCI => {
+            circleci_rest(existing, &parse, &canonical, &split, &scan.entries, filter, &mut edits)?
+        }
+    };
+
+    // The tree phase. With no work for it, the text the text phase produced
+    // is the answer already: reparsing it costs as much as the original parse
+    // did, and rendering the tree back costs about as much again.
+    let edited = apply_edits(existing, edits);
+    let mut content = if ops.is_empty() && rest.edit.is_none() {
+        edited.unwrap_or_else(|| existing.to_string())
+    } else {
+        // Failing to reparse is cibox's fault, not the file's: everything the
+        // text phase wrote is canonical output it rendered itself
+        let reparsed = edited
+            .map(|text| Parse::of(&text, &file.path))
+            .transpose()
+            .context("the text phase's own output reparses")?;
+        let parse = reparsed.as_ref().unwrap_or(&parse);
+        apply_job_ops(&JobsRegion::of(platform, parse, &file.path)?, &ops, &plan)?;
+        if let Some(edit) = rest.edit {
+            edit(&parse.root()?)?;
+        }
+        parse.tree.to_string()
+    };
+    let header = header_jobs(&file.jobs, filter, &split.disabled_ids, &region.keys);
+    reconcile_required_variables(platform, &header, &mut content);
+
+    if content == existing {
+        return Ok(MergeOutcome::Unchanged);
+    }
+    // Every platform rejects a pipeline without a job: none the user keeps,
+    // no managed one that stays generated or gets re-added, and no
+    // commented-out one being kept up to date for the user to uncomment
+    let has_jobs = rest.runs_unlisted_jobs
+        || counts.disabled > 0
+        || !split.adds.is_empty()
+        || region
+            .keys
+            .iter()
+            .any(|id| !filter.managed(id) || get(canonical_jobs, id).is_some());
+    Ok(match has_jobs {
+        true => MergeOutcome::Merged { content, counts },
+        false => MergeOutcome::WouldEmpty,
+    })
 }
+
+/// What a platform's merge has to do outside of the job region
+struct Rest<'a> {
+    /// Edits the document's other keys, on the syntax tree of the text
+    /// phase's output. `None` when they are fine as they are.
+    edit: Option<RootEdit<'a>>,
+    /// Whether the pipeline runs jobs the file doesn't list, which make it
+    /// valid even when it lists none
+    runs_unlisted_jobs: bool,
+}
+
+type RootEdit<'a> = Box<dyn FnOnce(&Mapping) -> Result<()> + 'a>;
 
 /// The two views of one pipeline's text a merge needs: the plain value tree
 /// it measures jobs against, and the lossless syntax tree it edits.
 ///
 /// Parsing YAML twice over is the bulk of a merge's work, so a parse is made
-/// once per text and shared by every phase that reads it (see
-/// [`TextPhase::finish`]).
+/// once per text and shared by every phase that reads it (see [`merge_lf`]).
 struct Parse {
     tree: YamlFile,
     value: Value,
@@ -316,20 +407,9 @@ fn string_keys(map: &serde_yaml::Mapping) -> Vec<String> {
         .collect()
 }
 
-/// Where a platform keeps its jobs in the document.
-#[derive(Debug, Clone, Copy)]
-enum JobsAt {
-    /// Under a top-level `jobs:` mapping (GitHub/Gitea, CircleCI)
-    JobsKey,
-    /// At the document root, mixed with configuration keys (GitLab)
-    Root,
-}
-
-/// A platform's job region resolved against one parse: the three views of it
-/// every phase of a merge needs. The region is resolved twice per merge —
-/// once on the original text for the text phase, once on the result for the
-/// tree phase — which is the whole of what a platform has to say about where
-/// its jobs live.
+/// Where a platform keeps its jobs, read off one parse: the three views of it
+/// every phase of a merge needs. It is read twice per merge — once from the
+/// original text for the text phase, once from the result for the tree phase.
 struct JobsRegion<'a> {
     /// The region's keys that are jobs, in document order
     keys: Vec<String>,
@@ -340,47 +420,36 @@ struct JobsRegion<'a> {
     node: Option<Mapping>,
 }
 
-impl JobsAt {
-    /// Read the job region out of `parse`. An empty region is legitimate —
-    /// that is what every job being commented out or deleted looks like —
-    /// but a `jobs:`-key file without the key at all is not a pipeline cibox
-    /// can merge into.
-    fn resolve<'a>(self, parse: &'a Parse, path: &Path) -> Result<JobsRegion<'a>> {
+impl<'a> JobsRegion<'a> {
+    /// GitLab keeps its jobs at the document root, mixed with configuration
+    /// keys; the others under a top-level `jobs:` mapping. An empty region is
+    /// legitimate — that is what every job being commented out or deleted
+    /// looks like — but a file without the `jobs:` key at all is not a
+    /// pipeline cibox can merge into.
+    fn of(platform: Platform, parse: &'a Parse, path: &Path) -> Result<Self> {
         let root_values = parse.values()?;
         let root = parse.root()?;
-        Ok(match self {
-            JobsAt::Root => JobsRegion {
+        if platform == Platform::GitLab {
+            return Ok(Self {
                 keys: gitlab_job_keys(root_values),
                 values: Cow::Borrowed(root_values),
                 node: Some(root),
-            },
-            JobsAt::JobsKey => {
-                let values = match get(root_values, "jobs") {
-                    Some(Value::Mapping(m)) => Cow::Borrowed(m),
-                    Some(Value::Null) => Cow::Owned(serde_yaml::Mapping::new()),
-                    _ => bail!(
-                        "{} has no `jobs:` mapping; use --force to overwrite it",
-                        path.display()
-                    ),
-                };
-                JobsRegion {
-                    keys: string_keys(&values),
-                    values,
-                    node: root.get_mapping("jobs"),
-                }
-            }
+            });
+        }
+        let values = match get(root_values, "jobs") {
+            Some(Value::Mapping(m)) => Cow::Borrowed(m),
+            Some(Value::Null) => Cow::Owned(serde_yaml::Mapping::new()),
+            _ => bail!(
+                "{} has no `jobs:` mapping; use --force to overwrite it",
+                path.display()
+            ),
+        };
+        Ok(Self {
+            keys: string_keys(&values),
+            values,
+            node: root.get_mapping("jobs"),
         })
     }
-}
-
-/// The `jobs:` mapping of freshly lowered canonical output, empty when the
-/// resolution left no job for this file
-fn canonical_job_mapping(canonical: &Value) -> serde_yaml::Mapping {
-    canonical
-        .get("jobs")
-        .and_then(Value::as_mapping)
-        .cloned()
-        .unwrap_or_default()
 }
 
 /// A mapping of the one entry `key: value`
@@ -615,8 +684,7 @@ fn conform_jobs(
 }
 
 /// Apply the text phase's replacements. `None` when there were none, which
-/// is what tells the tree phase its parse of the original text is still good
-/// (see [`TextPhase::finish`]).
+/// is what tells the tree phase its parse of the original text is still good.
 fn apply_edits(text: &str, mut edits: Vec<Edit>) -> Option<String> {
     if edits.is_empty() {
         return None;
@@ -717,64 +785,6 @@ fn add_jobs(
     Ok(())
 }
 
-/// The replacements the text phase queued (a platform may add its own), and
-/// the work the text can't do for [`apply_job_ops`] to do on the tree
-struct TextPhase {
-    edits: Vec<Edit>,
-    ops: JobOps,
-}
-
-/// The text phase of a merge, which is the same on every platform: the
-/// commented blocks live outside the YAML value tree, and conforming or
-/// adding a live job through the text is what keeps the blank lines and
-/// comments around it intact.
-fn text_phase(
-    region: &JobsRegion,
-    existing: &str,
-    blocks: &[DisabledBlock],
-    plan: &JobsPlan,
-    counts: &mut Counts,
-) -> Result<TextPhase> {
-    let mut edits = block_edits(blocks, plan.canonical, counts)?;
-    let mut ops = JobOps::default();
-    conform_jobs(region, existing, plan, counts, &mut edits, &mut ops)?;
-    add_jobs(existing, region.node.as_ref(), plan, counts, &mut edits)?;
-    Ok(TextPhase { edits, ops })
-}
-
-impl TextPhase {
-    /// Apply the replacements, then run the tree phase: [`JobOps`] on the
-    /// job region `at` names, then the platform's own `edit_root`, which
-    /// `root_work` says has anything to do. With no tree work at all, the
-    /// text the text phase produced is the answer already: reparsing it costs
-    /// as much as the original parse did, and rendering the tree back costs
-    /// about as much again.
-    fn finish(
-        self,
-        existing: &str,
-        parse: &Parse,
-        at: JobsAt,
-        plan: &JobsPlan,
-        root_work: bool,
-        edit_root: impl FnOnce(&Mapping) -> Result<()>,
-    ) -> Result<String> {
-        let edited = apply_edits(existing, self.edits);
-        if self.ops.is_empty() && !root_work {
-            return Ok(edited.unwrap_or_else(|| existing.to_string()));
-        }
-        // Failing to reparse is cibox's fault, not the file's: everything the
-        // text phase wrote is canonical output it rendered itself
-        let reparsed = edited
-            .map(|text| Parse::of(&text, plan.path))
-            .transpose()
-            .context("the text phase's own output reparses")?;
-        let parse = reparsed.as_ref().unwrap_or(parse);
-        apply_job_ops(&at.resolve(parse, plan.path)?, &self.ops, plan)?;
-        edit_root(&parse.root()?)?;
-        Ok(parse.tree.to_string())
-    }
-}
-
 /// The planned jobs whose secrets the file's live pipeline will need: the
 /// managed jobs that end up active, plus unselected planned jobs the file
 /// already runs.
@@ -816,89 +826,26 @@ fn tag_gate(file: &PlannedFile, current: &serde_yaml::Mapping) -> TagGate {
     }
 }
 
-fn merge_github(
-    platform: Platform,
-    file: &PlannedFile,
-    filter: &JobFilter,
-    existing: &str,
-    parse: &Parse,
-    scan: Scan,
-) -> Result<MergeOutcome> {
-    let mut counts = Counts::default();
-
-    let region = JobsAt::JobsKey.resolve(parse, &file.path)?;
-    let split = split_plan(&file.jobs, &region.keys, scan.blocks, filter);
-
-    let canonical = serde_yaml::to_value(crate::platforms::github::lower::lower_github_gated(
-        &split.kept(),
-        file.kind,
-        tag_gate(file, parse.values()?),
-        platform,
-    ))?;
-    let canonical_jobs = canonical_job_mapping(&canonical);
-    let plan = JobsPlan {
-        canonical: &canonical_jobs,
-        adds: &split.adds,
-        filter,
-        path: &file.path,
-    };
-
-    let phase = text_phase(&region, existing, &split.blocks, &plan, &mut counts)?;
-
-    // Only `jobs` is managed; user-tuned triggers/env/permissions are kept.
-    // Scaffold `name`/`on`/`permissions`/`concurrency` solely when the
-    // workflow lacks them, so a `concurrency` the user rewrote — or switched
-    // off with `cancel-in-progress: false` — is theirs to keep.
-    // The text phase never writes a document key, so what is missing from
-    // this parse is missing from its output too.
-    let current_map = parse.values()?;
+/// Only `jobs` is managed; user-tuned triggers/env/permissions are kept.
+/// `name`/`on`/`permissions`/`concurrency` are scaffolded solely when the
+/// workflow lacks them, so a `concurrency` the user rewrote — or switched
+/// off with `cancel-in-progress: false` — is theirs to keep.
+fn github_rest<'a>(current: &serde_yaml::Mapping, canonical: &'a Value) -> Rest<'a> {
     let scaffold: Vec<(&str, &Value)> = ["name", "on", "permissions", "concurrency"]
         .into_iter()
-        .filter(|key| get(current_map, key).is_none())
+        .filter(|key| get(current, key).is_none())
         .filter_map(|key| canonical.get(key).map(|value| (key, value)))
         .collect();
-
-    let content = phase.finish(
-        existing,
-        parse,
-        JobsAt::JobsKey,
-        &plan,
-        !scaffold.is_empty(),
-        |root| {
+    let edit = (!scaffold.is_empty()).then(|| -> RootEdit {
+        Box::new(move |root| {
             for (key, value) in scaffold {
                 let (_doc, node) = fragment(key, value)?;
                 root.insert_before("jobs", key, node);
             }
             Ok(())
-        },
-    )?;
-    if content == existing {
-        return Ok(MergeOutcome::Unchanged);
-    }
-    if strips_every_job(&region, filter, &canonical_jobs, &split.adds, &counts) {
-        return Ok(MergeOutcome::WouldEmpty);
-    }
-    Ok(MergeOutcome::Merged { content, counts })
-}
-
-/// Whether the merge leaves the file with no job at all, which every
-/// platform rejects as an invalid pipeline: no job the user keeps, no
-/// managed job that stays generated or gets re-added, and no commented-out
-/// one being kept up to date for the user to uncomment.
-fn strips_every_job(
-    region: &JobsRegion,
-    filter: &JobFilter,
-    canonical_jobs: &serde_yaml::Mapping,
-    adds: &[String],
-    counts: &Counts,
-) -> bool {
-    let live_jobs = region
-        .keys
-        .iter()
-        .filter(|k| !filter.managed(k) || get(canonical_jobs, k).is_some())
-        .count()
-        + adds.len();
-    live_jobs == 0 && counts.disabled == 0
+        })
+    });
+    Rest { edit, runs_unlisted_jobs: false }
 }
 
 /// Top-level `.gitlab-ci.yml` keys that are configuration, not jobs.
@@ -924,37 +871,12 @@ fn gitlab_job_keys(map: &serde_yaml::Mapping) -> Vec<String> {
         .collect()
 }
 
-fn merge_gitlab(
-    file: &PlannedFile,
+/// Only `stages` is managed beside the jobs, and `workflow` scaffolded
+fn gitlab_rest<'a>(
+    current: &'a serde_yaml::Mapping,
+    canonical: &'a serde_yaml::Mapping,
     filter: &JobFilter,
-    existing: &str,
-    parse: &Parse,
-    scan: Scan,
-) -> Result<MergeOutcome> {
-    let mut counts = Counts::default();
-    let region = JobsAt::Root.resolve(parse, &file.path)?;
-    let split = split_plan(&file.jobs, &region.keys, scan.blocks, filter);
-
-    let canonical =
-        serde_yaml::to_value(crate::platforms::gitlab::lower::lower_gitlab(&split.kept()))?;
-    let canonical_map = canonical
-        .as_mapping()
-        .expect("GitLabCI serializes to a mapping");
-
-    let plan = JobsPlan {
-        canonical: canonical_map,
-        adds: &split.adds,
-        filter,
-        path: &file.path,
-    };
-    let phase = text_phase(&region, existing, &split.blocks, &plan, &mut counts)?;
-
-    // The text phase rewrites job bodies and comment blocks and nothing
-    // else, so the document keys below read the same off this parse as off a
-    // parse of its output — and deciding them here is what lets a merge with
-    // no tree edits to make skip parsing that output at all.
-    let current_map = parse.values()?;
-
+) -> Rest<'a> {
     // Conform `stages` to what the final jobs reference. The canonical stages
     // cover every managed job, commented-out ones included, so a commented
     // job's stage stays where the user declared it and uncommenting the job
@@ -966,7 +888,7 @@ fn merge_gitlab(
     // through `extends` or a merge key without naming it itself, and GitLab
     // rejects the whole pipeline ("chosen stage does not exist") when a job
     // lands in a stage the final `stages:` doesn't declare.
-    let user_stages: Vec<&Value> = current_map
+    let user_stages: Vec<&Value> = current
         .iter()
         .filter(|(key, _)| {
             key.as_str()
@@ -974,15 +896,15 @@ fn merge_gitlab(
         })
         .filter_map(|(_, entry)| entry.get("stage"))
         .collect();
-    let declared = get(current_map, "stages");
+    let declared = get(current, "stages");
     let existing_stages: &[Value] = declared
         .and_then(Value::as_sequence)
         .map_or(&[], Vec::as_slice);
     // An `include:`d file contributes jobs this document never shows, so
     // there is no telling which of the declared stages they land in. Keep
     // the list as it is and only append what cibox's own jobs need.
-    let prune = get(current_map, "include").is_none();
-    let canonical_stages: &[Value] = get(canonical_map, "stages")
+    let prune = get(current, "include").is_none();
+    let canonical_stages: &[Value] = get(canonical, "stages")
         .and_then(Value::as_sequence)
         .map_or(&[], Vec::as_slice);
     let mut stages = existing_stages.to_vec();
@@ -1017,26 +939,19 @@ fn merge_gitlab(
     // pipeline has none, never edited once it does. A user's own block is
     // usually `rules:` deciding which pipelines exist at all, and there is no
     // adding the auto-cancel rules to those without changing what they match.
-    let workflow =
-        get(canonical_map, "workflow").filter(|_| get(current_map, "workflow").is_none());
+    let workflow = get(canonical, "workflow").filter(|_| get(current, "workflow").is_none());
     // It goes under the last of the settings the file opens with — after
     // that key rather than before the next, so a comment above whatever
     // follows stays with it. A file that opens with a job gets it appended,
     // which is also where a missing `stages:` goes.
-    let preamble = current_map
+    let preamble = current
         .keys()
         .map_while(Value::as_str)
         .take_while(|key| GITLAB_RESERVED.contains(key))
         .last();
 
-    let root_work = stages_work || workflow.is_some();
-    let mut content = phase.finish(
-        existing,
-        parse,
-        JobsAt::Root,
-        &plan,
-        root_work,
-        |root| {
+    let edit = (stages_work || workflow.is_some()).then(|| -> RootEdit {
+        Box::new(move |root| {
             if let Some(workflow) = workflow {
                 let (_doc, node) = fragment("workflow", workflow)?;
                 match preamble {
@@ -1072,22 +987,10 @@ fn merge_gitlab(
                 root.set("stages", node);
             }
             Ok(())
-        },
-    )?;
-    let header = header_jobs(&file.jobs, filter, &split.disabled_ids, &region.keys);
-    crate::generator::reconcile_required_variables(Platform::GitLab, &header, &mut content);
-
-    if content == existing {
-        return Ok(MergeOutcome::Unchanged);
-    }
-    // GitLab refuses a pipeline without a visible job ("jobs config should
-    // contain at least one visible job"), but an `include:`d file may well
-    // bring jobs this document doesn't show
-    if get(current_map, "include").is_none()
-        && strips_every_job(&region, filter, canonical_map, &split.adds, &counts) {
-        return Ok(MergeOutcome::WouldEmpty);
-    }
-    Ok(MergeOutcome::Merged { content, counts })
+        })
+    });
+    // An `include:`d file may well bring jobs this document doesn't show
+    Rest { edit, runs_unlisted_jobs: !prune }
 }
 
 /// A CircleCI workflow invocation entry names its job either as a bare
@@ -1205,44 +1108,28 @@ fn line_indent(text: &str, offset: usize) -> usize {
     line.len() - line.trim_start().len()
 }
 
-fn merge_circleci(
-    file: &PlannedFile,
-    filter: &JobFilter,
+/// The workflows' lists of the jobs they run follow the jobs. They are edited
+/// in the text where they can be, by further `edits`.
+fn circleci_rest<'a>(
     existing: &str,
-    parse: &Parse,
-    scan: Scan,
-) -> Result<MergeOutcome> {
-    let mut counts = Counts::default();
-
-    let original = parse.values()?;
-    let region = JobsAt::JobsKey.resolve(parse, &file.path)?;
-    let split = split_plan(&file.jobs, &region.keys, scan.blocks, filter);
-
-    let canonical = serde_yaml::to_value(crate::platforms::circleci::lower::lower_circleci(
-        &split.kept(),
-    ))?;
-    let canonical_jobs = canonical_job_mapping(&canonical);
-    let canonical_entries: Vec<Value> = canonical
+    parse: &'a Parse,
+    canonical: &Value,
+    split: &Split,
+    commented: &[DisabledEntries],
+    filter: &JobFilter,
+    edits: &mut Vec<Edit>,
+) -> Result<Rest<'a>> {
+    let canonical_entries: &[Value] = canonical
         .get("workflows")
         .and_then(|w| w.get("main"))
         .and_then(|m| m.get("jobs"))
         .and_then(Value::as_sequence)
-        .cloned()
-        .unwrap_or_default();
-
-    let plan = JobsPlan {
-        canonical: &canonical_jobs,
-        adds: &split.adds,
-        filter,
-        path: &file.path,
-    };
-    let mut phase = text_phase(&region, existing, &split.blocks, &plan, &mut counts)?;
-    let edits = &mut phase.edits;
+        .map_or(&[], Vec::as_slice);
 
     // Commented workflow entries are text-only too: kept in sync with the
     // job's canonical invocations while it stays disabled, dropped when the
     // job is no longer generated at all
-    for run in &scan.entries {
+    for run in commented {
         // An id that isn't a disabled job makes this an ordinary comment
         if run.ids.iter().any(|id| !split.disabled_ids.contains(id)) {
             continue;
@@ -1250,7 +1137,7 @@ fn merge_circleci(
         let expected: Vec<Value> = run
             .ids
             .iter()
-            .flat_map(|id| legs_of(&canonical_entries, id))
+            .flat_map(|id| legs_of(canonical_entries, id))
             .collect();
         if expected == run.entries {
             continue;
@@ -1261,7 +1148,7 @@ fn merge_circleci(
 
     // A job also appears as an entry in a workflow's `jobs` list — conform
     // or drop those entries to match, leaving custom entries alone
-    let workflows = get(original, "workflows").and_then(Value::as_mapping);
+    let workflows = get(parse.values()?, "workflows").and_then(Value::as_mapping);
     let mut lists: Vec<Invocations> = Vec::new();
     for (name, workflow) in workflows.into_iter().flatten() {
         let (Some(name), true) = (name.as_str(), workflow.is_mapping()) else {
@@ -1274,7 +1161,7 @@ fn merge_circleci(
         lists.push(Invocations {
             workflow: name,
             entries,
-            conformed: conform_entries(entries, &canonical_entries, &split.disabled_ids, filter),
+            conformed: conform_entries(entries, canonical_entries, &split.disabled_ids, filter),
         });
     }
 
@@ -1290,7 +1177,7 @@ fn merge_circleci(
         .active
         .iter()
         .filter(|job| !invoked.contains(&job.id))
-        .flat_map(|job| legs_of(&canonical_entries, &job.id))
+        .flat_map(|job| legs_of(canonical_entries, &job.id))
         .collect();
 
     // The lists are edited textually, item by item (spans from the syntax
@@ -1307,8 +1194,8 @@ fn merge_circleci(
         }
         // CircleCI rejects a workflow with no jobs — drop it, unless
         // commented entries still live inside it
-        if desired.is_empty() && !scan.entries.iter().any(|r| r.workflow == *name) {
-            drop_workflows.push(name);
+        if desired.is_empty() && !commented.iter().any(|r| r.workflow == *name) {
+            drop_workflows.push(*name);
             continue;
         }
         let lines = workflow_nodes
@@ -1316,7 +1203,7 @@ fn merge_circleci(
             .and_then(|w| w.get_mapping(*name))
             .and_then(|w| entry_lines(existing, &w, entries.len()));
         let Some(EntryLines { items, append_at }) = lines else {
-            wholesale.push((name, desired));
+            wholesale.push((*name, desired));
             continue;
         };
         for ((entry, new), span) in entries.iter().zip(conformed).zip(items) {
@@ -1334,14 +1221,8 @@ fn merge_circleci(
         wholesale.push(("main", missing));
     }
 
-    let root_work = !drop_workflows.is_empty() || !wholesale.is_empty();
-    let mut content = phase.finish(
-        existing,
-        parse,
-        JobsAt::JobsKey,
-        &plan,
-        root_work,
-        |root| {
+    let edit = (!drop_workflows.is_empty() || !wholesale.is_empty()).then(|| -> RootEdit {
+        Box::new(move |root| {
             let workflows = root.get_mapping("workflows");
             for name in drop_workflows {
                 if let Some(workflows) = &workflows {
@@ -1363,27 +1244,14 @@ fn merge_circleci(
                 parent.set(key, node);
             }
             Ok(())
-        },
-    )?;
-    let header = header_jobs(&file.jobs, filter, &split.disabled_ids, &region.keys);
-    crate::generator::reconcile_required_variables(Platform::CircleCI, &header, &mut content);
-
-    if content == existing {
-        return Ok(MergeOutcome::Unchanged);
-    }
-    // CircleCI refuses a config whose workflows run nothing, but a workflow
-    // can run an orb's jobs, which have no entry under `jobs:` — any
-    // invocation cibox doesn't manage keeps the pipeline alive
-    let invokes_foreign_jobs = lists
+        })
+    });
+    // A workflow can run an orb's jobs, which have no entry under `jobs:`
+    let runs_unlisted_jobs = lists
         .iter()
         .flat_map(|list| list.entries)
         .any(|entry| entry_id(entry).is_some_and(|id| !filter.managed(&id)));
-    if !invokes_foreign_jobs
-        && strips_every_job(&region, filter, &canonical_jobs, &split.adds, &counts)
-    {
-        return Ok(MergeOutcome::WouldEmpty);
-    }
-    Ok(MergeOutcome::Merged { content, counts })
+    Ok(Rest { edit, runs_unlisted_jobs })
 }
 
 #[cfg(test)]

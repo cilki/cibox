@@ -134,19 +134,16 @@ pub fn render_file(platform: Platform, file: &PlannedFile) -> Result<String> {
 }
 
 /// Prefix of the secrets header comment on ambient-variable platforms
-pub(crate) const REQUIRED_VARIABLES_PREFIX: &str = "# Required CI variables: ";
+const REQUIRED_VARIABLES_PREFIX: &str = "# Required CI variables: ";
 
 /// The secrets header line the given jobs call for, newline included, or
-/// `None` when the platform names secrets inline or no job wants any.
+/// `None` when no job wants any.
 ///
 /// Credentials and plain configuration are one list here: both arrive as
 /// project-level CI variables on these platforms, and the user has to define
 /// either way. (Which of them to mark masked/protected is a GitLab setting,
 /// not something the pipeline can state.)
-pub(crate) fn required_variables_line(platform: Platform, jobs: &[Job]) -> Option<String> {
-    if !matches!(platform, Platform::GitLab | Platform::CircleCI) {
-        return None;
-    }
+fn required_variables_line(jobs: &[Job]) -> Option<String> {
     let secrets: BTreeSet<&str> = jobs
         .iter()
         .flat_map(|job| job.secrets.iter().chain(job.variables.iter()))
@@ -172,7 +169,10 @@ pub(crate) fn required_variables_line(platform: Platform, jobs: &[Job]) -> Optio
 /// first line: the user can put a license comment or an `include:` above it.
 /// It is updated where it stands, and any further copy is dropped.
 pub(crate) fn reconcile_required_variables(platform: Platform, jobs: &[Job], content: &mut String) {
-    let mut desired = required_variables_line(platform, jobs);
+    if !matches!(platform, Platform::GitLab | Platform::CircleCI) {
+        return;
+    }
+    let mut desired = required_variables_line(jobs);
     let mut reconciled = String::with_capacity(content.len());
     for line in content.split_inclusive('\n') {
         if line.starts_with(REQUIRED_VARIABLES_PREFIX) {
@@ -444,7 +444,7 @@ mod tests {
 
         for platform in [Platform::GitLab, Platform::CircleCI] {
             let file = plan(&resolved, platform).unwrap().swap_remove(0);
-            let header = required_variables_line(platform, &file.jobs).unwrap();
+            let header = required_variables_line(&file.jobs).unwrap();
             let canonical = render_file(platform, &file).unwrap();
 
             for above in ["# Copyright Example\n", "---\n", "# yaml-language-server: x\n\n"] {
@@ -462,6 +462,11 @@ mod tests {
                 let mut content = edited.clone();
                 reconcile_required_variables(platform, &file.jobs, &mut content);
                 assert_eq!(content, edited.replace(&header, ""), "{platform:?}: obsolete");
+
+                // Not cibox's line on a platform that names secrets inline
+                let mut content = edited.clone();
+                reconcile_required_variables(Platform::GitHub, &file.jobs, &mut content);
+                assert_eq!(content, edited);
             }
         }
     }
