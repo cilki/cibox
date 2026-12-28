@@ -109,13 +109,24 @@ fn lower_job(job: &Job) -> GitLabJob {
     // stable, and the full-history clone gitleaks needs would be paid by the
     // whole pipeline.
     let mut variables: BTreeMap<String, String> = job.env.iter().cloned().collect();
-    if job
-        .steps
-        .iter()
-        .any(|step| matches!(step, Step::Checkout { full_history } if *full_history))
-    {
-        // GitLab clones shallowly by default
-        variables.insert("GIT_DEPTH".to_string(), "0".to_string());
+    for step in &job.steps {
+        let Step::Checkout {
+            full_history,
+            submodules,
+        } = step
+        else {
+            continue;
+        };
+        if *full_history {
+            // GitLab clones shallowly by default
+            variables.insert("GIT_DEPTH".to_string(), "0".to_string());
+        }
+        if *submodules {
+            variables.insert("GIT_SUBMODULE_STRATEGY".to_string(), "recursive".to_string());
+            // The job has no SSH key, only a token, so an SSH url of a
+            // project on the same GitLab is cloned over https
+            variables.insert("GIT_SUBMODULE_FORCE_HTTPS".to_string(), "true".to_string());
+        }
     }
     if job.needs_docker {
         // GitLab's documented Docker-in-Docker setup: the dind service
@@ -254,6 +265,23 @@ mod tests {
         );
         // Every other job keeps GitLab's shallow clone
         assert_eq!(config.jobs["rust-test"].variables, None);
+    }
+
+    #[test]
+    fn test_checkout_submodules() {
+        let checkout = Step::Checkout {
+            full_history: false,
+            submodules: true,
+        };
+        let config = lower_gitlab(&[
+            Job::new("a", "A", Stage::Test).with_steps(vec![checkout, Step::run("Test", "true")]),
+            Job::new("b", "B", Stage::Test).with_steps(vec![Step::checkout()]),
+        ]);
+        let variables = config.jobs["a"].variables.as_ref().unwrap();
+        assert_eq!(variables["GIT_SUBMODULE_STRATEGY"], "recursive");
+        assert_eq!(variables["GIT_SUBMODULE_FORCE_HTTPS"], "true");
+        assert_eq!(config.jobs["a"].script, ["true"]);
+        assert_eq!(config.jobs["b"].variables, None);
     }
 
     #[test]

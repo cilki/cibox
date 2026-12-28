@@ -62,7 +62,7 @@ mod tests {
         assert_eq!(
             jobs[0].steps,
             [
-                Step::Checkout { full_history: true },
+                Step::checkout_full_history(),
                 Step::run("Run gitleaks", SCAN_COMMAND),
             ]
         );

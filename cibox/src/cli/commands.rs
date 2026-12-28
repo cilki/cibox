@@ -288,6 +288,9 @@ pub fn handle_detect(dir: &str) -> Result<()> {
         println!("  {} Nix dev shell ({})", "✓".green(), dev_shell.file());
     }
     println!("    git repository: {}", yes_no(facts.is_git_repo));
+    if !facts.submodules.is_empty() {
+        println!("    submodules: {}", facts.submodules.join(", "));
+    }
     if let Some(slug) = &facts.repo_slug {
         println!("    remote: {}", slug);
     }

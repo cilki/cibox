@@ -22,7 +22,7 @@ pub mod zig;
 
 use crate::config::{CiboxConfig, DockerImages};
 use crate::detection::{DevShell, ProjectFacts};
-use crate::ir::{Job, MatrixEntry, Shell};
+use crate::ir::{Job, MatrixEntry, Shell, Step};
 
 pub use android::AndroidBuild;
 pub use aur::AurRelease;
@@ -166,6 +166,42 @@ fn apply_nix(jobs: &mut [Job], facts: &ProjectFacts, config: &CiboxConfig) {
             shell.base = base.map(str::to_string);
         }
     }
+}
+
+/// Have the jobs that build the project fetch its submodules.
+///
+/// The jobs that only read the source go without. Their tools walk the whole
+/// tree, and would hold another repository's code to this project's style.
+/// cargo is the exception: it formats and audits nothing outside the
+/// workspace, but reads the manifest of every member first, and one of them
+/// may be a submodule.
+fn fetch_submodules(jobs: &mut [Job], facts: &ProjectFacts) {
+    if facts.submodules.is_empty() {
+        return;
+    }
+    for job in jobs {
+        let runs_cargo = job
+            .steps
+            .iter()
+            .any(|step| matches!(step, Step::Run { command, .. } if command.starts_with("cargo ")));
+        if job.source_only && !runs_cargo {
+            continue;
+        }
+        for step in &mut job.steps {
+            if let Step::Checkout { submodules, .. } = step {
+                *submodules = true;
+            }
+        }
+    }
+}
+
+/// The submodules a tool that walks the tree is told to skip, in a job that
+/// needs them fetched. The paths end up in quoted shell words, as globs and
+/// regexes, so one with any unusual character is left out.
+pub(crate) fn submodules_to_skip(facts: &ProjectFacts) -> impl Iterator<Item = &str> {
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-');
+    let paths = facts.submodules.iter().map(String::as_str);
+    paths.filter(move |path| !path.is_empty() && path.chars().all(plain))
 }
 
 /// The extra packages of the `nix` section: the configured names, deduped
@@ -346,6 +382,7 @@ pub fn resolve(facts: &ProjectFacts, config: &CiboxConfig) -> Vec<ResolvedRule> 
         .map(|rule| {
             let mut jobs = rule.jobs(facts);
             apply_nix(&mut jobs, facts, config);
+            fetch_submodules(&mut jobs, facts);
             let detected = rule.detect(facts);
             let enabled = config
                 .enabled_override(rule.id())
@@ -503,6 +540,52 @@ mod tests {
         // A configured shell replaces the detected one, and goes everywhere
         config.nix.shell = Some("mkShell { }".to_string());
         assert!(without(&config, "mkShell { }").is_empty());
+    }
+
+    #[test]
+    fn test_submodules_reach_the_jobs_that_build_the_project() {
+        let mut facts = ProjectFacts::default();
+        // The ids of the jobs whose checkout does or doesn't fetch them
+        let checkouts = |facts: &ProjectFacts, fetching: bool| -> Vec<String> {
+            all_jobs(facts, &CiboxConfig::default())
+                .into_iter()
+                .filter(|job| {
+                    job.steps.iter().any(|step| {
+                        matches!(step, Step::Checkout { submodules, .. } if *submodules == fetching)
+                    })
+                })
+                .map(|job| job.id)
+                .collect()
+        };
+        assert!(checkouts(&facts, true).is_empty());
+
+        facts.submodules = vec!["third_party/greet".to_string()];
+        assert_eq!(
+            checkouts(&facts, false),
+            [
+                "python-lint",
+                "python-fmt",
+                "zig-fmt",
+                "cmake-fmt",
+                "gitleaks",
+                "shellcheck",
+                "blockwatch",
+            ]
+        );
+    }
+
+    /// A path comes from a file anyone can send a change to, and ends up in
+    /// commands
+    #[test]
+    fn test_only_plain_submodule_paths_reach_a_command() {
+        let facts = ProjectFacts {
+            submodules: ["third_party/greet-1.0", "a b", "x'; id; '", "$(id)", "lib*", ""]
+                .map(str::to_string)
+                .to_vec(),
+            ..ProjectFacts::default()
+        };
+        let skipped: Vec<&str> = submodules_to_skip(&facts).collect();
+        assert_eq!(skipped, ["third_party/greet-1.0"]);
     }
 
     #[test]

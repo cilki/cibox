@@ -29,6 +29,18 @@ pub(super) fn gather(path: &Path) -> GitFacts {
     }
 }
 
+/// The paths of the project's submodules, relative to its root. Every
+/// section of a .gitmodules file is a submodule, so each `path` key is one's.
+pub(super) fn submodules(path: &Path) -> Vec<String> {
+    let modules = fs::read_to_string(path.join(".gitmodules")).unwrap_or_default();
+    modules
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .filter(|(key, _)| key.trim().eq_ignore_ascii_case("path"))
+        .map(|(_, value)| unquote_value(value))
+        .collect()
+}
+
 /// The directory holding the repository's `config`. Usually `<path>/.git`,
 /// but `.git` is a *file* holding `gitdir: <path>` in a linked worktree or a
 /// submodule, and a linked worktree's own git dir keeps no config — it shares
@@ -187,6 +199,20 @@ mod tests {
         let facts = gather(dir.path());
         assert!(!facts.is_repo);
         assert!(facts.repo_slug.is_none());
+    }
+
+    #[test]
+    fn test_submodules_from_gitmodules() {
+        let dir = tempdir().unwrap();
+        assert!(submodules(dir.path()).is_empty());
+        fs::write(
+            dir.path().join(".gitmodules"),
+            "[submodule \"greet\"]\n\tpath = third_party/greet\n\turl = ../greet.git\n\
+             # path = gone\n\
+             [submodule \"a b\"]\n\turl = https://example.com/?path=x\n\tPath = \"a b\"\n",
+        )
+        .unwrap();
+        assert_eq!(submodules(dir.path()), ["third_party/greet", "a b"]);
     }
 
     #[test]

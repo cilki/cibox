@@ -1,4 +1,4 @@
-use super::{with_versions, Rule};
+use super::{submodules_to_skip, with_versions, Rule};
 use crate::detection::ProjectFacts;
 use crate::ir::{Job, Shell, Stage, Step};
 
@@ -206,7 +206,13 @@ impl Rule for GoAudit {
         is_go(facts)
     }
 
-    fn jobs(&self, _facts: &ProjectFacts) -> Vec<Job> {
+    fn jobs(&self, facts: &ProjectFacts) -> Vec<Job> {
+        // The code of a submodule is another project's to scan, though this
+        // one may need it to type-check. gosec looks for the regex anywhere
+        // in a directory's path, hence the anchors: `lib` is not `calib`.
+        let submodules: String = submodules_to_skip(facts)
+            .map(|path| format!(" -exclude-dir='^{}(/|$)'", path.replace('.', "\\.")))
+            .collect();
         // gosec comes built from nixpkgs
         vec![cached(Job::new(self.id(), self.name(), Stage::Security))
             .with_shell(shell(PACKAGE, &["gosec"]))
@@ -224,7 +230,7 @@ impl Rule for GoAudit {
                 // also reaches every module of a workspace.
                 Step::run(
                     "Run gosec",
-                    format!("gosec -exclude-dir='\\{CACHE_DIR}' ./..."),
+                    format!("gosec -exclude-dir='\\{CACHE_DIR}'{submodules} ./..."),
                 ),
             ])]
     }
@@ -397,6 +403,19 @@ mod tests {
             })
             .collect();
         assert_eq!(scans, vec![r"gosec -exclude-dir='\.go-cache' ./..."]);
+    }
+
+    #[test]
+    fn test_audit_skips_submodules() {
+        let facts = ProjectFacts {
+            submodules: vec!["lib".to_string(), "third_party/greet.go".to_string()],
+            ..ProjectFacts::default()
+        };
+        let expected = r"gosec -exclude-dir='\.go-cache' -exclude-dir='^lib(/|$)' -exclude-dir='^third_party/greet\.go(/|$)' ./...";
+        assert!(matches!(
+            GoAudit.jobs(&facts)[0].steps.last(),
+            Some(Step::Run { command, .. }) if command == expected
+        ));
     }
 
     #[test]

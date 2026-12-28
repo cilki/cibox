@@ -52,6 +52,8 @@ pub struct ProjectFacts {
     /// The project is set up for blockwatch
     pub uses_blockwatch: bool,
     pub is_git_repo: bool,
+    /// Paths of the git submodules, relative to the project root
+    pub submodules: Vec<String>,
     /// "owner/repo" parsed from the origin remote URL
     pub repo_slug: Option<String>,
     /// The forge the origin remote's host names, `None` for one it doesn't
@@ -120,6 +122,7 @@ pub fn gather_facts(path: &Path) -> ProjectFacts {
         dev_shell: nix::dev_shell(path),
         uses_blockwatch: blockwatch::is_used(path),
         is_git_repo: git.is_repo,
+        submodules: git::submodules(path),
         repo_slug: git.repo_slug,
         remote_host: git.remote_host,
         existing_ci: existing_ci(path),

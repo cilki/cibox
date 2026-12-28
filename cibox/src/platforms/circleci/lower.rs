@@ -19,6 +19,9 @@ fn literal(value: &str) -> String {
     value.replace("<<", "\\<<")
 }
 
+/// Fetches the submodules, nested ones included
+const SUBMODULE_SETUP: &str = "git submodule update --init --recursive";
+
 pub fn lower_circleci(jobs: &[Job]) -> CircleCIConfig {
     let mut lowered = BTreeMap::new();
     let mut workflow_jobs = Vec::new();
@@ -116,8 +119,12 @@ fn lower_job(job: &Job) -> CircleCIJob {
     for step in &job.steps {
         match step {
             // CircleCI clones full history by default
-            Step::Checkout { .. } => {
+            Step::Checkout { submodules, .. } => {
                 steps.push(CircleCIStep::Simple("checkout".to_string()));
+                if *submodules {
+                    // `checkout` has no option for them
+                    steps.push(run("Check out submodules", SUBMODULE_SETUP));
+                }
                 if job.needs_docker {
                     steps.push(CircleCIStep::Simple("setup_remote_docker".to_string()));
                 }
@@ -289,6 +296,24 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The dev shell may read files from a submodule, so they come first
+    #[test]
+    fn test_submodules_are_checked_out_before_the_shell() {
+        let checkout = Step::Checkout {
+            full_history: false,
+            submodules: true,
+        };
+        let config = lower_circleci(&[Job::new("cmake-test", "CTest", Stage::Test)
+            .with_shell(Shell::new(&["cmake"]))
+            .with_steps(vec![checkout, Step::run("Test", "ctest")])]);
+        let job = &config.jobs["cmake-test"];
+        assert_eq!(job.steps[0], CircleCIStep::Simple("checkout".to_string()));
+        assert_eq!(
+            run_names(job),
+            ["Check out submodules", "Set up environment", "Test"]
+        );
     }
 
     /// A job with a dev shell builds it once, after the checkout (the shell

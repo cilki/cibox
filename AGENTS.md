@@ -133,6 +133,33 @@ the other checks without a diff.
 without it. A project that has some disables them for now:
 `disable = ['check-ai']` in `blockwatch.toml`.
 
+### Submodules
+
+A project with a `.gitmodules` file gets its submodules, nested ones included,
+in every job that builds, tests, packages or type-checks it. No platform
+fetches them by default. GitHub and Gitea take `submodules: recursive` on the
+checkout, GitLab takes the `GIT_SUBMODULE_STRATEGY` variable, and CircleCI, whose
+checkout has no such option, gets a "Check out submodules" step.
+
+A submodule's code is another project's, so nothing lints or scans it. The
+jobs whose tool walks the tree go without submodules: `python-lint`,
+`python-fmt`, `zig-fmt`, `cmake-fmt`, `gitleaks`, `shellcheck` and
+`blockwatch`. `node-fmt` and `go-audit` need them, to install the dependencies
+and to type-check, and exclude their paths. A path with characters other than
+letters, digits and `/._-` can't be excluded. `golangci-lint`, clippy and the
+project's own lint script see a submodule as they do on a developer's machine,
+and so does `rust-fmt` one that is a member of the workspace.
+
+The clone uses the credentials of the job, which cover the project itself and
+public repositories. A private submodule has to be opened to them:
+
+- GitHub: the token can't read another private repository.
+- GitLab: the submodule's project has to allow the job token. A submodule on
+  the same GitLab is cloned over https even when its url is an SSH one
+  (`GIT_SUBMODULE_FORCE_HTTPS`, GitLab Runner 15.11 or later).
+- CircleCI: the project's checkout key has to be a user key, since a deploy key
+  opens one repository.
+
 ### VHS recordings
 
 `vhs` records the project's [VHS](https://github.com/charmbracelet/vhs) tapes

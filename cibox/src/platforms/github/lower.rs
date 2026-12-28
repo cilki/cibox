@@ -368,7 +368,10 @@ fn lower_job(job: &Job, gate: TagGate, platform: Platform) -> GitHubJob {
 
     for step in &job.steps {
         match step {
-            Step::Checkout { full_history } => {
+            Step::Checkout {
+                full_history,
+                submodules,
+            } => {
                 // actions/checkout leaves the job's token in .git/config as an
                 // auth header unless told not to, where every later `run:`
                 // step — build scripts, test suites, any dependency code they
@@ -381,6 +384,11 @@ fn lower_job(job: &Job, gate: TagGate, platform: Platform) -> GitHubJob {
                 let mut with = vec![("persist-credentials", false.into())];
                 if *full_history {
                     with.push(("fetch-depth", 0.into()));
+                }
+                if *submodules {
+                    // The action also turns a `git@github.com:` url into an
+                    // https one, which the job's token can read
+                    with.push(("submodules", "recursive".into()));
                 }
                 steps.push(GitHubStep::uses("Checkout code", "actions/checkout@v4", with));
                 if container.is_some() {
@@ -631,6 +639,23 @@ mod tests {
             step.with.as_ref().unwrap()["fetch-depth"],
             serde_yaml::Value::Number(0.into())
         );
+    }
+
+    #[test]
+    fn test_checkout_submodules() {
+        for (submodules, expected) in [(false, None), (true, Some("recursive"))] {
+            let checkout = Step::Checkout {
+                full_history: false,
+                submodules,
+            };
+            let workflow = lower_github(
+                &[Job::new("a", "A", Stage::Test).with_steps(vec![checkout])],
+                WorkflowKind::Ci,
+                Platform::GitHub,
+            );
+            let with = workflow.jobs["a"].steps[0].with.as_ref().unwrap();
+            assert_eq!(with.get("submodules").and_then(|v| v.as_str()), expected);
+        }
     }
 
     /// What `ci.yml` says about superseded runs, as GitHub would read it

@@ -230,7 +230,9 @@ pub struct MatrixEntry {
 pub enum Step {
     /// Fetch the repository. Implicit on GitLab; `full_history`
     /// disables shallow cloning where the platform defaults to it.
-    Checkout { full_history: bool },
+    /// `submodules` fetches those too, which no platform does by default;
+    /// `rules::resolve` sets it on the jobs that need them.
+    Checkout { full_history: bool, submodules: bool },
     /// Run a shell command
     Run { name: String, command: String },
     /// Run a shell command that pushes to the repository's `origin`. The only
@@ -243,11 +245,15 @@ impl Step {
     pub fn checkout() -> Self {
         Step::Checkout {
             full_history: false,
+            submodules: false,
         }
     }
 
     pub fn checkout_full_history() -> Self {
-        Step::Checkout { full_history: true }
+        Step::Checkout {
+            full_history: true,
+            submodules: false,
+        }
     }
 
     pub fn run(name: impl Into<String>, command: impl Into<String>) -> Self {

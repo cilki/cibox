@@ -1,4 +1,4 @@
-use super::{nearest_package, with_versions, Rule};
+use super::{nearest_package, submodules_to_skip, with_versions, Rule};
 use crate::config::Platform;
 use crate::detection::{NodeFacts, NodePackageManager, ProjectFacts};
 use crate::ir::{Job, Shell, Stage, Step};
@@ -341,11 +341,17 @@ impl Rule for NodeTypecheck {
 /// wouldn't help either: the next `cibox update` rewrites the managed jobs
 /// in cibox's style again. Every platform's files are listed, since a rule
 /// doesn't know which platforms it is being generated for.
-fn prettier_check(n: &NodeFacts) -> String {
+///
+/// And it skips the submodules, which the install step may need: their code
+/// is formatted to the style of another project.
+fn prettier_check(n: &NodeFacts, facts: &ProjectFacts) -> String {
     let (_, cache_path) = dependency_cache(n);
     let mut command = format!("prettier --check . '!{cache_path}**'");
     for path in Platform::all().iter().flat_map(Platform::managed_paths) {
         command.push_str(&format!(" '!{}'", path.display()));
+    }
+    for path in submodules_to_skip(facts) {
+        command.push_str(&format!(" '!{path}/**'"));
     }
     tool(n, &command)
 }
@@ -380,7 +386,7 @@ impl Rule for NodeFmt {
         vec![
             base_job(self.id(), self.name(), Stage::Lint, 10, &n).with_steps(steps_with_install(
                 &n,
-                Step::run("Check formatting", prettier_check(&n)),
+                Step::run("Check formatting", prettier_check(&n, facts)),
             )),
         ]
     }
@@ -953,6 +959,18 @@ mod tests {
                 path.display()
             );
         }
+    }
+
+    #[test]
+    fn test_prettier_skips_submodules() {
+        let facts = facts_with(&[
+            ("package.json", r#"{"devDependencies": {"prettier": "^3"}}"#),
+            (".prettierrc", "{}"),
+            (".gitmodules", "[submodule \"greet\"]\n\tpath = vendor/greet\n"),
+        ]);
+        let commands = commands(&facts);
+        let check = commands.iter().find(|c| c.contains("prettier")).unwrap();
+        assert!(check.ends_with(" '!vendor/greet/**'"), "{check}");
     }
 
     #[test]
