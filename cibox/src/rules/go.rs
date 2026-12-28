@@ -115,14 +115,15 @@ impl Rule for GoBuild {
         vec![cached(Job::new(self.id(), self.name(), Stage::Build))
             .with_shell(shell(PACKAGE, &[]))
             .with_timeout(15)
-            // Non-main packages are built and discarded; only the
-            // executables land in bin/. Go has no debug mode, so the
-            // binaries are already the release ones.
+            // Non-main packages are compiled and discarded; only the
+            // executables land in bin/. `go build -o bin/` does the same but
+            // fails a library, which has no main package. Go has no debug
+            // mode, so the binaries are already the release ones.
             .with_artifacts(vec!["bin/".to_string()])
             .with_steps(vec![
                 Step::checkout(),
                 redirect_caches(),
-                Step::run("Build", "mkdir -p bin && go build -v -o bin/ ./..."),
+                Step::run("Build", "GOBIN=\"$PWD/bin\" go install -v ./..."),
             ])]
     }
 }
@@ -230,11 +231,12 @@ mod tests {
         assert_eq!(jobs[0].shell, Some(Shell::new(&["go"])));
         let build = &GoBuild.jobs(&ProjectFacts::default())[0];
         assert_eq!(build.stage, Stage::Build);
-        // The -o directory is what makes the binaries collectible as
-        // artifacts; non-main packages are built and discarded
+        // GOBIN is what makes the binaries collectible as artifacts. Not
+        // `go build -o bin/`, which fails a library: "no main packages to
+        // build"
         assert!(build.steps.iter().any(|s| matches!(
             s,
-            Step::Run { command, .. } if command == "mkdir -p bin && go build -v -o bin/ ./..."
+            Step::Run { command, .. } if command == "GOBIN=\"$PWD/bin\" go install -v ./..."
         )));
         assert_eq!(build.artifacts, vec!["bin/"]);
     }
