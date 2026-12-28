@@ -102,7 +102,9 @@ release rule — and contributes jobs to the generated pipeline. Release rules
 run only on `v*` git tags (e.g. `rust-release` runs `cargo publish`,
 `aur-release` pushes to the AUR). Build rules compile in release mode on every
 push and upload what they produce as CI artifacts: `rust-build` collects the
-`cargo build --release` binaries, `go-build` the `go install` binaries,
+`cargo build --release` binaries (also from `target/<triple>/release`, where a
+`build.target` in `.cargo/config.toml` puts them, and never one an earlier run
+left in the cached `target/`), `go-build` the `go install` binaries,
 `zig-build` the `zig build --release=safe` install outputs, and `android-build`
 the release APK.
 

@@ -468,6 +468,13 @@ impl Rule for RustMinimalVersions {
     }
 }
 
+/// Finds the executables of a release build. target/release is full of build
+/// intermediates; only the ones at its top level are the job's product. For a
+/// project whose .cargo/config.toml sets `build.target`, cargo puts them in
+/// target/<triple>/release instead.
+const FIND_EXECUTABLES: &str = "find target -maxdepth 3 -regextype posix-extended \
+     -regex 'target/([^/]+/)?release/[^/]+' -type f -executable";
+
 /// Build release binaries and upload them as CI artifacts
 pub struct RustBuild;
 
@@ -509,13 +516,17 @@ impl Rule for RustBuild {
         .with_steps(vec![
             Step::checkout(),
             install_toolchain(&[]),
+            // The cached target/ still has the executables of earlier runs,
+            // under names and targets the project may have dropped since.
+            // cargo puts the current ones back without compiling them again
+            Step::run(
+                "Clear cached executables",
+                format!("mkdir -p target && {FIND_EXECUTABLES} -delete"),
+            ),
             Step::run("Build", "cargo build --release"),
-            // target/release is full of build intermediates; only the
-            // top-level executables are the job's product
             Step::run(
                 "Collect artifacts",
-                "mkdir -p artifacts && \
-                 find target/release -maxdepth 1 -type f -executable -exec cp {} artifacts/ \\;",
+                format!("mkdir -p artifacts && {FIND_EXECUTABLES} -exec cp {{}} artifacts/ \\;"),
             ),
         ])]
     }
@@ -567,6 +578,7 @@ mod tests {
     use super::*;
     use crate::ir::CIBOX_IMAGE;
     use std::fs;
+    use std::path::Path;
     use tempfile::tempdir;
 
     fn facts(cargo_toml: &str) -> ProjectFacts {
@@ -723,12 +735,59 @@ mod tests {
         assert!(job.steps.iter().any(
             |s| matches!(s, Step::Run { command, .. } if command == "cargo build --release")
         ));
-        // Only the top-level executables, not the build intermediates
-        assert!(job.steps.iter().any(|s| matches!(
-            s,
-            Step::Run { command, .. }
-                if command.contains("find target/release -maxdepth 1 -type f -executable")
-        )));
+    }
+
+    /// Only the top-level executables of this build: not the intermediates,
+    /// nor what an earlier run left in the cached target/. With `build.target`
+    /// set, they are in the target's own directory.
+    #[test]
+    #[cfg(unix)]
+    fn test_build_collects_the_executables_of_this_build() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let write = |path: &Path, contents: &str, mode: u32| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let job = RustBuild.jobs(&ProjectFacts::default()).remove(0);
+        let commands = run_commands(&job);
+        let [_, clear, "cargo build --release", collect] = commands[..] else {
+            panic!("{commands:?}");
+        };
+        let host = "target/release";
+        let cross = "target/x86_64-unknown-linux-musl/release";
+        for (cached, built) in [(None, host), (None, cross), (Some(host), cross), (Some(cross), host)]
+        {
+            let dir = tempdir().unwrap();
+            let run = |command: &str| {
+                let status = std::process::Command::new("sh")
+                    .args(["-ec", command])
+                    .current_dir(dir.path())
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "{command}");
+            };
+            if let Some(cached) = cached {
+                write(&dir.path().join(cached).join("app"), "old", 0o755);
+                write(&dir.path().join(cached).join("renamed"), "old", 0o755);
+            }
+            run(clear);
+            let release = dir.path().join(built);
+            write(&release.join("app"), "new", 0o755);
+            write(&release.join("app.d"), "", 0o644);
+            write(&release.join("deps/app-1"), "", 0o755);
+            write(&release.join("build/dep-1/build-script-build"), "", 0o755);
+            run(collect);
+
+            let artifacts = dir.path().join("artifacts");
+            let names: Vec<_> = fs::read_dir(&artifacts)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            assert_eq!(names, ["app"], "{cached:?} {built}");
+            assert_eq!(fs::read_to_string(artifacts.join("app")).unwrap(), "new");
+        }
     }
 
     #[test]
