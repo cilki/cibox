@@ -1,11 +1,35 @@
 use std::fs;
 use std::path::Path;
 
+/// What installs a project and its dependencies
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Installer {
+    /// Poetry, where pip can't do it: `package-mode = false` makes
+    /// poetry-core refuse to build the project, a `[tool.poetry]` package
+    /// without a `[build-system]` doesn't tell pip to use poetry-core, and
+    /// pip knows nothing of the Poetry group the test requirements are in.
+    Poetry,
+    /// uv, because `[tool.uv]` says where dependencies come from: a
+    /// workspace, `sources` or an `index`. pip reads none of it and looks for
+    /// all of them on PyPI, where a workspace member's name is missing or
+    /// somebody else's package.
+    Uv,
+    /// pip, for the dependencies alone. pyproject.toml's `[project]` describes
+    /// an application rather than a package: there is no `[build-system]` (or
+    /// `tool.uv.package` / `tool.pdm.distribution` says it isn't one) and no
+    /// `setup.py`. uv and PDM never install the project itself then. `pip
+    /// install .` would build it anyway with setuptools' fallback, whose
+    /// automatic discovery refuses a flat layout with more than one
+    /// top-level package (`app/` beside `migrations/`, a Django project's
+    /// site and its apps) and fails the job before a test runs.
+    PipDependencies,
+    /// `pip install .`
+    Pip,
+}
+
 /// Facts about a Python project
 #[derive(Debug, Clone, Default)]
 pub struct PythonFacts {
-    /// A pyproject.toml is present, so the project installs with `pip install .`
-    pub has_pyproject: bool,
     /// A requirements.txt is present, so the project's dependencies install
     /// with `pip install -r requirements.txt`
     pub has_requirements_txt: bool,
@@ -14,28 +38,13 @@ pub struct PythonFacts {
     /// pyproject.toml declaring `[project]` or a `[build-system]`. A
     /// pyproject.toml carrying nothing but tool config (`[tool.ruff]`, …) is
     /// not one — there `pip install .` builds an empty `UNKNOWN-0.0.0`
-    /// distribution and installs none of the project's dependencies. Never
-    /// set for an [`application`](Self::application), nor for a project that
-    /// is [`poetry_only`](Self::poetry_only).
+    /// distribution and installs none of the project's dependencies. Nor is
+    /// an application ([`Installer::PipDependencies`]), or a project out of
+    /// Poetry's package mode.
     pub installable: bool,
-    /// pyproject.toml's `[project]` describes an application rather than a
-    /// package: there is no `[build-system]` (or `tool.uv.package` /
-    /// `tool.pdm.distribution` says it isn't one) and no `setup.py`. uv and
-    /// PDM install only its dependencies, never the project itself. `pip
-    /// install .` would build it anyway with setuptools' fallback, whose
-    /// automatic discovery refuses a flat layout with more than one
-    /// top-level package (`app/` beside `migrations/`, a Django project's
-    /// site and its apps) and fails the job before a test runs.
-    pub application: bool,
-    /// Poetry is the only tool that can install the project's dependencies:
-    /// either `package-mode = false` makes poetry-core refuse to build it for
-    /// pip, or there is a `[tool.poetry]` package without the
-    /// `[build-system]` that would tell pip to use poetry-core.
-    pub poetry_only: bool,
-    /// `[tool.uv]` says where dependencies come from: a workspace, `sources`
-    /// or an `index`. pip reads none of it and looks for all of them on PyPI,
-    /// where a workspace member's name is missing or somebody else's package.
-    pub uv_only: bool,
+    /// What the test job installs the project with, or `None` if there is
+    /// nothing to install beyond its requirements files
+    pub installer: Option<Installer>,
     /// pyproject.toml names a package, so it can be built and uploaded to
     /// PyPI: in `[project]` alongside a `[build-system]`, or in
     /// `[tool.poetry]` when poetry-core is the build backend (Poetry before
@@ -307,13 +316,12 @@ pub(super) fn gather(path: &Path) -> Option<PythonFacts> {
             .then(|| "dev".to_string())
     });
     let has_tests = has_tests(path, pyproject.as_ref());
-    let poetry_only = !package_mode
-        || (named(poetry)
-            && !declares("project")
-            && !declares("build-system")
-            && !has_setup_py);
+    let buildable =
+        has_setup_py || unparsed_pyproject || declares("project") || declares("build-system");
+    let application = declares("project") && !package && !has_setup_py;
+    let installable = buildable && package_mode && !application;
     // uv needs a `[project]` to sync, or a workspace of them
-    let uv_only = poetry.is_none()
+    let uv_sources = poetry.is_none()
         && pyproject
             .as_ref()
             .and_then(|table| tool(table, "uv"))
@@ -321,20 +329,20 @@ pub(super) fn gather(path: &Path) -> Option<PythonFacts> {
                 let has = |key: &str| uv.get(key).is_some();
                 has("workspace") || declares("project") && (has("sources") || has("index"))
             });
-    let application = declares("project") && !package && !has_setup_py && !poetry_only;
+    let installer = if !package_mode || poetry_test_group.is_some() || named(poetry) && !buildable {
+        Some(Installer::Poetry)
+    } else if uv_sources {
+        Some(Installer::Uv)
+    } else if application {
+        Some(Installer::PipDependencies)
+    } else {
+        installable.then_some(Installer::Pip)
+    };
 
     Some(PythonFacts {
-        has_pyproject,
         has_requirements_txt,
-        installable: !application
-            && !poetry_only
-            && (has_setup_py
-                || unparsed_pyproject
-                || declares("project")
-                || declares("build-system")),
-        application,
-        poetry_only,
-        uv_only,
+        installable,
+        installer,
         publishable,
         requires_python,
         poetry_python,
@@ -391,7 +399,9 @@ mod tests {
             "[tool.ruff]\nline-length = 100\n",
         )
         .unwrap();
-        assert!(!gather(dir.path()).unwrap().installable);
+        let facts = gather(dir.path()).unwrap();
+        assert_eq!(facts.installer, None);
+        assert!(!facts.installable && !facts.publishable);
 
         // A build backend without `[project]` — poetry, pdm, or setuptools
         // reading setup.cfg — builds all the same
@@ -446,27 +456,29 @@ mod tests {
     }
 
     #[test]
-    fn test_poetry_only_is_what_pip_cannot_install() {
+    fn test_poetry_installs_what_pip_cannot() {
         // poetry-core refuses to build a project out of package mode
         for project in ["", "[project]\nname = \"p\"\n"] {
             for backend in ["", POETRY_CORE] {
                 let facts = pyproject_facts(&format!(
                     "{project}{backend}[tool.poetry]\npackage-mode = false\n"
                 ));
-                assert!(facts.poetry_only, "{project}{backend}");
-                assert!(!facts.installable && !facts.application, "{project}{backend}");
+                assert_eq!(facts.installer, Some(Installer::Poetry), "{project}{backend}");
+                assert!(!facts.installable, "{project}{backend}");
             }
         }
 
         // Without a backend, pip would use setuptools, which doesn't read
         // the dependencies in `[tool.poetry]`
         let named = "[tool.poetry]\nname = \"p\"\nversion = \"0.1.0\"\n";
-        assert!(pyproject_facts(named).poetry_only);
+        assert_eq!(pyproject_facts(named).installer, Some(Installer::Poetry));
 
         // pip builds a Poetry package that names its backend, and settings
         // for Poetry alone don't make a project one of Poetry's
-        assert!(!pyproject_facts(&format!("{POETRY_CORE}{named}")).poetry_only);
-        assert!(!pyproject_facts("[tool.poetry.requires-plugins]\nx = \"*\"\n").poetry_only);
+        let packaged = pyproject_facts(&format!("{POETRY_CORE}{named}"));
+        assert_eq!(packaged.installer, Some(Installer::Pip));
+        let plugins = pyproject_facts("[tool.poetry.requires-plugins]\nx = \"*\"\n");
+        assert_eq!(plugins.installer, None);
     }
 
     #[test]
@@ -490,7 +502,6 @@ mod tests {
         )
         .unwrap();
         let facts = gather(dir.path()).unwrap();
-        assert!(facts.has_pyproject);
         assert!(facts.installable);
         assert!(facts.publishable);
     }
@@ -501,7 +512,7 @@ mod tests {
         let app = "[project]\nname = \"app\"\nversion = \"0.1.0\"\n\
                    requires-python = \">=3.12\"\ndependencies = []\n";
         let facts = pyproject_facts(app);
-        assert!(facts.application);
+        assert_eq!(facts.installer, Some(Installer::PipDependencies));
         assert!(!facts.installable, "only its dependencies are installed");
         assert!(!facts.publishable);
 
@@ -511,12 +522,14 @@ mod tests {
             format!("{app}[tool.pdm]\ndistribution = true\n"),
         ] {
             let facts = pyproject_facts(&packaged);
-            assert!(!facts.application && facts.installable && facts.publishable);
+            assert_eq!(facts.installer, Some(Installer::Pip));
+            assert!(facts.installable && facts.publishable);
         }
 
         // A library is a package, not an application
         let facts = pyproject_facts(&format!("{HATCHLING}{app}"));
-        assert!(!facts.application && facts.installable);
+        assert_eq!(facts.installer, Some(Installer::Pip));
+        assert!(facts.installable);
     }
 
     #[test]
@@ -530,18 +543,6 @@ mod tests {
         );
         let facts = pyproject_facts(&private);
         assert!(facts.installable);
-        assert!(!facts.publishable);
-    }
-
-    #[test]
-    fn test_pyproject_without_project_section_not_publishable() {
-        let dir = tempdir().unwrap();
-        fs::write(
-            dir.path().join("pyproject.toml"),
-            "[tool.ruff]\nline-length = 100\n",
-        )
-        .unwrap();
-        let facts = gather(dir.path()).unwrap();
         assert!(!facts.publishable);
     }
 
@@ -697,32 +698,28 @@ mod tests {
         gather(dir.path()).unwrap().has_tests
     }
 
-    /// pytest exits 5 when it collects nothing, so a project without tests
-    /// would get a test job that fails on every push
     /// Where `[tool.uv]` sends pip's search for a dependency is lost on pip
     #[test]
-    fn test_uv_only_is_what_pip_cannot_find() {
-        let uv_only = |pyproject: &str| {
-            let dir = tempdir().unwrap();
-            fs::write(dir.path().join("pyproject.toml"), pyproject).unwrap();
-            gather(dir.path()).unwrap().uv_only
-        };
+    fn test_uv_installs_what_pip_cannot_find() {
+        let uv = |pyproject: &str| pyproject_facts(pyproject).installer == Some(Installer::Uv);
         const PROJECT: &str = "[project]\nname = \"p\"\n";
         const SOURCES: &str = "[tool.uv.sources]\nlib = { path = \"lib\" }\n";
         const INDEX: &str = "[[tool.uv.index]]\nurl = \"https://example.com/simple\"\n";
-        assert!(uv_only(&format!("{PROJECT}{SOURCES}")));
-        assert!(uv_only(&format!("{PROJECT}{INDEX}")));
+        assert!(uv(&format!("{PROJECT}{SOURCES}")));
+        assert!(uv(&format!("{PROJECT}{INDEX}")));
         // The root of a workspace needs no project of its own
-        assert!(uv_only("[tool.uv.workspace]\nmembers = [\"packages/*\"]\n"));
+        assert!(uv("[tool.uv.workspace]\nmembers = [\"packages/*\"]\n"));
 
         // Other settings change nothing about where pip has to look
-        assert!(!uv_only(PROJECT));
-        assert!(!uv_only(&format!("{PROJECT}[tool.uv]\npackage = true\n")));
+        assert!(!uv(PROJECT));
+        assert!(!uv(&format!("{PROJECT}[tool.uv]\npackage = true\n")));
         // No project for uv to install, or one that is Poetry's
-        assert!(!uv_only(SOURCES));
-        assert!(!uv_only(&format!("{PROJECT}{SOURCES}[tool.poetry]\n")));
+        assert!(!uv(SOURCES));
+        assert!(!uv(&format!("{PROJECT}{SOURCES}[tool.poetry]\n")));
     }
 
+    /// pytest exits 5 when it collects nothing, so a project without tests
+    /// would get a test job that fails on every push
     #[test]
     fn test_project_without_tests_has_none() {
         assert!(!has_tests_with(&[]));

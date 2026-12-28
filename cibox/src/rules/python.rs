@@ -1,5 +1,5 @@
 use super::{nearest_package, with_versions, Rule};
-use crate::detection::{ProjectFacts, PythonFacts};
+use crate::detection::{Installer, ProjectFacts};
 use crate::ir::{Job, Shell, Stage, Step};
 use pep440_rs::{release_specifiers_to_ranges, VersionSpecifier, VersionSpecifiers};
 
@@ -39,10 +39,15 @@ pub(crate) fn shell(package: &str) -> Shell {
         .with_hook(VENV_HOOK)
 }
 
+/// What the project is installed with, if there is anything to install
+fn installer(facts: &ProjectFacts) -> Option<Installer> {
+    facts.python.as_ref()?.installer
+}
+
 /// [`shell`] with what else the project is installed with
 pub(crate) fn install_shell(facts: &ProjectFacts, package: &str) -> Shell {
     let mut shell = shell(package);
-    if facts.python.as_ref().is_some_and(|py| py.uv_only) {
+    if installer(facts) == Some(Installer::Uv) {
         shell.packages.push("uv".to_string());
     }
     shell
@@ -242,9 +247,7 @@ fn application_install_command(extra: Option<&str>) -> String {
 /// The project's test requirements — a requirements file, extra or
 /// dependency group named like one of the detector's `TEST_SETS` (`test`,
 /// `tests`, `testing`, `dev`) — come along: pytest plugins live there, and a suite written against
-/// pytest-asyncio or a fixture plugin fails outright without them. A Poetry
-/// project may keep them in a Poetry group instead, which only Poetry installs.
-/// uv installs a project that says where to find its dependencies in `[tool.uv]`.
+/// pytest-asyncio or a fixture plugin fails outright without them.
 fn install_steps(facts: &ProjectFacts) -> Vec<Step> {
     let Some(py) = &facts.python else {
         return Vec::new();
@@ -264,45 +267,48 @@ fn install_steps(facts: &ProjectFacts) -> Vec<Step> {
             format!("pip install -r {file}"),
         ));
     }
-    if poetry_installs(py) {
-        // Poetry installs the project, its dependencies and its test
-        // requirements, at the versions poetry.lock pins. It
-        // installs into the job's virtualenv rather than one of its own, so
-        // the plain `pytest` below sees all of it. Poetry also leaves
-        // the project out by itself under `package-mode = false`, which has
-        // no build backend for `pip install .` to use.
-        let mut command =
-            "pip install poetry && POETRY_VIRTUALENVS_CREATE=false poetry install".to_string();
-        if let Some(group) = &py.poetry_test_group {
-            command += &format!(" --with {group}");
-        }
-        if let Some(extra) = &py.test_extra {
-            command += &format!(" --extras {extra}");
-        }
-        steps.push(Step::run("Install project with Poetry", command));
-    } else if py.uv_only {
-        let mut command = UV_SYNC.to_string();
-        if let Some(group) = &py.test_group {
-            command += &format!(" --group {group}");
-        }
-        if let Some(extra) = &py.test_extra {
-            command += &format!(" --extra {extra}");
-        }
-        steps.push(Step::run("Install project with uv", command));
-    } else if py.application {
-        steps.push(Step::run(
-            "Install project dependencies",
-            application_install_command(py.test_extra.as_deref()),
-        ));
-    } else if py.installable {
-        // Quoted: the brackets are a glob pattern to the shell
-        let command = match &py.test_extra {
-            Some(extra) => format!("pip install '.[{extra}]'"),
-            None => "pip install .".to_string(),
+    let option = |flag: &str, value: &Option<String>| match value {
+        Some(value) => format!(" {flag} {value}"),
+        None => String::new(),
+    };
+    if let Some(installer) = py.installer {
+        let (name, command) = match installer {
+            // Poetry installs the project, its dependencies and its test
+            // requirements, at the versions poetry.lock pins. It installs
+            // into the job's virtualenv rather than one of its own, so the
+            // plain `pytest` below sees all of it. Poetry also leaves the
+            // project out by itself under `package-mode = false`.
+            Installer::Poetry => (
+                "Install project with Poetry",
+                format!(
+                    "pip install poetry && POETRY_VIRTUALENVS_CREATE=false poetry install{}{}",
+                    option("--with", &py.poetry_test_group),
+                    option("--extras", &py.test_extra)
+                ),
+            ),
+            Installer::Uv => (
+                "Install project with uv",
+                UV_SYNC.to_string()
+                    + &option("--group", &py.test_group)
+                    + &option("--extra", &py.test_extra),
+            ),
+            Installer::PipDependencies => (
+                "Install project dependencies",
+                application_install_command(py.test_extra.as_deref()),
+            ),
+            Installer::Pip => (
+                "Install project",
+                match &py.test_extra {
+                    // Quoted: the brackets are a glob pattern to the shell
+                    Some(extra) => format!("pip install '.[{extra}]'"),
+                    None => "pip install .".to_string(),
+                },
+            ),
         };
-        steps.push(Step::run("Install project", command));
+        steps.push(Step::run(name, command));
     }
-    if let Some(group) = py.test_group.as_ref().filter(|_| !py.uv_only) {
+    // uv has installed the group already
+    if let Some(group) = py.test_group.as_ref().filter(|_| py.installer != Some(Installer::Uv)) {
         // `--group` arrived in pip 25.1, newer than the pip an interpreter
         // may put into its virtualenv
         steps.push(Step::run(
@@ -311,12 +317,6 @@ fn install_steps(facts: &ProjectFacts) -> Vec<Step> {
         ));
     }
     steps
-}
-
-/// Whether the test job installs the project with Poetry: pip can't install it,
-/// or can't read the Poetry group its test requirements are in.
-fn poetry_installs(py: &PythonFacts) -> bool {
-    py.poetry_only || py.poetry_test_group.is_some()
 }
 
 /// How the test job starts pytest.
@@ -330,11 +330,7 @@ fn poetry_installs(py: &PythonFacts) -> bool {
 /// extensions. Poetry and uv install the project in place, or not at all if it
 /// isn't a package, so there the root is right either way.
 fn pytest_command(facts: &ProjectFacts) -> &'static str {
-    let pip_installs_project = facts
-        .python
-        .as_ref()
-        .is_some_and(|py| py.installable && !poetry_installs(py) && !py.uv_only);
-    if pip_installs_project {
+    if installer(facts) == Some(Installer::Pip) {
         "pytest"
     } else {
         "python -m pytest"

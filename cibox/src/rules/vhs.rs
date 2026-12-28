@@ -1,5 +1,5 @@
 use super::{python, GoBuild, Rule, RustBuild, ZigBuild};
-use crate::detection::ProjectFacts;
+use crate::detection::{Installer, ProjectFacts};
 use crate::ir::{Job, Shell, Stage, Step};
 
 /// Finds the `Output` lines of the project's tapes. A tape without one
@@ -135,7 +135,8 @@ impl Rule for Vhs {
             shell.prebuilt_libs = python.prebuilt_libs;
             // Activating the virtualenv would put its name in the prompt
             shell = shell.with_env("VIRTUAL_ENV_DISABLE_PROMPT", "1");
-            let install = if py.uv_only { python::UV_SYNC } else { "pip install ." };
+            let uv = py.installer == Some(Installer::Uv);
+            let install = if uv { python::UV_SYNC } else { "pip install ." };
             steps.push(Step::run("Install project", install));
         }
 
