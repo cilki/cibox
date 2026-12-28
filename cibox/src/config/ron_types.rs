@@ -489,12 +489,7 @@ pub fn parse_config(ron_str: &str) -> Result<CiboxConfig> {
             }
         })?;
     validate_docker_images(&config)?;
-    validate_docker_platforms(&config)?;
-    validate_aur_packages(&config)?;
-    validate_shellcheck_exclude(&config)?;
-    validate_android_build(&config)?;
-    validate_versions(&config)?;
-    validate_nix(&config)?;
+    validate_knobs(&config)?;
     Ok(config)
 }
 
@@ -516,82 +511,114 @@ pub fn is_valid_version(rule_id: &str, version: &str) -> bool {
         }
 }
 
-/// Each `versions` entry becomes part of the nix expression of a job's dev
-/// shell: a toolchain name for rustup, or the nixpkgs attribute of that
-/// release (`python313`, `go_1_26`, `nodejs_22`). One that isn't shaped
-/// like a version is rejected. Whether nixpkgs still carries the release is
-/// not checked here: that depends on the nixpkgs baked into the image the
-/// job runs in, and the job says so when it builds its shell.
-fn validate_versions(config: &CiboxConfig) -> Result<()> {
-    for (field, rule, shape) in [
-        (
-            "rust_test",
-            &config.rust_test,
-            "a toolchain rustup installs: \"stable\", \"beta\", \"nightly\", or \"x.y[.z]\"",
-        ),
-        (
-            "python_test",
-            &config.python_test,
-            "a Python version as \"3.x\", e.g. \"3.13\"",
-        ),
-        (
-            "go_test",
-            &config.go_test,
-            "a Go version as \"1.x\", e.g. \"1.26\"",
-        ),
-        (
-            "node_test",
-            &config.node_test,
-            "a Node.js major version, e.g. \"22\"",
-        ),
-    ] {
-        let rule_id = field.replace('_', "-");
-        for version in rule.versions.iter().flatten() {
-            if !is_valid_version(&rule_id, version) {
-                anyhow::bail!(
-                    "{field}.versions entry {version:?} is not {shape}. Jobs get \
-                     their toolchains from nixpkgs, not from an image, so image \
-                     tags like \"-slim\" or \"-alpine\" don't apply."
-                );
-            }
-        }
+/// Fail on the first of a knob's values that isn't valid, saying what is wrong
+/// with it
+fn check<'a>(
+    knob: &str,
+    values: impl IntoIterator<Item = &'a String>,
+    is_valid: impl Fn(&str) -> bool,
+    problem: &str,
+) -> Result<()> {
+    match values.into_iter().find(|value| !is_valid(value)) {
+        Some(value) => anyhow::bail!("{knob} {value:?} {problem}"),
+        None => Ok(()),
     }
-    Ok(())
 }
 
-/// The `nix` section ends up in the `CIBOX_SHELL` expression of every job
-/// (package names as nix identifiers, the base shell as an expression) and
-/// in its image reference, so a malformed value is a config error rather
-/// than something to quietly rewrite.
-fn validate_nix(config: &CiboxConfig) -> Result<()> {
-    for name in config.nix.packages.iter().flatten() {
-        if !crate::config::nix::is_valid_package(name) {
-            anyhow::bail!(
-                "nix.packages entry {name:?} is not a nixpkgs attribute: dotted \
-                 identifiers of alphanumerics, `_` and `-`, e.g. \"openssl\" or \
-                 \"python313Packages.numpy\"."
-            );
-        }
-    }
-    if let Some(shell) = config.nix.shell.as_deref() {
-        if !crate::config::nix::is_valid_shell(shell) {
-            anyhow::bail!(
-                "nix.shell {shell:?} can't be used as a dev shell: it has to be a \
-                 nix expression, e.g. \"import ./shell.nix {{ }}\", and can't \
-                 contain `${{{{`, which GitHub and Gitea would evaluate as a \
-                 workflow expression."
-            );
-        }
-    }
-    match config.nix.image.as_deref() {
-        Some(image) if !crate::config::image::is_valid_pull_reference(image) => anyhow::bail!(
-            "nix.image {image:?} is not a valid docker image reference. Repository \
-             names are lowercase alphanumerics separated by `.`, `-` or `_`, \
-             optionally prefixed with a registry host and followed by a `:tag`, \
-             an `@sha256:` digest, or both, e.g. \"ghcr.io/owner/cibox:1\"."
+/// These values are interpolated into the generated pipeline: into shell
+/// commands, image references and the nix expressions of the dev shells. A
+/// malformed one is a config error rather than something to quietly rewrite.
+fn validate_knobs(config: &CiboxConfig) -> Result<()> {
+    use crate::config::{android, aur, docker_platform, image, nix, shellcheck};
+
+    check(
+        "docker_release.platforms entry",
+        config.docker_release.platforms.iter().flatten(),
+        docker_platform::is_valid_platform,
+        "is not a platform cibox can build: \"linux/<arch>\" or \
+         \"linux/<arch>/<variant>\" as docker buildx takes it (e.g. \
+         \"linux/arm64\", \"linux/arm/v7\"), or \"windows/amd64\".",
+    )?;
+    check(
+        "aur_release.packages entry",
+        config.aur_release.packages.iter().flatten(),
+        aur::is_valid_package_name,
+        "is not a valid AUR package name: lowercase alphanumerics and \
+         `@._+-`, not starting with `-` or `.`.",
+    )?;
+    check(
+        "shellcheck.exclude entry",
+        config.shellcheck.exclude.iter().flatten(),
+        shellcheck::is_valid_code,
+        "is not a ShellCheck check code: \"SC\" followed by four digits, e.g. \
+         \"SC2086\".",
+    )?;
+    check(
+        "android_build.dir",
+        &config.android_build.dir,
+        android::is_valid_project_dir,
+        "is not a valid project directory: `/`-separated components of \
+         alphanumerics and `._+-`, not starting with `-` or `.`.",
+    )?;
+    check(
+        "android_build.apt_packages entry",
+        config.android_build.apt_packages.iter().flatten(),
+        android::is_valid_apt_package,
+        "is not a valid Debian package name: lowercase alphanumerics and \
+         `+.-`, at least two characters, starting with an alphanumeric.",
+    )?;
+    check(
+        "android_build.rust_toolchain",
+        &config.android_build.rust_toolchain,
+        android::is_valid_toolchain,
+        "is not a valid toolchain: \"stable\", \"nightly\", or \"x.y[.z]\".",
+    )?;
+    // Whether nixpkgs still carries a release is not checked: that depends on
+    // the nixpkgs baked into the image the job runs in, and the job says so
+    // when it builds its shell.
+    for (rule_id, shape) in [
+        (
+            "rust-test",
+            "a toolchain rustup installs: \"stable\", \"beta\", \"nightly\", or \"x.y[.z]\"",
         ),
-        _ => Ok(()),
+        ("python-test", "a Python version as \"3.x\", e.g. \"3.13\""),
+        ("go-test", "a Go version as \"1.x\", e.g. \"1.26\""),
+        ("node-test", "a Node.js major version, e.g. \"22\""),
+    ] {
+        check(
+            &format!("{}.versions entry", field_name(rule_id)),
+            config.versions_override(rule_id).into_iter().flatten(),
+            |version| is_valid_version(rule_id, version),
+            &format!(
+                "is not {shape}. Jobs get their toolchains from nixpkgs, not from \
+                 an image, so image tags like \"-slim\" or \"-alpine\" don't apply."
+            ),
+        )?;
     }
+    check(
+        "nix.packages entry",
+        config.nix.packages.iter().flatten(),
+        nix::is_valid_package,
+        "is not a nixpkgs attribute: dotted identifiers of alphanumerics, `_` \
+         and `-`, e.g. \"openssl\" or \"python313Packages.numpy\".",
+    )?;
+    check(
+        "nix.shell",
+        &config.nix.shell,
+        nix::is_valid_shell,
+        "can't be used as a dev shell: it has to be a nix expression, e.g. \
+         \"import ./shell.nix { }\", and can't contain `${{`, which GitHub and \
+         Gitea would evaluate as a workflow expression.",
+    )?;
+    check(
+        "nix.image",
+        &config.nix.image,
+        image::is_valid_pull_reference,
+        "is not a valid docker image reference. Repository names are lowercase \
+         alphanumerics separated by `.`, `-` or `_`, optionally prefixed with a \
+         registry host and followed by a `:tag`, an `@sha256:` digest, or both, \
+         e.g. \"ghcr.io/owner/cibox:1\".",
+    )
 }
 
 /// Image and stage names are interpolated into `docker build --target <stage>
@@ -666,88 +693,6 @@ fn validate_image_name(knob: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Platforms are interpolated into `docker buildx build --platform <list>` in
-/// the generated pipeline, so a malformed one is a config error rather than
-/// something to quietly rewrite.
-fn validate_docker_platforms(config: &CiboxConfig) -> Result<()> {
-    for platform in config.docker_release.platforms.iter().flatten() {
-        if !crate::config::docker_platform::is_valid_platform(platform) {
-            anyhow::bail!(
-                "docker_release.platforms entry {platform:?} is not a platform \
-                 cibox can build: \"linux/<arch>\" or \"linux/<arch>/<variant>\" \
-                 as docker buildx takes it (e.g. \"linux/arm64\", \"linux/arm/v7\"), \
-                 or \"windows/amd64\"."
-            );
-        }
-    }
-    Ok(())
-}
-
-/// Package names are interpolated into `git clone ssh://aur@.../<pkg>.git` in
-/// the generated pipeline, so a malformed one is a config error rather than
-/// something to quietly rewrite.
-fn validate_aur_packages(config: &CiboxConfig) -> Result<()> {
-    for name in config.aur_release.packages.iter().flatten() {
-        if !crate::config::aur::is_valid_package_name(name) {
-            anyhow::bail!(
-                "aur_release.packages entry {name:?} is not a valid AUR package \
-                 name: lowercase alphanumerics and `@._+-`, not starting with \
-                 `-` or `.`."
-            );
-        }
-    }
-    Ok(())
-}
-
-/// Check codes are interpolated into `shellcheck --exclude=<codes>` in the
-/// generated pipeline, so a malformed one is a config error rather than
-/// something to quietly rewrite.
-fn validate_shellcheck_exclude(config: &CiboxConfig) -> Result<()> {
-    for code in config.shellcheck.exclude.iter().flatten() {
-        if !crate::config::shellcheck::is_valid_code(code) {
-            anyhow::bail!(
-                "shellcheck.exclude entry {code:?} is not a ShellCheck check code: \
-                 \"SC\" followed by four digits, e.g. \"SC2086\"."
-            );
-        }
-    }
-    Ok(())
-}
-
-/// The android-build knobs are interpolated into shell commands in the
-/// generated pipeline (`cd ./<dir> && ./gradlew ...`, `apt-get install -y
-/// <packages>`) or into the job's image reference, so a malformed value is a
-/// config error rather than something to quietly rewrite.
-fn validate_android_build(config: &CiboxConfig) -> Result<()> {
-    if let Some(dir) = config.android_build.dir.as_deref() {
-        if !crate::config::android::is_valid_project_dir(dir) {
-            anyhow::bail!(
-                "android_build.dir {dir:?} is not a valid project directory: \
-                 `/`-separated components of alphanumerics and `._+-`, not \
-                 starting with `-` or `.`."
-            );
-        }
-    }
-    for name in config.android_build.apt_packages.iter().flatten() {
-        if !crate::config::android::is_valid_apt_package(name) {
-            anyhow::bail!(
-                "android_build.apt_packages entry {name:?} is not a valid \
-                 Debian package name: lowercase alphanumerics and `+.-`, at \
-                 least two characters, starting with an alphanumeric."
-            );
-        }
-    }
-    if let Some(toolchain) = config.android_build.rust_toolchain.as_deref() {
-        if !crate::config::android::is_valid_toolchain(toolchain) {
-            anyhow::bail!(
-                "android_build.rust_toolchain {toolchain:?} is not a valid \
-                 toolchain: \"stable\", \"nightly\", or \"x.y[.z]\"."
-            );
-        }
-    }
-    Ok(())
-}
-
 /// Serialize a config as a pretty cibox.ron document
 pub fn serialize_config(config: &CiboxConfig) -> Result<String> {
     let pretty = ron::ser::PrettyConfig::new()
@@ -763,39 +708,92 @@ pub fn serialize_config(config: &CiboxConfig) -> Result<String> {
 mod tests {
     use super::*;
 
+    /// Each document sets exactly the fields it names, and saving the config
+    /// writes those back and nothing else
     #[test]
-    fn test_parse_empty_config() {
-        let config = parse_config("()").unwrap();
-        assert!(config.is_default());
-    }
+    fn test_overrides_round_trip() {
+        fn list(values: &[&str]) -> Option<Vec<String>> {
+            Some(values.iter().map(|value| value.to_string()).collect())
+        }
+        fn image(name: &str) -> Option<DockerImages> {
+            Some(DockerImages::LastStage(name.to_string()))
+        }
+        // Without the whitespace and trailing commas of the pretty printer
+        fn compact(ron: &str) -> String {
+            let ron: String = ron.split_whitespace().collect();
+            ron.replace(",)", ")").replace(",]", "]")
+        }
 
-    #[test]
-    fn test_parse_overrides() {
-        let config = parse_config(
-            r#"(
-                rust_release: (enabled: false),
-                docker_build: (enabled: true, images: "fossable/cibox"),
-            )"#,
-        )
-        .unwrap();
-        assert_eq!(config.rust_release.enabled, Some(false));
-        assert_eq!(config.docker_build.enabled, Some(true));
-        assert_eq!(
-            config.docker_build.images,
-            Some(DockerImages::LastStage("fossable/cibox".to_string()))
-        );
-        // Unlisted rules follow detection
-        assert_eq!(config.rust_test.enabled, None);
-    }
-
-    #[test]
-    fn test_knob_without_enabled_leaves_detection_in_charge() {
-        let config = parse_config(r#"(docker_build: (images: "a/b"))"#).unwrap();
-        assert_eq!(config.docker_build.enabled, None);
-        assert_eq!(
-            config.docker_build.images,
-            Some(DockerImages::LastStage("a/b".to_string()))
-        );
+        type Set = fn(&mut CiboxConfig);
+        let cases: [(&str, Set); 13] = [
+            ("()", |_| {}),
+            ("(rust_release: (enabled: false))", |c| {
+                c.rust_release.enabled = Some(false)
+            }),
+            (r#"(docker_build: (enabled: true, images: "fossable/cibox"))"#, |c| {
+                c.docker_build.enabled = Some(true);
+                c.docker_build.images = image("fossable/cibox");
+            }),
+            (r#"(docker_build: (images: "localhost:5000/app"))"#, |c| {
+                c.docker_build.images = image("localhost:5000/app")
+            }),
+            (r#"(docker_release: (images: "ghcr.io/owner/app:edge"))"#, |c| {
+                c.docker_release.images = image("ghcr.io/owner/app:edge")
+            }),
+            (
+                r#"(docker_release: (platforms: ["linux/arm/v7", "linux/s390x", "windows/amd64"]))"#,
+                |c| {
+                    c.docker_release.platforms =
+                        list(&["linux/arm/v7", "linux/s390x", "windows/amd64"])
+                },
+            ),
+            // An empty list (single-arch) is an override of its own, not the default
+            ("(docker_release: (platforms: []))", |c| {
+                c.docker_release.platforms = list(&[])
+            }),
+            ("(docker_release: (sync_readme: true))", |c| {
+                c.docker_release.sync_readme = Some(true)
+            }),
+            (r#"(aur_release: (enabled: true, packages: ["cibox"]))"#, |c| {
+                c.aur_release.enabled = Some(true);
+                c.aur_release.packages = list(&["cibox"]);
+            }),
+            (r#"(shellcheck: (exclude: ["SC2086", "SC1091"]))"#, |c| {
+                c.shellcheck.exclude = list(&["SC2086", "SC1091"])
+            }),
+            (r#"(rust_test: (versions: ["1.90", "nightly"]))"#, |c| {
+                c.rust_test.versions = list(&["1.90", "nightly"])
+            }),
+            (
+                r#"(nix: (
+                    packages: ["openssl", "python313Packages.numpy"],
+                    shell: "import ./shell.nix { }",
+                    image: "registry.example.com/mirror/cibox:1",
+                ))"#,
+                |c| {
+                    c.nix.packages = list(&["openssl", "python313Packages.numpy"]);
+                    c.nix.shell = Some("import ./shell.nix { }".to_string());
+                    c.nix.image = Some("registry.example.com/mirror/cibox:1".to_string());
+                },
+            ),
+            // The job image can be pinned to a digest
+            (
+                r#"(nix: (image: "cilki/cibox:1@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"))"#,
+                |c| {
+                    let digest = "0123456789abcdef".repeat(4);
+                    c.nix.image = Some(format!("cilki/cibox:1@sha256:{digest}"));
+                },
+            ),
+        ];
+        for (ron, set) in cases {
+            let mut expected = CiboxConfig::default();
+            set(&mut expected);
+            assert_eq!(parse_config(ron).unwrap(), expected, "{ron}");
+            assert_eq!(expected.is_default(), ron == "()", "{ron}");
+            let saved = serialize_config(&expected).unwrap();
+            assert_eq!(compact(&saved), compact(ron));
+            assert_eq!(parse_config(&saved).unwrap(), expected, "{saved}");
+        }
     }
 
     /// A misspelled or misplaced key inside a rule's entry is an error, the
@@ -821,18 +819,6 @@ mod tests {
     }
 
     #[test]
-    fn test_serialize_is_delta_only() {
-        let mut config = CiboxConfig::default();
-        config.rust_release.enabled = Some(false);
-        let ron_str = serialize_config(&config).unwrap();
-        assert!(ron_str.contains("rust_release"), "{ron_str}");
-        assert!(!ron_str.contains("rust_test"), "{ron_str}");
-
-        let parsed = parse_config(&ron_str).unwrap();
-        assert_eq!(parsed, config);
-    }
-
-    #[test]
     fn test_malformed_image_name_is_rejected() {
         for field in ["docker_build", "docker_release"] {
             let err = parse_config(&format!(
@@ -843,18 +829,6 @@ mod tests {
             assert!(msg.contains(field), "{msg}");
             assert!(msg.contains("not a valid docker image reference"), "{msg}");
         }
-    }
-
-    #[test]
-    fn test_registry_host_and_tag_are_accepted() {
-        let config =
-            parse_config(r#"(docker_release: (images: "ghcr.io/owner/app"))"#).unwrap();
-        assert_eq!(
-            config.docker_release.images,
-            Some(DockerImages::LastStage("ghcr.io/owner/app".to_string()))
-        );
-        assert!(parse_config(r#"(docker_build: (images: "owner/app:edge"))"#).is_ok());
-        assert!(parse_config(r#"(docker_build: (images: "localhost:5000/app"))"#).is_ok());
     }
 
     #[test]
@@ -923,23 +897,6 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_docker_platforms() {
-        let config = parse_config(
-            r#"(docker_release: (platforms: ["linux/arm/v7", "linux/s390x", "windows/amd64"]))"#,
-        )
-        .unwrap();
-        assert_eq!(
-            config.docker_release.platforms,
-            Some(vec![
-                "linux/arm/v7".to_string(),
-                "linux/s390x".to_string(),
-                "windows/amd64".to_string(),
-            ])
-        );
-        assert_eq!(config.docker_release.enabled, None);
-    }
-
-    #[test]
     fn test_malformed_docker_platform_rejected() {
         for platform in ["linux/amd64 --push", "windows/arm64", "Linux/AMD64", "arm64"] {
             let err = parse_config(&format!(
@@ -951,42 +908,6 @@ mod tests {
         }
         // The enum spelling from before platforms were buildx strings
         assert!(parse_config("(docker_release: (platforms: [LinuxAmd64]))").is_err());
-    }
-
-    #[test]
-    fn test_docker_platforms_round_trip() {
-        let mut config = CiboxConfig::default();
-        config.docker_release.platforms =
-            Some(vec!["linux/amd64".to_string(), "linux/ppc64le".to_string()]);
-        let ron_str = serialize_config(&config).unwrap();
-        assert!(ron_str.contains("platforms"), "{ron_str}");
-        assert!(!ron_str.contains("images"), "{ron_str}");
-        assert_eq!(parse_config(&ron_str).unwrap(), config);
-
-        // An empty list (single-arch) is an override of its own, not the default
-        config.docker_release.platforms = Some(Vec::new());
-        assert!(!config.is_default());
-        let ron_str = serialize_config(&config).unwrap();
-        assert_eq!(parse_config(&ron_str).unwrap(), config);
-    }
-
-    #[test]
-    fn test_parse_sync_readme() {
-        let config = parse_config(r#"(docker_release: (sync_readme: true))"#).unwrap();
-        assert_eq!(config.docker_release.sync_readme, Some(true));
-        assert_eq!(config.docker_release.enabled, None);
-    }
-
-    #[test]
-    fn test_sync_readme_round_trip_is_delta_only() {
-        let mut config = CiboxConfig::default();
-        config.docker_release.sync_readme = Some(true);
-        assert!(!config.is_default());
-        let ron_str = serialize_config(&config).unwrap();
-        assert!(ron_str.contains("sync_readme"), "{ron_str}");
-        assert!(!ron_str.contains("images"), "{ron_str}");
-        assert!(!ron_str.contains("platforms"), "{ron_str}");
-        assert_eq!(parse_config(&ron_str).unwrap(), config);
     }
 
     #[test]
@@ -1031,28 +952,6 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_aur_release() {
-        let config =
-            parse_config(r#"(aur_release: (enabled: true, packages: ["cibox"]))"#).unwrap();
-        assert_eq!(config.aur_release.enabled, Some(true));
-        assert_eq!(
-            config.aur_release.packages,
-            Some(vec!["cibox".to_string()])
-        );
-    }
-
-    #[test]
-    fn test_aur_packages_round_trip_is_delta_only() {
-        let mut config = CiboxConfig::default();
-        config.aur_release.packages = Some(vec!["goldboot".to_string()]);
-        assert!(!config.is_default());
-        let ron_str = serialize_config(&config).unwrap();
-        assert!(ron_str.contains("packages"), "{ron_str}");
-        assert!(!ron_str.contains("enabled"), "{ron_str}");
-        assert_eq!(parse_config(&ron_str).unwrap(), config);
-    }
-
-    #[test]
     fn test_malformed_aur_package_rejected() {
         for name in ["bad name; curl evil", "-x", "Upper"] {
             let err =
@@ -1061,22 +960,6 @@ mod tests {
             assert!(msg.contains("aur_release.packages"), "{msg}");
             assert!(msg.contains("not a valid AUR package name"), "{msg}");
         }
-    }
-
-    #[test]
-    fn test_parse_shellcheck_exclude() {
-        let config = parse_config(r#"(shellcheck: (exclude: ["SC2086", "SC1091"]))"#).unwrap();
-        assert_eq!(
-            config.shellcheck.exclude,
-            Some(vec!["SC2086".to_string(), "SC1091".to_string()])
-        );
-        // The knob alone leaves detection in charge of enablement
-        assert_eq!(config.shellcheck.enabled, None);
-
-        let ron_str = serialize_config(&config).unwrap();
-        assert!(ron_str.contains("exclude"), "{ron_str}");
-        assert!(!ron_str.contains("enabled"), "{ron_str}");
-        assert_eq!(parse_config(&ron_str).unwrap(), config);
     }
 
     #[test]
@@ -1091,14 +974,17 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_versions() {
-        let config = parse_config(r#"(rust_test: (versions: ["1.90", "nightly"]))"#).unwrap();
-        assert_eq!(
-            config.rust_test.versions,
-            Some(vec!["1.90".to_string(), "nightly".to_string()])
-        );
-        // Versions alone leave detection in charge of enablement
-        assert_eq!(config.rust_test.enabled, None);
+    fn test_malformed_android_knobs_are_rejected() {
+        for (knob, value) in [
+            ("dir", r#""app; id""#),
+            ("apt_packages", r#"["llvm", "llvm && id"]"#),
+            ("rust_toolchain", r#""1.90-alpine""#),
+        ] {
+            let err = parse_config(&format!("(android_build: ({knob}: {value}))"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(&format!("android_build.{knob}")), "{err}");
+        }
     }
 
     #[test]
@@ -1135,37 +1021,6 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_nix_section() {
-        let config = parse_config(
-            r#"(nix: (
-                packages: ["openssl", "python313Packages.numpy"],
-                shell: "import ./shell.nix { }",
-                image: "registry.example.com/mirror/cibox:1",
-            ))"#,
-        )
-        .unwrap();
-        assert_eq!(
-            config.nix.packages,
-            Some(vec!["openssl".to_string(), "python313Packages.numpy".to_string()])
-        );
-        assert_eq!(config.nix.shell.as_deref(), Some("import ./shell.nix { }"));
-        assert_eq!(
-            config.nix.image.as_deref(),
-            Some("registry.example.com/mirror/cibox:1")
-        );
-
-        // Delta-only like the rules: an untouched section is left out
-        let ron_str = serialize_config(&config).unwrap();
-        assert_eq!(parse_config(&ron_str).unwrap(), config);
-        assert!(!serialize_config(&CiboxConfig::default()).unwrap().contains("nix"));
-
-        // The job image can be pinned to a digest
-        let pinned = format!("cilki/cibox:1@sha256:{}", "0123456789abcdef".repeat(4));
-        let config = parse_config(&format!("(nix: (image: {pinned:?}))")).unwrap();
-        assert_eq!(config.nix.image.as_deref(), Some(pinned.as_str()));
-    }
-
-    #[test]
     fn test_malformed_nix_section_is_rejected() {
         for (ron, field) in [
             // Package names become identifiers in a nix expression
@@ -1181,17 +1036,6 @@ mod tests {
             assert!(err.contains(field), "{ron}: {err}");
         }
         assert!(parse_config("(nix: (package: [\"openssl\"]))").is_err());
-    }
-
-    #[test]
-    fn test_versions_round_trip_is_delta_only() {
-        let mut config = CiboxConfig::default();
-        config.go_test.versions = Some(vec!["1.26".to_string(), "1.27".to_string()]);
-        let ron_str = serialize_config(&config).unwrap();
-        assert!(ron_str.contains("versions"), "{ron_str}");
-        assert!(!ron_str.contains("enabled"), "{ron_str}");
-        assert!(!ron_str.contains("rust_test"), "{ron_str}");
-        assert_eq!(parse_config(&ron_str).unwrap(), config);
     }
 
     #[test]
