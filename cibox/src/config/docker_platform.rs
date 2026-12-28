@@ -16,9 +16,6 @@ pub const DEFAULT_PLATFORMS: [&str; 2] = ["linux/amd64", "linux/arm64"];
 /// The one Windows platform, built on a `windows-latest` runner
 pub const WINDOWS_AMD64: &str = "windows/amd64";
 
-/// Longest segment accepted; real ones are a handful of characters
-const MAX_SEGMENT_LEN: usize = 32;
-
 /// [`DEFAULT_PLATFORMS`] as the owned list the rule takes
 pub fn default_platforms() -> Vec<String> {
     DEFAULT_PLATFORMS.map(String::from).to_vec()
@@ -28,15 +25,7 @@ pub fn default_platforms() -> Vec<String> {
 /// `linux/<arch>/<variant>` of lowercase alphanumerics and `_`, or
 /// [`WINDOWS_AMD64`].
 pub fn is_valid_platform(platform: &str) -> bool {
-    let segments: Vec<&str> = platform.split('/').collect();
-    let well_formed = (2..=3).contains(&segments.len())
-        && segments.iter().all(|s| {
-            !s.is_empty()
-                && s.len() <= MAX_SEGMENT_LEN
-                && s.bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-        });
-    well_formed && (segments[0] == "linux" || platform == WINDOWS_AMD64)
+    platform == WINDOWS_AMD64 || matches_whole!("linux(/[a-z0-9_]{1,32}){1,2}", platform)
 }
 
 pub fn is_windows(platform: &str) -> bool {

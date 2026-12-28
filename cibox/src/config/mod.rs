@@ -1,3 +1,15 @@
+/// Whether the whole of `$text` matches the regex `$pattern`, a string literal.
+/// The names cibox puts into shell commands are checked with it, so a pattern
+/// has to list what is allowed, and the match is never a partial one.
+macro_rules! matches_whole {
+    ($pattern:literal, $text:expr) => {{
+        static REGEX: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(concat!("^(?:", $pattern, ")$")).expect("the pattern is valid")
+        });
+        REGEX.is_match($text)
+    }};
+}
+
 pub mod android;
 pub mod aur;
 pub mod docker_platform;

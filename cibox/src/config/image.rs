@@ -29,30 +29,22 @@ const MAX_TAG_LEN: usize = 128;
 /// `:tag`. Deliberately narrower than the full grammar: digests (`@sha256:`)
 /// are not build targets and bracketed IPv6 hosts are not supported.
 pub fn is_valid_reference(reference: &str) -> bool {
-    if reference.is_empty() || reference.len() > MAX_LEN || reference.contains('@') {
-        return false;
-    }
-
-    let (name, tag) = split_tag(reference);
-    if let Some(tag) = tag {
-        if !is_valid_tag(tag) {
-            return false;
-        }
-    }
-
     // The leading component is a registry host only when something follows
     // it; `ubuntu:22.04` is an image, `localhost:5000/app` is host + image
-    let path = match name.split_once('/') {
-        Some((first, rest)) if is_host_like(first) => {
-            if !is_valid_host(first) {
-                return false;
-            }
-            rest
+    let image = match registry_host(reference) {
+        Some(host) if !matches_whole!(r"[[:alnum:]]+((\.|-+)[[:alnum:]]+)*(:[0-9]+)?", host) => {
+            return false;
         }
-        _ => name,
+        Some(host) => &reference[host.len() + 1..],
+        None => reference,
     };
-
-    path.split('/').all(is_valid_path_component)
+    // Runs of lowercase alphanumerics, joined into components by one `.` or
+    // any number of `_` and `-`, then a tag of at most `MAX_TAG_LEN`
+    reference.len() <= MAX_LEN
+        && matches_whole!(
+            r"[a-z0-9]+((/|\.|[_-]+)[a-z0-9]+)*(:[[:word:]][[:word:].-]{0,127})?",
+            image
+        )
 }
 
 /// Whether `reference` names an image a job can run in: a reference as
@@ -62,15 +54,11 @@ pub fn is_valid_reference(reference: &str) -> bool {
 /// platform pulls by one.
 pub fn is_valid_pull_reference(reference: &str) -> bool {
     match reference.split_once('@') {
-        Some((name, digest)) => is_valid_reference(name) && is_valid_digest(digest),
+        Some((name, digest)) => {
+            is_valid_reference(name) && matches_whole!("sha256:[0-9a-f]{64}", digest)
+        }
         None => is_valid_reference(reference),
     }
-}
-
-fn is_valid_digest(digest: &str) -> bool {
-    digest.strip_prefix("sha256:").is_some_and(|hex| {
-        hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    })
 }
 
 /// The valid reference closest to `raw`: `raw` itself when it already is
@@ -141,10 +129,7 @@ pub fn registry(reference: &str) -> &str {
 /// letter followed by alphanumerics and `_.-`. It is interpolated into
 /// `docker build --target <stage>` in the generated pipeline.
 pub fn is_valid_stage(stage: &str) -> bool {
-    stage.starts_with(|c: char| c.is_ascii_alphabetic())
-        && stage
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    matches_whole!("[[:alpha:]][[:word:].-]*", stage)
 }
 
 /// Split a trailing `:tag` off a reference. A colon ahead of a `/` belongs to
@@ -156,65 +141,10 @@ fn split_tag(reference: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// Whether `tag` is a valid docker image tag: alphanumerics and `_.-`, not
-/// starting with `.` or `-`, at most 128 characters
-pub fn is_valid_tag(tag: &str) -> bool {
-    let bytes = tag.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= MAX_TAG_LEN
-        && (bytes[0].is_ascii_alphanumeric() || bytes[0] == b'_')
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-}
-
 /// Whether a leading component looks like a registry host rather than the
 /// first part of the image path
 fn is_host_like(component: &str) -> bool {
     component == "localhost" || component.contains('.') || component.contains(':')
-}
-
-fn is_valid_host(host: &str) -> bool {
-    let (host, port) = match host.rsplit_once(':') {
-        Some((host, port)) => (host, Some(port)),
-        None => (host, None),
-    };
-    if let Some(port) = port {
-        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
-            return false;
-        }
-    }
-    !host.is_empty()
-        && host.split('.').all(|label| {
-            !label.is_empty()
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
-}
-
-/// A path component is a run of lowercase alphanumerics, optionally joined by
-/// `.`, `_` or `-` separators. Repeated `_` and `-` are allowed (the registry
-/// grammar permits them), repeated `.` is not.
-fn is_valid_path_component(component: &str) -> bool {
-    let bytes = component.as_bytes();
-    let alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
-    if bytes.is_empty() || !alnum(bytes[0]) || !alnum(bytes[bytes.len() - 1]) {
-        return false;
-    }
-    let mut previous = b'a';
-    for &b in bytes {
-        match b {
-            b if alnum(b) => {}
-            b'.' if alnum(previous) => {}
-            b'_' | b'-' if previous != b'.' => {}
-            _ => return false,
-        }
-        previous = b;
-    }
-    true
 }
 
 /// Lowercase one path component and replace every run of characters a

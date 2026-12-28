@@ -23,11 +23,7 @@ const MAX_LEN: usize = 255;
 /// `@._+-`, not starting with `-` or `.`. Stricter than pacman's pkgname
 /// grammar — the AUR rejects uppercase.
 pub fn is_valid_package_name(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= MAX_LEN
-        && !matches!(bytes[0], b'-' | b'.')
-        && bytes.iter().all(|&b| is_name_byte(b))
+    name.len() <= MAX_LEN && matches_whole!("[a-z0-9@_+][a-z0-9@._+-]*", name)
 }
 
 fn is_name_byte(b: u8) -> bool {

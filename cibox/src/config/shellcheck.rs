@@ -10,8 +10,7 @@
 /// Whether `code` is a ShellCheck check code as cibox.ron takes it: `SC`
 /// followed by four digits, e.g. "SC2086"
 pub fn is_valid_code(code: &str) -> bool {
-    code.strip_prefix("SC")
-        .is_some_and(|digits| digits.len() == 4 && digits.bytes().all(|b| b.is_ascii_digit()))
+    matches_whole!("SC[0-9]{4}", code)
 }
 
 /// The check code `raw` names, spelled as [`is_valid_code`] wants it:

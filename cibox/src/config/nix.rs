@@ -12,13 +12,7 @@
 /// identifiers of alphanumerics, `_` and `-`, each starting with a letter or
 /// `_`, e.g. "openssl" or "python313Packages.numpy"
 pub fn is_valid_package(name: &str) -> bool {
-    !name.is_empty()
-        && name.split('.').all(|part| {
-            part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-                && part
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-        })
+    matches_whole!(r"[[:alpha:]_][[:word:]-]*(\.[[:alpha:]_][[:word:]-]*)*", name)
 }
 
 /// Whether `shell` can be handed to every platform as a job's base shell.
@@ -49,14 +43,11 @@ pub fn node_package(version: &str) -> Option<String> {
 /// Whether `version` is a toolchain rustup installs by that name: a channel,
 /// or a release as "x.y" or "x.y.z"
 pub fn is_valid_rust_toolchain(version: &str) -> bool {
-    matches!(version, "stable" | "beta" | "nightly") || {
-        let parts: Vec<&str> = version.split('.').collect();
-        matches!(parts.len(), 2 | 3) && parts.iter().all(|part| is_number(part))
-    }
+    matches_whole!(r"stable|beta|nightly|[0-9]{1,4}(\.[0-9]{1,4}){1,2}", version)
 }
 
 fn is_number(text: &str) -> bool {
-    !text.is_empty() && text.len() <= 4 && text.bytes().all(|b| b.is_ascii_digit())
+    matches_whole!("[0-9]{1,4}", text)
 }
 
 #[cfg(test)]
