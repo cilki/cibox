@@ -1,3 +1,5 @@
+use configparser::ini::Ini;
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -52,8 +54,9 @@ pub struct PythonFacts {
     /// override the `[build-system]` test either way. Poetry's
     /// `package-mode = false` and a `Private ::` classifier opt out.
     pub publishable: bool,
-    /// `[project] requires-python` from pyproject.toml, verbatim: the
-    /// interpreter versions pip will agree to install the project on
+    /// `[project] requires-python` from pyproject.toml, or setup.cfg's
+    /// `python_requires`, verbatim: the interpreter versions pip will agree
+    /// to install the project on
     pub requires_python: Option<String>,
     /// `[tool.poetry.dependencies] python` from pyproject.toml, verbatim, in
     /// Poetry's own constraint syntax (`^3.11`): the interpreter versions
@@ -71,8 +74,9 @@ pub struct PythonFacts {
     /// pins (wheels built for that interpreter, packages since dropped from
     /// the standard library) may not install on any other.
     pub pinned_minor: Option<u64>,
-    /// The `[project.optional-dependencies]` extra holding the test
-    /// requirements (pytest plugins and the like), see [`TEST_SETS`]
+    /// The `[project.optional-dependencies]` extra, or the one in setup.cfg's
+    /// `[options.extras_require]`, holding the test requirements (pytest
+    /// plugins and the like), see [`TEST_SETS`]
     pub test_extra: Option<String>,
     /// The PEP 735 `[dependency-groups]` group holding the test requirements,
     /// see [`TEST_SETS`]
@@ -172,13 +176,30 @@ fn has_test_file(path: &Path) -> bool {
 /// narrower exists.
 const TEST_SETS: [&str; 4] = ["test", "tests", "testing", "dev"];
 
+/// The first of [`TEST_SETS`] that is `declared`
+fn first_test_set(declared: impl Fn(&str) -> bool) -> Option<String> {
+    TEST_SETS
+        .iter()
+        .find(|name| declared(name))
+        .map(|name| name.to_string())
+}
+
 /// The first of [`TEST_SETS`] that `table` has a key for
 fn test_set(table: Option<&toml::Value>) -> Option<String> {
     let table = table?.as_table()?;
-    TEST_SETS
-        .iter()
-        .find(|name| table.contains_key(**name))
-        .map(|name| name.to_string())
+    first_test_set(|name| table.contains_key(name))
+}
+
+/// The sections of the setup.cfg in `path`, empty if there is none to read
+fn setup_cfg(path: &Path) -> HashMap<String, HashMap<String, Option<String>>> {
+    let mut ini = Ini::new();
+    // An indented line continues the value above it. Without this, each
+    // requirement listed under an extra would pass for an extra of its own.
+    ini.set_multiline(true);
+    fs::read_to_string(path.join("setup.cfg"))
+        .ok()
+        .and_then(|contents| ini.read(contents).ok())
+        .unwrap_or_default()
 }
 
 /// The first test requirements file present in the project at `path`, by
@@ -296,16 +317,29 @@ pub(super) fn gather(path: &Path) -> Option<PythonFacts> {
             && ((package && named(table.get("project"))) || (poetry_core && named(poetry)))
     });
 
+    // setuptools takes the metadata from setup.cfg when there is no
+    // `[project]` table, and Poetry never does
+    let setup_cfg = if declares("project") || poetry.is_some() {
+        HashMap::new()
+    } else {
+        setup_cfg(path)
+    };
+
     let requires_python = pyproject
         .as_ref()
         .and_then(|table| table.get("project")?.get("requires-python")?.as_str())
-        .map(str::to_string);
+        .map(str::to_string)
+        .or_else(|| setup_cfg.get("options")?.get("python_requires")?.clone());
 
     let test_extra = test_set(
         pyproject
             .as_ref()
             .and_then(|table| table.get("project")?.get("optional-dependencies")),
-    );
+    )
+    .or_else(|| {
+        let extras = setup_cfg.get("options.extras_require")?;
+        first_test_set(|name| extras.contains_key(name))
+    });
     let test_group = test_set(pyproject.as_ref().and_then(|table| table.get("dependency-groups")));
     let poetry_python = poetry
         .and_then(|poetry| poetry.get("dependencies")?.get("python")?.as_str())
@@ -620,6 +654,45 @@ mod tests {
             "[project]\nname = \"p\"\n[project.optional-dependencies]\ndocs = [\"sphinx\"]\n",
         );
         assert_eq!(facts.test_extra, None);
+    }
+
+    const SETUP_CFG: &str = "[metadata]\nname = p\n\n\
+        [options]\npackages = find:\ninstall_requires =\n    requests>=2.22.0\n\
+        python_requires = >=3.13\n\n\
+        [options.extras_require]\n# for CI\ndocs =\n    sphinx\n    test==1.0\n\
+        dev =\n    pytest-mock\n    colorama; sys_platform==\"win32\"\n";
+
+    fn setup_cfg_facts(files: &[(&str, &str)]) -> (Option<String>, Option<String>) {
+        let dir = tempdir().unwrap();
+        for (name, contents) in files {
+            fs::write(dir.path().join(name), contents).unwrap();
+        }
+        let facts = gather(dir.path()).unwrap();
+        (facts.requires_python, facts.test_extra)
+    }
+
+    /// setuptools reads the interpreters and extras from setup.cfg. `test`
+    /// in there is a requirement of the `docs` extra, not an extra.
+    #[test]
+    fn test_setup_cfg_declares_the_interpreters_and_test_extra() {
+        let declared = (Some(">=3.13".to_string()), Some("dev".to_string()));
+        let setup_py = ("setup.py", "from setuptools import setup\nsetup()\n");
+        let backend = ("pyproject.toml", "[build-system]\nrequires = [\"setuptools\"]\n");
+        for build in [setup_py, backend] {
+            assert_eq!(setup_cfg_facts(&[build, ("setup.cfg", SETUP_CFG)]), declared);
+            assert_eq!(setup_cfg_facts(&[build]), (None, None));
+            assert_eq!(setup_cfg_facts(&[build, ("setup.cfg", "[flake8]\n")]), (None, None));
+        }
+    }
+
+    /// A `[project]` table replaces setup.cfg's metadata, and `poetry install
+    /// --extras` fails on an extra that Poetry doesn't know
+    #[test]
+    fn test_setup_cfg_is_ignored_where_setuptools_does_not_read_it() {
+        for pyproject in ["[project]\nname = \"p\"\n", "[tool.poetry]\nname = \"p\"\n"] {
+            let files = [("pyproject.toml", pyproject), ("setup.cfg", SETUP_CFG)];
+            assert_eq!(setup_cfg_facts(&files), (None, None), "{pyproject}");
+        }
     }
 
     #[test]

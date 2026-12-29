@@ -352,7 +352,8 @@ What the shells hold:
   JetBrains Mono, VHS's default, and DejaVu. A tape that sets another
   `FontFamily` is drawn in one of these.
 - The default Python and Node.js follow the project (`requires-python`,
-  `.python-version`, `engines.node`, `.nvmrc`, `.node-version`) among the
+  setup.cfg's `python_requires`, `.python-version`, `engines.node`, `.nvmrc`,
+  `.node-version`) among the
   releases cibox lists: Python 3.11 to 3.14 and Node.js 22, 24 and 26. zig follows
   `.minimum_zig_version` in `build.zig.zon` (`zig_0_15` for 0.15.x), since
   build.zig's API breaks between minors, and is nixpkgs' newest otherwise.
