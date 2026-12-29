@@ -118,6 +118,7 @@ impl Rule for Vhs {
                 let build_shell = build.shell.unwrap_or_default();
                 shell.packages.extend(build_shell.packages);
                 shell.env.extend(build_shell.env);
+                shell.unoptimized_c |= build_shell.unoptimized_c;
                 job.env.extend(build.env);
                 steps.extend(
                     build

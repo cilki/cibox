@@ -280,7 +280,7 @@ fn test_version_matrix_lifecycle() {
     assert_eq!(
         rust_test["strategy"]["matrix"]["include"][1]["shell"],
         Value::String(
-            "mkShell { packages = [ rustup pkg-config ]; CIBOX_RUST_TOOLCHAIN = \"nightly\"; }"
+            "mkShell { packages = [ rustup pkg-config ]; hardeningDisable = [ \"fortify\" ]; CIBOX_RUST_TOOLCHAIN = \"nightly\"; }"
                 .to_string()
         )
     );
@@ -299,7 +299,7 @@ fn test_version_matrix_lifecycle() {
     assert!(!content.contains("strategy"), "{content}");
     assert_eq!(
         read_yaml(&ci_path)["jobs"]["rust-test"]["env"]["CIBOX_SHELL"],
-        "mkShell { packages = [ rustup pkg-config ]; CIBOX_RUST_TOOLCHAIN = \"stable\"; }"
+        "mkShell { packages = [ rustup pkg-config ]; hardeningDisable = [ \"fortify\" ]; CIBOX_RUST_TOOLCHAIN = \"stable\"; }"
     );
 }
 
@@ -566,7 +566,7 @@ fn test_gitea_job_on_an_upstream_image_moves_to_the_cibox_image() {
     assert_eq!(job["defaults"]["run"]["shell"], "bash");
     assert_eq!(
         job["env"]["CIBOX_SHELL"],
-        "mkShell { packages = [ rustup pkg-config ]; CIBOX_RUST_TOOLCHAIN = \"stable\"; }"
+        "mkShell { packages = [ rustup pkg-config ]; hardeningDisable = [ \"fortify\" ]; CIBOX_RUST_TOOLCHAIN = \"stable\"; }"
     );
 
     // Settled: a second run changes nothing

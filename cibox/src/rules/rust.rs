@@ -22,8 +22,13 @@ const TOOLCHAIN_VAR: &str = "CIBOX_RUST_TOOLCHAIN";
 /// stable, nightly, the project's MSRV and whatever `versions` asks for. The
 /// shell brings rustup, the C toolchain rustc links with, and pkg-config
 /// for the crates that look their native libraries up through it.
+///
+/// A build script compiles the C it bundles at the profile's `opt-level`,
+/// which is 0 in a debug build.
 pub(crate) fn shell(toolchain: &str) -> Shell {
-    Shell::new(&["rustup", "pkg-config"]).with_env(TOOLCHAIN_VAR, toolchain)
+    Shell::new(&["rustup", "pkg-config"])
+        .with_unoptimized_c()
+        .with_env(TOOLCHAIN_VAR, toolchain)
 }
 
 /// [`shell`] for a job that compiles the project. pyo3's build script fails
@@ -1069,7 +1074,11 @@ mod tests {
         // the current release
         assert_eq!(
             jobs[0].shell,
-            Some(Shell::new(&["rustup", "pkg-config"]).with_env("CIBOX_RUST_TOOLCHAIN", "stable"))
+            Some(
+                Shell::new(&["rustup", "pkg-config"])
+                    .with_unoptimized_c()
+                    .with_env("CIBOX_RUST_TOOLCHAIN", "stable")
+            )
         );
         assert_eq!(
             jobs[0].steps,
@@ -1280,6 +1289,7 @@ mod tests {
                 job.shell,
                 Some(
                     Shell::new(&["rustup", "pkg-config", tool])
+                        .with_unoptimized_c()
                         .with_env("CIBOX_RUST_TOOLCHAIN", "stable")
                 ),
                 "{}",

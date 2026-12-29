@@ -285,7 +285,7 @@ rust-clippy:
     run:
       shell: bash
   env:
-    CIBOX_SHELL: mkShell { packages = [ rustup pkg-config ]; CIBOX_RUST_TOOLCHAIN = "stable"; }
+    CIBOX_SHELL: mkShell { packages = [ rustup pkg-config ]; hardeningDisable = [ "fortify" ]; CIBOX_RUST_TOOLCHAIN = "stable"; }
   steps:
   - uses: actions/checkout@v4
   - name: Set up environment
@@ -340,6 +340,12 @@ What the shells hold:
   Two jobs override a channel pinned there (`rustup override set`), because
   they name a toolchain of their own: `rust-test` with `versions` configured,
   and `rust-doc`, which needs a nightly, unless the pinned one is a nightly.
+- Rust jobs and `cmake-test` turn off one of nixpkgs' hardening flags,
+  `fortify`. Its compilers define `_FORTIFY_SOURCE` and pass `-O2` by
+  themselves, and glibc warns about the macro in a debug build that asks for
+  `-O0`. With `-Werror` the warning fails the build, or a configure script's
+  probes (jemalloc's). A debug build that names no level would get `-O2`.
+  `cmake-build` compiles in release mode and keeps the flag.
 - Python jobs that install with pip get the interpreter and a shell hook
   that creates and activates a virtualenv in `$HOME`, because pip can't
   install into the read-only nix store. The hook also takes the nix store's
@@ -424,6 +430,7 @@ The job's shell is the project's with `overrideAttrs` applied:
 ```nix
 (lib.toFunction (import ./shell.nix) { }).overrideAttrs (old: {
   nativeBuildInputs = [ rustup pkg-config ] ++ old.nativeBuildInputs or [ ];
+  hardeningDisable = [ "fortify" ] ++ old.hardeningDisable or [ ];
   CIBOX_RUST_TOOLCHAIN = "stable";
 })
 ```

@@ -78,6 +78,9 @@ pub struct Shell {
     pub prebuilt_libs: bool,
     /// Make [`FONTS`] known to fontconfig
     pub fonts: bool,
+    /// The job compiles C or C++ without optimization, see
+    /// [`Shell::with_unoptimized_c`]
+    pub unoptimized_c: bool,
 }
 
 /// The shared libraries prebuilt extension modules (wheels, Node-API addons)
@@ -124,6 +127,21 @@ impl Shell {
         self
     }
 
+    /// For a job that compiles C or C++ without optimization, as every debug
+    /// build does.
+    ///
+    /// The compilers of a dev shell define `_FORTIFY_SOURCE` unasked, and pass
+    /// `-O2` with it. A build that says `-O0` turns the optimization off
+    /// again, and glibc's headers warn that the macro needs it. Under
+    /// `-Werror` the warning is an error, which fails a project's own build
+    /// and misleads configure scripts: jemalloc's finds no usable
+    /// `strerror_r`. A build that names no level is optimized behind its
+    /// back. So the job goes without that one hardening flag.
+    pub fn with_unoptimized_c(mut self) -> Self {
+        self.unoptimized_c = true;
+        self
+    }
+
     /// The nix expression of this shell, evaluated by `cibox-env` with
     /// nixpkgs in scope
     pub fn expr(&self) -> String {
@@ -133,6 +151,9 @@ impl Shell {
         let mut attrs = Vec::new();
         if !self.packages.is_empty() {
             attrs.push(format!("packages = [ {} ];", self.packages.join(" ")));
+        }
+        if self.unoptimized_c {
+            attrs.push(r#"hardeningDisable = [ "fortify" ];"#.to_string());
         }
         if self.prebuilt_libs {
             attrs.push(format!(
@@ -180,6 +201,11 @@ impl Shell {
                 "nativeBuildInputs = [ {} ] ++ old.nativeBuildInputs or [ ];",
                 self.packages.join(" ")
             ));
+        }
+        if self.unoptimized_c {
+            attrs.push(
+                r#"hardeningDisable = [ "fortify" ] ++ old.hardeningDisable or [ ];"#.to_string(),
+            );
         }
         for (key, value) in &self.env {
             attrs.push(format!("{key} = {};", nix_string(value)));
@@ -553,6 +579,19 @@ mod tests {
             Shell::new(&["vhs"]).with_fonts().expr(),
             "mkShell { packages = [ vhs ]; \
              FONTCONFIG_FILE = makeFontsConf { fontDirectories = [ jetbrains-mono dejavu_fonts ]; }; }"
+        );
+        let mut shell = Shell::new(&["cmake"]).with_unoptimized_c();
+        assert_eq!(
+            shell.expr(),
+            "mkShell { packages = [ cmake ]; hardeningDisable = [ \"fortify\" ]; }"
+        );
+        // What the user's shell turns off stays off
+        shell.base = Some("import ./shell.nix { }".to_string());
+        assert_eq!(
+            shell.expr(),
+            "(import ./shell.nix { }).overrideAttrs (old: { \
+             nativeBuildInputs = [ cmake ] ++ old.nativeBuildInputs or [ ]; \
+             hardeningDisable = [ \"fortify\" ] ++ old.hardeningDisable or [ ]; })"
         );
         let mut shell = Shell::new(&["python313"])
             .with_env("RUSTUP_TOOLCHAIN", "1.85")

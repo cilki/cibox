@@ -35,7 +35,7 @@ impl Rule for CmakeTest {
 
     fn jobs(&self, _facts: &ProjectFacts) -> Vec<Job> {
         vec![Job::new(self.id(), self.name(), Stage::Test)
-            .with_shell(build_shell())
+            .with_shell(build_shell().with_unoptimized_c())
             .with_timeout(30)
             .with_steps(vec![
                 Step::checkout(),
@@ -156,7 +156,8 @@ mod tests {
         let jobs = CmakeTest.jobs(&ProjectFacts::default());
         assert_eq!(jobs[0].id, "cmake-test");
         assert_eq!(jobs[0].image.as_deref(), Some(CIBOX_IMAGE));
-        assert_eq!(jobs[0].shell, Some(Shell::new(&["cmake"])));
+        // The one job here that compiles a debug build
+        assert_eq!(jobs[0].shell, Some(Shell::new(&["cmake"]).with_unoptimized_c()));
         assert!(jobs[0].commands().iter().any(|c| c.starts_with("ctest")));
         assert_eq!(
             CmakeBuild.jobs(&ProjectFacts::default())[0].stage,
@@ -180,7 +181,7 @@ mod tests {
             (&CmakeFmt.jobs(&facts)[0], "clang-tools", "git ls-files"),
         ] {
             assert_eq!(job.image.as_deref(), Some(CIBOX_IMAGE), "{}", job.id);
-            assert_eq!(job.shell, Some(Shell::new(&[package])), "{}", job.id);
+            assert_eq!(job.shell.as_ref().unwrap().packages, [package], "{}", job.id);
             assert_eq!(job.steps[0], Step::checkout(), "{}", job.id);
             let commands = job.commands();
             assert!(commands[0].starts_with(first), "{}: {commands:?}", job.id);
