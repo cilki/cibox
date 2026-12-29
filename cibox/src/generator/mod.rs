@@ -481,7 +481,7 @@ mod tests {
         assert!(yaml.contains("docker-build"), "{yaml}");
         assert_eq!(yaml.matches("stages:").count(), 1, "{yaml}");
         // Strip the leading secrets comment and ensure valid YAML
-        serde_yaml::from_str::<crate::platforms::gitlab::models::GitLabCI>(yaml).unwrap();
+        serde_yaml::from_str::<serde_yaml::Value>(yaml).unwrap();
     }
 
     /// Nothing enabled and nothing on disk leaves update with no file to

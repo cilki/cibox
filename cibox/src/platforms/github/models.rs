@@ -1,7 +1,7 @@
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct GitHubWorkflow {
     pub name: String,
     /// Event name → the filters narrowing it. The shorthand forms GitHub
@@ -16,21 +16,21 @@ pub struct GitHubWorkflow {
     pub permissions: BTreeMap<String, String>,
     /// Which runs of this workflow supersede each other. Only `ci.yml` has
     /// one: a release run publishes, and must never be cancelled halfway.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub concurrency: Option<GitHubConcurrency>,
     pub jobs: BTreeMap<String, GitHubJob>,
 }
 
 /// A workflow-level `concurrency:` block. A run entering a group cancels the
 /// run already in it when `cancel-in-progress` is set.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct GitHubConcurrency {
     pub group: String,
     #[serde(rename = "cancel-in-progress")]
     pub cancel_in_progress: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct GitHubTriggerConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branches: Option<Vec<String>>,
@@ -38,7 +38,7 @@ pub struct GitHubTriggerConfig {
     pub tags: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct GitHubJob {
     /// Display name; set for matrix jobs so each leg shows its version
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -67,14 +67,14 @@ pub struct GitHubJob {
 
 /// A job container: the bare image shorthand, or the long form when the
 /// container needs options of its own
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum GitHubContainer {
     Image(String),
     Spec { image: String, options: String },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct GitHubStrategy {
     /// One failing toolchain must not cancel the other matrix legs
     #[serde(rename = "fail-fast")]
@@ -82,28 +82,28 @@ pub struct GitHubStrategy {
     pub matrix: GitHubMatrix,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct GitHubMatrix {
     pub include: Vec<GitHubMatrixInclude>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct GitHubMatrixInclude {
     pub version: String,
     pub shell: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct GitHubDefaults {
     pub run: GitHubRunDefaults,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct GitHubRunDefaults {
     pub shell: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct GitHubStep {
     /// What the step is called in the job log; every step cibox emits has one
     pub name: String,
@@ -114,7 +114,7 @@ pub struct GitHubStep {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub with: Option<BTreeMap<String, serde_yaml::Value>>,
     /// Variables for this step alone
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub env: Option<BTreeMap<String, String>>,
 }
 

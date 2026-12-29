@@ -405,8 +405,6 @@ mod tests {
         );
         // `workflow` is configuration: it must not read back as a job
         assert!(!config.jobs.contains_key("workflow"));
-        let back: GitLabCI = serde_yaml::from_str(&yaml).unwrap();
-        assert_eq!(back, config);
     }
 
     #[test]

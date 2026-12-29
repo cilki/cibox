@@ -1085,9 +1085,6 @@ mod tests {
             yaml.contains("container:\n  image: docker:dind\n  options: --privileged\n"),
             "{yaml}"
         );
-        // And reads back the same, as merging does
-        let job: GitHubJob = serde_yaml::from_str(&yaml).unwrap();
-        assert_eq!(job, gitea.jobs["docker-build"]);
     }
 
     /// A stand-in for the job container: a cgroup root and a log path of the

@@ -1,8 +1,8 @@
 use crate::ir::{Job, Step};
 use crate::platforms::circleci::models::{
-    CircleCICache, CircleCICacheSave, CircleCIConfig, CircleCIDocker, CircleCIFilterPattern,
-    CircleCIFilters, CircleCIJob, CircleCIParameter, CircleCIRun, CircleCIStep,
-    CircleCIStoreArtifacts, CircleCIWorkflow, CircleCIWorkflowJob, CircleCIWorkflowJobDetail,
+    CircleCIConfig, CircleCIDocker, CircleCIFilterPattern, CircleCIFilters, CircleCIJob,
+    CircleCIParameter, CircleCIStep, CircleCIWorkflow, CircleCIWorkflowJob,
+    CircleCIWorkflowJobDetail,
 };
 use std::collections::BTreeMap;
 
@@ -32,18 +32,12 @@ pub fn lower_circleci(jobs: &[Job]) -> CircleCIConfig {
         // CircleCI runs no job on tag pushes unless it has a tag filter, so
         // tags-only jobs need both the tag filter and a branch ignore
         let filters = job.tags_only.then(|| CircleCIFilters {
-            tags: Some(CircleCIFilterPattern {
-                only: Some("/^v.*/".to_string()),
-                ignore: None,
-            }),
-            branches: Some(CircleCIFilterPattern {
-                only: None,
-                ignore: Some("/.*/".to_string()),
-            }),
+            tags: CircleCIFilterPattern::Only("/^v.*/".to_string()),
+            branches: CircleCIFilterPattern::Ignore("/.*/".to_string()),
         });
 
-        let invocation = |name, params| CircleCIWorkflowJob::Detailed {
-            job: BTreeMap::from([(
+        let invocation = |name, params| {
+            CircleCIWorkflowJob::Detailed(BTreeMap::from([(
                 job.id.clone(),
                 CircleCIWorkflowJobDetail {
                     name,
@@ -51,7 +45,7 @@ pub fn lower_circleci(jobs: &[Job]) -> CircleCIConfig {
                     filters: filters.clone(),
                     params,
                 },
-            )]),
+            )]))
         };
         if let Some(entries) = &job.matrix {
             // One invocation per matrix leg: CircleCI's `matrix:` keyword
@@ -109,33 +103,29 @@ fn lower_job(job: &Job) -> CircleCIJob {
     // Before the first command that needs the job's tools, and after the
     // checkout: a shell may read files from the repository
     let mut shell_pending = job.uses_shell();
-    let run = |name: &str, command: &str| CircleCIStep::Command {
-        run: CircleCIRun {
-            name: name.to_string(),
-            command: command.to_string(),
-        },
+    let run = |name: &str, command: &str| CircleCIStep::Run {
+        name: name.to_string(),
+        command: command.to_string(),
     };
     let shell_setup = || run("Set up environment", SHELL_SETUP);
     for step in &job.steps {
         match step {
             // CircleCI clones full history by default
             Step::Checkout { submodules, .. } => {
-                steps.push(CircleCIStep::Simple("checkout".to_string()));
+                steps.push(CircleCIStep::Checkout);
                 if *submodules {
                     // `checkout` has no option for them
                     steps.push(run("Check out submodules", SUBMODULE_SETUP));
                 }
                 if job.needs_docker {
-                    steps.push(CircleCIStep::Simple("setup_remote_docker".to_string()));
+                    steps.push(CircleCIStep::SetupRemoteDocker);
                 }
                 if std::mem::take(&mut shell_pending) {
                     steps.push(shell_setup());
                 }
                 if let Some(cache) = &job.cache {
-                    steps.push(CircleCIStep::Cache {
-                        restore_cache: CircleCICache {
-                            keys: vec![cache_prefix(&cache.key)],
-                        },
+                    steps.push(CircleCIStep::RestoreCache {
+                        keys: vec![cache_prefix(&cache.key)],
                     });
                 }
             }
@@ -152,16 +142,12 @@ fn lower_job(job: &Job) -> CircleCIJob {
 
     if let Some(cache) = &job.cache {
         steps.push(CircleCIStep::SaveCache {
-            save_cache: CircleCICacheSave {
-                key: format!("{}{{{{ .BuildNum }}}}", cache_prefix(&cache.key)),
-                paths: cache.paths.clone(),
-            },
+            key: format!("{}{{{{ .BuildNum }}}}", cache_prefix(&cache.key)),
+            paths: cache.paths.clone(),
         });
     }
     for path in &job.artifacts {
-        steps.push(CircleCIStep::StoreArtifacts {
-            store_artifacts: CircleCIStoreArtifacts { path: path.clone() },
-        });
+        steps.push(CircleCIStep::StoreArtifacts { path: path.clone() });
     }
 
     let mut env: BTreeMap<String, String> = job.env.iter().cloned().collect();
@@ -207,10 +193,7 @@ mod tests {
             .with_steps(vec![Step::checkout(), Step::run("Build", "docker build .")])]);
         let job = &config.jobs["docker-build"];
         assert_eq!(job.docker[0].image, DEFAULT_IMAGE);
-        assert_eq!(
-            job.steps[1],
-            CircleCIStep::Simple("setup_remote_docker".to_string())
-        );
+        assert_eq!(job.steps[1], CircleCIStep::SetupRemoteDocker);
     }
 
     #[test]
@@ -223,12 +206,12 @@ mod tests {
         // own and the restore picks the newest by prefix
         assert!(matches!(
             &steps[1],
-            CircleCIStep::Cache { restore_cache } if restore_cache.keys == vec!["rust-cache-run"]
+            CircleCIStep::RestoreCache { keys } if *keys == vec!["rust-cache-run"]
         ));
         assert!(matches!(
             steps.last(),
-            Some(CircleCIStep::SaveCache { save_cache })
-                if save_cache.key == "rust-cache-run{{ .BuildNum }}"
+            Some(CircleCIStep::SaveCache { key, .. })
+                if key == "rust-cache-run{{ .BuildNum }}"
         ));
     }
 
@@ -261,15 +244,15 @@ mod tests {
         assert_eq!(params["shell"].param_type, "string");
         assert!(matches!(
             &job.steps[2],
-            CircleCIStep::Cache { restore_cache }
-                if restore_cache.keys == vec!["rust-cache-<< parameters.version >>-run"]
+            CircleCIStep::RestoreCache { keys }
+                if *keys == vec!["rust-cache-<< parameters.version >>-run"]
         ));
 
         let invocations: Vec<&CircleCIWorkflowJobDetail> = config.workflows["main"]
             .jobs
             .iter()
             .filter_map(|j| match j {
-                CircleCIWorkflowJob::Detailed { job } => job.get("rust-test"),
+                CircleCIWorkflowJob::Detailed(job) => job.get("rust-test"),
                 _ => None,
             })
             .collect();
@@ -280,19 +263,53 @@ mod tests {
             "mkShell { packages = [ rustup ]; RUSTUP_TOOLCHAIN = \"1.85\"; }"
         );
         assert_eq!(invocations[1].params["version"], "nightly");
+    }
 
-        // The YAML round-trips through the typed model despite flatten +
-        // the untagged workflow-job enum
-        let yaml = serde_yaml::to_string(&config).unwrap();
-        let reparsed: CircleCIConfig = serde_yaml::from_str(&yaml).unwrap();
-        assert_eq!(reparsed, config);
+    /// Every kind of step, and both ways to list a job in the workflow, in
+    /// the form CircleCI reads
+    #[test]
+    fn test_steps_and_workflow_jobs_as_yaml() {
+        let config = lower_circleci(&[
+            Job::new("build", "Build", Stage::Build)
+                .with_docker()
+                .with_steps(vec![Step::checkout(), Step::run("Build", "make")])
+                .with_cache("cache", vec!["target/".to_string()])
+                .with_artifacts(vec!["bin/".to_string()]),
+            Job::new("push", "Push", Stage::Deploy).with_needs(vec!["build".to_string()]),
+        ]);
+        assert_eq!(
+            serde_yaml::to_string(&config.jobs["build"]).unwrap(),
+            "\
+docker:
+- image: cimg/base:stable
+steps:
+- checkout
+- setup_remote_docker
+- restore_cache:
+    keys:
+    - cache-run
+- run:
+    name: Build
+    command: make
+- save_cache:
+    key: cache-run{{ .BuildNum }}
+    paths:
+    - target/
+- store_artifacts:
+    path: bin/
+"
+        );
+        assert_eq!(
+            serde_yaml::to_string(&config.workflows["main"]).unwrap(),
+            "jobs:\n- build\n- push:\n    requires:\n    - build\n"
+        );
     }
 
     fn run_names(job: &CircleCIJob) -> Vec<&str> {
         job.steps
             .iter()
             .filter_map(|step| match step {
-                CircleCIStep::Command { run } => Some(run.name.as_str()),
+                CircleCIStep::Run { name, .. } => Some(name.as_str()),
                 _ => None,
             })
             .collect()
@@ -309,7 +326,7 @@ mod tests {
             .with_shell(Shell::new(&["cmake"]))
             .with_steps(vec![checkout, Step::run("Test", "ctest")])]);
         let job = &config.jobs["cmake-test"];
-        assert_eq!(job.steps[0], CircleCIStep::Simple("checkout".to_string()));
+        assert_eq!(job.steps[0], CircleCIStep::Checkout);
         assert_eq!(
             run_names(job),
             ["Check out submodules", "Set up environment", "Test"]
@@ -339,10 +356,10 @@ mod tests {
 
         let job = &config.jobs["rust-test"];
         assert_eq!(job.docker[0].image, crate::ir::CIBOX_IMAGE);
-        assert_eq!(job.steps[0], CircleCIStep::Simple("checkout".to_string()));
+        assert_eq!(job.steps[0], CircleCIStep::Checkout);
         assert!(matches!(
             &job.steps[1],
-            CircleCIStep::Command { run } if run.command == "cibox-env"
+            CircleCIStep::Run { command, .. } if command == "cibox-env"
         ));
         assert_eq!(
             run_names(job),
@@ -385,22 +402,12 @@ mod tests {
             .jobs
             .iter()
             .find_map(|j| match j {
-                CircleCIWorkflowJob::Detailed { job } => job.get("rust-release"),
+                CircleCIWorkflowJob::Detailed(job) => job.get("rust-release"),
                 _ => None,
             })
             .expect("release job should be detailed");
         let filters = detailed.filters.as_ref().unwrap();
-        assert_eq!(
-            filters.tags.as_ref().unwrap().only.as_deref(),
-            Some("/^v.*/")
-        );
-        assert_eq!(
-            filters.branches.as_ref().unwrap().ignore.as_deref(),
-            Some("/.*/")
-        );
-
-        // The YAML round-trips
-        let yaml = serde_yaml::to_string(&config).unwrap();
-        assert!(yaml.contains("filters"), "{yaml}");
+        let yaml = serde_yaml::to_string(filters).unwrap();
+        assert_eq!(yaml, "tags:\n  only: /^v.*/\nbranches:\n  ignore: /.*/\n");
     }
 }
