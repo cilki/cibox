@@ -1,4 +1,4 @@
-use super::{nearest_package, with_versions, Rule};
+use super::{nearest_package, rust, with_versions, Rule};
 use crate::detection::{Installer, ProjectFacts};
 use crate::ir::{Job, Shell, Stage, Step};
 use pep440_rs::{release_specifiers_to_ranges, VersionSpecifier, VersionSpecifiers};
@@ -44,9 +44,34 @@ fn installer(facts: &ProjectFacts) -> Option<Installer> {
     facts.python.as_ref()?.installer
 }
 
-/// [`shell`] with what else the project is installed with
+/// Whether installing or building the project compiles Rust
+pub(crate) fn has_rust_extension(facts: &ProjectFacts) -> bool {
+    facts.python.as_ref().is_some_and(|py| py.has_rust_extension)
+}
+
+/// [`shell`] for a job that builds the project's distribution
+fn build_shell(facts: &ProjectFacts, package: &str) -> Shell {
+    let python = shell(package);
+    if !has_rust_extension(facts) {
+        return python;
+    }
+    let rust = rust::shell(rust::DEFAULT_TOOLCHAIN);
+    Shell {
+        packages: [python.packages, rust.packages].concat(),
+        hook: python.hook,
+        prebuilt_libs: python.prebuilt_libs,
+        ..rust
+    }
+}
+
+/// The step that readies the Rust toolchain of a [`build_shell`], if it has one
+fn install_rust(facts: &ProjectFacts) -> Option<Step> {
+    has_rust_extension(facts).then(|| rust::install_toolchain(&[]))
+}
+
+/// [`build_shell`] with what else the project is installed with
 pub(crate) fn install_shell(facts: &ProjectFacts, package: &str) -> Shell {
-    let mut shell = shell(package);
+    let mut shell = build_shell(facts, package);
     if installer(facts) == Some(Installer::Uv) {
         shell.packages.push("uv".to_string());
     }
@@ -248,11 +273,17 @@ fn application_install_command(extra: Option<&str>) -> String {
 /// dependency group named like one of the detector's `TEST_SETS` (`test`,
 /// `tests`, `testing`, `dev`) — come along: pytest plugins live there, and a suite written against
 /// pytest-asyncio or a fixture plugin fails outright without them.
+///
+/// A project with a Rust extension is installed in place (`-e`). maturin's
+/// usual layout has the Python package at the root of the checkout, and when
+/// `tests/` is a package too, pytest puts the root first on `sys.path`: the
+/// tests would import the package without its compiled module, which `pip
+/// install .` leaves in site-packages alone.
 fn install_steps(facts: &ProjectFacts) -> Vec<Step> {
     let Some(py) = &facts.python else {
         return Vec::new();
     };
-    let mut steps = Vec::new();
+    let mut steps = Vec::from_iter(install_rust(facts));
     if py.has_requirements_txt {
         steps.push(Step::run(
             "Install requirements",
@@ -296,14 +327,17 @@ fn install_steps(facts: &ProjectFacts) -> Vec<Step> {
                 "Install project dependencies",
                 application_install_command(py.test_extra.as_deref()),
             ),
-            Installer::Pip => (
-                "Install project",
-                match &py.test_extra {
-                    // Quoted: the brackets are a glob pattern to the shell
-                    Some(extra) => format!("pip install '.[{extra}]'"),
-                    None => "pip install .".to_string(),
-                },
-            ),
+            Installer::Pip => {
+                let editable = if py.has_rust_extension { "-e " } else { "" };
+                (
+                    "Install project",
+                    match &py.test_extra {
+                        // Quoted: the brackets are a glob pattern to the shell
+                        Some(extra) => format!("pip install {editable}'.[{extra}]'"),
+                        None => format!("pip install {editable}."),
+                    },
+                )
+            }
         };
         steps.push(Step::run(name, command));
     }
@@ -480,18 +514,20 @@ impl Rule for PythonRelease {
     }
 
     fn jobs(&self, facts: &ProjectFacts) -> Vec<Job> {
+        let mut steps = vec![Step::checkout()];
+        steps.extend(install_rust(facts));
+        steps.extend([
+            Step::run("Install build tools", "pip install build twine"),
+            Step::run("Build distribution", "python -m build"),
+            Step::run("Upload to PyPI", "twine upload dist/*"),
+        ]);
         vec![Job::new(self.id(), self.name(), Stage::Deploy)
-            .with_shell(shell(package(facts)))
+            .with_shell(build_shell(facts, package(facts)))
             .with_timeout(15)
             .tags_only()
             .with_env("TWINE_USERNAME", "__token__")
             .with_secrets(vec!["TWINE_PASSWORD".to_string()])
-            .with_steps(vec![
-                Step::checkout(),
-                Step::run("Install build tools", "pip install build twine"),
-                Step::run("Build distribution", "python -m build"),
-                Step::run("Upload to PyPI", "twine upload dist/*"),
-            ])]
+            .with_steps(steps)]
     }
 }
 
@@ -560,6 +596,27 @@ mod tests {
             ("requirements.txt", "requests\n"),
         ]);
         assert_eq!(install_commands(&facts), [REQUIREMENTS, PROJECT]);
+    }
+
+    /// setuptools-rust fails without a Rust compiler
+    #[test]
+    fn test_rust_extension_is_built_with_the_jobs_toolchain() {
+        let package = "[build-system]\nrequires = [\"maturin>=1,<2\"]\nbuild-backend = \"maturin\"\n\
+                       [project]\nname = \"p\"\n";
+        let with_extra = format!("{package}[project.optional-dependencies]\ntest = [\"six\"]\n");
+        let rust = rust::install_toolchain(&[]);
+        for (pyproject, install) in
+            [(package, "pip install -e ."), (&with_extra, "pip install -e '.[test]'")]
+        {
+            let facts = facts_with(&[("pyproject.toml", pyproject)]);
+            for job in [PythonTest::default().jobs(&facts), PythonRelease.jobs(&facts)].concat() {
+                assert_eq!(job.steps[1], rust, "{}", job.id);
+                let shell = job.shell.unwrap();
+                assert_eq!(shell.packages, ["python312", "rustup", "pkg-config"], "{}", job.id);
+                assert_eq!(shell.env, rust::shell("stable").env, "{}", job.id);
+            }
+            assert_eq!(install_commands(&facts)[1], install);
+        }
     }
 
     /// `pip install .` builds an application (`[project]`, no

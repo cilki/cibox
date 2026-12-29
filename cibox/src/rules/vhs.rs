@@ -1,4 +1,4 @@
-use super::{python, GoBuild, Rule, RustBuild, ZigBuild};
+use super::{python, rust, GoBuild, Rule, RustBuild, ZigBuild};
 use crate::detection::{Installer, ProjectFacts};
 use crate::ir::{Job, Shell, Stage, Step};
 
@@ -130,6 +130,11 @@ impl Rule for Vhs {
         }
         if let Some(py) = facts.python.as_ref().filter(|py| py.installable) {
             let python = python::install_shell(facts, python::package(facts));
+            // rust-build has brought the same toolchain already
+            if python::has_rust_extension(facts) && !RustBuild.detect(facts) {
+                shell.env.extend(python.env);
+                steps.push(rust::install_toolchain(&[]));
+            }
             shell.packages.extend(python.packages);
             shell.hook = python.hook;
             shell.prebuilt_libs = python.prebuilt_libs;
@@ -231,6 +236,22 @@ mod tests {
         assert!(shell
             .env
             .contains(&("VIRTUAL_ENV_DISABLE_PROMPT".to_string(), "1".to_string())));
+    }
+
+    /// The toolchain comes from the job of rust-build when there is one. Two
+    /// variables of one name would fail the evaluation of the shell.
+    #[test]
+    fn test_python_package_with_a_rust_extension_gets_rust_once() {
+        let maturin = PYPROJECT.1.replace("hatchling", "maturin");
+        let files = [("demo.tape", TAPE), ("pyproject.toml", maturin.as_str()), CARGO];
+        for files in [&files[..2], &files] {
+            let job = &Vhs.jobs(&facts(files))[0];
+            let installs = job.commands().iter().filter(|c| c.contains("rustup default")).count();
+            assert_eq!(installs, 1, "{files:?}");
+            let env = &job.shell.as_ref().unwrap().env;
+            let toolchains = env.iter().filter(|(k, _)| k == "CIBOX_RUST_TOOLCHAIN").count();
+            assert_eq!(toolchains, 1, "{files:?}");
+        }
     }
 
     #[test]

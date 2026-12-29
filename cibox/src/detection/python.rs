@@ -99,6 +99,9 @@ pub struct PythonFacts {
     /// Building the project takes its version from the git tags, see
     /// [`version_from_git`]
     pub version_from_git: bool,
+    /// Building the project compiles a Rust extension module, with maturin or
+    /// setuptools-rust
+    pub has_rust_extension: bool,
 }
 
 /// Directories visited looking for a test file before giving up and
@@ -267,11 +270,10 @@ const GIT_VERSIONERS: [&str; 9] = [
     "versioningit",
 ];
 
-/// Whether building the project at `path` takes its version from the git
-/// tags: with one of [`GIT_VERSIONERS`], with PDM's own `scm` source, or with
-/// a call in a `setup.py` that may predate pyproject.toml.
-fn version_from_git(path: &Path, pyproject: Option<&toml::Table>) -> bool {
-    let requires = pyproject
+/// Whether pyproject.toml's `[build-system]` requires one of `packages`, named
+/// as PyPI normalizes them
+fn build_requires(pyproject: Option<&toml::Table>, packages: &[&str]) -> bool {
+    pyproject
         .and_then(|table| table.get("build-system")?.get("requires")?.as_array())
         .is_some_and(|requires| {
             requires.iter().filter_map(|r| r.as_str()).any(|requirement| {
@@ -283,13 +285,19 @@ fn version_from_git(path: &Path, pyproject: Option<&toml::Table>) -> bool {
                     .unwrap_or_default()
                     .to_ascii_lowercase()
                     .replace(['_', '.'], "-");
-                GIT_VERSIONERS.contains(&name.as_str())
+                packages.contains(&name.as_str())
             })
-        });
+        })
+}
+
+/// Whether building the project at `path` takes its version from the git
+/// tags: with one of [`GIT_VERSIONERS`], with PDM's own `scm` source, or with
+/// a call in a `setup.py` that may predate pyproject.toml.
+fn version_from_git(path: &Path, pyproject: Option<&toml::Table>) -> bool {
     let pdm_scm = pyproject
         .and_then(|table| tool(table, "pdm")?.get("version")?.get("source")?.as_str())
         == Some("scm");
-    requires
+    build_requires(pyproject, &GIT_VERSIONERS)
         || pdm_scm
         || fs::read_to_string(path.join("setup.py")).is_ok_and(|setup| {
             ["use_scm_version", "pbr=True", "versioneer.get_version"]
@@ -436,6 +444,7 @@ pub(super) fn gather(path: &Path) -> Option<PythonFacts> {
         test_requirements: test_requirements_file(path),
         has_tests,
         version_from_git,
+        has_rust_extension: build_requires(pyproject.as_ref(), &["maturin", "setuptools-rust"]),
     })
 }
 
@@ -860,6 +869,19 @@ mod tests {
         assert!(!from_git("pyproject.toml", "[build-system]\nrequires = [\"pbr-extras\"]\n"));
         assert!(!from_git("pyproject.toml", "[tool.pdm.version]\nsource = \"file\"\n"));
         assert!(!from_git("setup.py", "setup(version=\"1.0\")\n"));
+    }
+
+    #[test]
+    fn test_rust_extension_is_found_in_the_build_requirements() {
+        for (requirement, expected) in [
+            ("maturin>=1.0,<2.0", true),
+            ("setuptools_rust >= 1.7", true),
+            ("setuptools", false),
+        ] {
+            let facts =
+                pyproject_facts(&format!("[build-system]\nrequires = [\"wheel\", \"{requirement}\"]\n"));
+            assert_eq!(facts.has_rust_extension, expected, "{requirement}");
+        }
     }
 
     /// pytest exits 5 when it collects nothing, so a project without tests

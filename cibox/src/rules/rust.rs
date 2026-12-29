@@ -26,13 +26,23 @@ pub(crate) fn shell(toolchain: &str) -> Shell {
     Shell::new(&["rustup", "pkg-config"]).with_env(TOOLCHAIN_VAR, toolchain)
 }
 
+/// [`shell`] for a job that compiles the project. pyo3's build script fails
+/// without a Python interpreter to ask about its version and libraries.
+fn build_shell(facts: &ProjectFacts, toolchain: &str) -> Shell {
+    let mut shell = shell(toolchain);
+    if facts.rust.as_ref().is_some_and(|r| r.uses_pyo3) {
+        shell.packages.push(super::python::package(facts).to_string());
+    }
+    shell
+}
+
 /// Download the toolchain the job's shell names and make it rustup's
 /// default, with the `components` the job uses beyond rustc and cargo.
 ///
 /// A default, so that a project pinning its toolchain in rust-toolchain.toml
 /// still gets that one: rustup installs it when cargo first runs, and the
 /// components are added to whichever toolchain is in effect.
-fn install_toolchain(components: &[&str]) -> Step {
+pub(crate) fn install_toolchain(components: &[&str]) -> Step {
     let components: String = components
         .iter()
         .map(|component| format!(" && rustup component add {component}"))
@@ -141,7 +151,7 @@ impl Rule for RustTest {
         };
         let job = with_cargo_cache(
             Job::new(self.id(), self.name(), Stage::Test)
-                .with_shell(shell(DEFAULT_TOOLCHAIN))
+                .with_shell(build_shell(facts, DEFAULT_TOOLCHAIN))
                 .with_timeout(30),
             "rust-cache",
             &["target/", CARGO_HOME_CACHE],
@@ -154,7 +164,7 @@ impl Rule for RustTest {
                 format!("{} --all-features", cargo_all_members(facts, "test")),
             ),
         ]);
-        vec![with_versions(job, &self.versions, shell)]
+        vec![with_versions(job, &self.versions, |v| build_shell(facts, v))]
     }
 }
 
@@ -214,7 +224,7 @@ impl Rule for RustClippy {
     fn jobs(&self, facts: &ProjectFacts) -> Vec<Job> {
         vec![with_cargo_cache(
             Job::new(self.id(), self.name(), Stage::Lint)
-                .with_shell(shell(DEFAULT_TOOLCHAIN))
+                .with_shell(build_shell(facts, DEFAULT_TOOLCHAIN))
                 .with_timeout(15),
             "rust-cache",
             &["target/", CARGO_HOME_CACHE],
@@ -301,7 +311,7 @@ impl Rule for RustDoc {
             Job::new(self.id(), self.name(), Stage::Lint)
                 // docsrs cfg (e.g. doc_cfg annotations) needs a nightly
                 // toolchain
-                .with_shell(shell("nightly"))
+                .with_shell(build_shell(facts, "nightly"))
                 .with_timeout(15)
                 .with_env("RUSTDOCFLAGS", "--cfg docsrs"),
             // Nightly artifacts don't mix with the shared stable rust-cache
@@ -384,7 +394,7 @@ impl Rule for RustMsrv {
         };
         vec![with_cargo_cache(
             Job::new(self.id(), self.name(), Stage::Lint)
-                .with_shell(shell(DEFAULT_TOOLCHAIN))
+                .with_shell(build_shell(facts, DEFAULT_TOOLCHAIN))
                 .with_timeout(15),
             "rust-msrv-cache",
             &["target/", CARGO_HOME_CACHE],
@@ -418,9 +428,9 @@ impl Rule for RustFeatureCombos {
             .is_some_and(|r| r.has_features && r.is_library)
     }
 
-    fn jobs(&self, _facts: &ProjectFacts) -> Vec<Job> {
+    fn jobs(&self, facts: &ProjectFacts) -> Vec<Job> {
         // cargo-hack comes built from nixpkgs
-        let mut shell = shell(DEFAULT_TOOLCHAIN);
+        let mut shell = build_shell(facts, DEFAULT_TOOLCHAIN);
         shell.packages.push("cargo-hack".to_string());
         vec![with_cargo_cache(
             Job::new(self.id(), self.name(), Stage::Lint)
@@ -462,10 +472,10 @@ impl Rule for RustMinimalVersions {
             .is_some_and(|r| r.publishable && r.is_library)
     }
 
-    fn jobs(&self, _facts: &ProjectFacts) -> Vec<Job> {
+    fn jobs(&self, facts: &ProjectFacts) -> Vec<Job> {
         vec![with_cargo_cache(
             Job::new(self.id(), self.name(), Stage::Test)
-                .with_shell(shell(DEFAULT_TOOLCHAIN))
+                .with_shell(build_shell(facts, DEFAULT_TOOLCHAIN))
                 .with_timeout(30),
             "rust-minimal-cache",
             &["target/", CARGO_HOME_CACHE],
@@ -524,10 +534,10 @@ impl Rule for RustBuild {
         })
     }
 
-    fn jobs(&self, _facts: &ProjectFacts) -> Vec<Job> {
+    fn jobs(&self, facts: &ProjectFacts) -> Vec<Job> {
         vec![with_cargo_cache(
             Job::new(self.id(), self.name(), Stage::Build)
-                .with_shell(shell(DEFAULT_TOOLCHAIN))
+                .with_shell(build_shell(facts, DEFAULT_TOOLCHAIN))
                 .with_timeout(30),
             // Release artifacts don't mix with the debug-profile rust-cache
             "rust-build-cache",
@@ -580,9 +590,9 @@ impl Rule for RustRelease {
             .is_some_and(|r| r.publishes_to_crates_io)
     }
 
-    fn jobs(&self, _facts: &ProjectFacts) -> Vec<Job> {
+    fn jobs(&self, facts: &ProjectFacts) -> Vec<Job> {
         vec![Job::new(self.id(), self.name(), Stage::Deploy)
-            .with_shell(shell(DEFAULT_TOOLCHAIN))
+            .with_shell(build_shell(facts, DEFAULT_TOOLCHAIN))
             .with_timeout(15)
             .tags_only()
             .with_secrets(vec!["CARGO_REGISTRY_TOKEN".to_string()])
@@ -1074,6 +1084,45 @@ mod tests {
         );
         assert!(jobs[0].cache.is_some());
         assert!(!jobs[0].tags_only);
+    }
+
+    /// pyo3's build script fails with "no Python 3.x interpreter found"
+    #[test]
+    fn test_jobs_that_compile_pyo3_have_a_python() {
+        const PYO3: &str = "[package]\nname = \"a\"\nversion = \"0.1.0\"\nrust-version = \"1.85\"\n\
+                            [dependencies]\npyo3 = \"0.30\"\n";
+        let mut facts = facts(PYO3);
+        let versions = RustTest { versions: vec!["stable".to_string(), "1.85".to_string()] };
+        let compile: [&dyn Rule; 9] = [
+            &RustTest::default(),
+            &versions,
+            &RustClippy,
+            &RustDoc,
+            &RustMsrv,
+            &RustFeatureCombos,
+            &RustMinimalVersions,
+            &RustBuild,
+            &RustRelease,
+        ];
+        let assert_python = |facts: &ProjectFacts, python: &str| {
+            for rule in compile {
+                for shell in rule.jobs(facts)[0].clone().shells_mut() {
+                    assert!(shell.packages.iter().any(|p| p == python), "{}: {shell:?}", rule.id());
+                }
+            }
+        };
+        assert_python(&facts, "python312");
+        // The interpreter the Python jobs use
+        facts.python = Some(crate::detection::PythonFacts {
+            requires_python: Some(">=3.14".to_string()),
+            ..Default::default()
+        });
+        assert_python(&facts, "python314");
+
+        for rule in [&RustFmt as &dyn Rule, &RustAudit] {
+            let shell = rule.jobs(&facts).remove(0).shell.unwrap();
+            assert!(!shell.packages.iter().any(|p| p.starts_with("python")), "{}", rule.id());
+        }
     }
 
     /// At a root that is a package too, cargo leaves the other members out:

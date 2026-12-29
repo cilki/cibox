@@ -35,6 +35,8 @@ pub struct RustFacts {
     /// The channel the project's rust-toolchain.toml pins, verbatim, see
     /// [`pinned_channel`]
     pub pinned_channel: Option<String>,
+    /// The project builds against Python, see [`uses_pyo3`]
+    pub uses_pyo3: bool,
 }
 
 /// The toolchain channel ("1.88", "nightly-2026-01-01") pinned by the
@@ -125,6 +127,22 @@ fn workspace_has_binaries(root: &Path, workspace: &cargo_toml::Workspace) -> boo
     })
 }
 
+/// Whether building the project at `path` compiles pyo3, whose build script
+/// runs a Python interpreter to learn what to link against. Cargo.lock lists it
+/// for every member and through any dependency; a project that commits none has
+/// to name it in the root manifest.
+fn uses_pyo3(path: &Path, manifest: &Manifest) -> bool {
+    let locked = fs::read_to_string(path.join("Cargo.lock"))
+        .is_ok_and(|lock| lock.lines().any(|line| line == "name = \"pyo3-build-config\""));
+    let shared = manifest.workspace.as_ref().map(|w| &w.dependencies);
+    locked
+        || [&manifest.dependencies, &manifest.build_dependencies, &manifest.dev_dependencies]
+            .into_iter()
+            .chain(shared)
+            .flat_map(|dependencies| dependencies.keys())
+            .any(|name| matches!(name.as_str(), "pyo3" | "pyo3-ffi" | "pyo3-build-config"))
+}
+
 pub(super) fn gather(path: &Path) -> Option<RustFacts> {
     let contents = fs::read_to_string(path.join("Cargo.toml")).ok()?;
     let mut manifest = Manifest::from_str(&contents).ok()?;
@@ -205,6 +223,7 @@ pub(super) fn gather(path: &Path) -> Option<RustFacts> {
         is_library: manifest.lib.is_some() || path.join("src/lib.rs").is_file(),
         has_binaries,
         pinned_channel: pinned_channel(path),
+        uses_pyo3: uses_pyo3(path, &manifest),
     })
 }
 
@@ -224,6 +243,28 @@ mod tests {
     fn test_no_cargo_toml() {
         let dir = tempdir().unwrap();
         assert!(gather(dir.path()).is_none());
+    }
+
+    #[test]
+    fn test_pyo3_is_found_in_the_manifest_or_the_lockfile() {
+        let package = "[package]\nname = \"a\"\nversion = \"0.1.0\"\n";
+        let uses_pyo3 = |tables: &str| facts_for(&format!("{package}{tables}")).unwrap().uses_pyo3;
+        assert!(uses_pyo3("[dependencies]\npyo3 = { version = \"0.30\", optional = true }\n"));
+        assert!(uses_pyo3("[dependencies]\npyo3-ffi = \"0.30\"\n"));
+        assert!(uses_pyo3("[build-dependencies]\npyo3-build-config = \"0.30\"\n"));
+        assert!(uses_pyo3("[workspace.dependencies]\npyo3 = \"0.30\"\n"));
+        assert!(!uses_pyo3("[dependencies]\nserde = \"1\"\n"));
+
+        // A dependency of a member, or of another dependency
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("Cargo.toml"), "[workspace]\nmembers = [\"py\"]\n").unwrap();
+        let lock = |name: &str| {
+            let lock = format!("version = 4\n\n[[package]]\nname = \"{name}\"\nversion = \"0.30.1\"\n");
+            fs::write(dir.path().join("Cargo.lock"), lock).unwrap();
+            gather(dir.path()).unwrap().uses_pyo3
+        };
+        assert!(lock("pyo3-build-config"));
+        assert!(!lock("serde"));
     }
 
     #[test]

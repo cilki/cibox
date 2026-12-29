@@ -346,6 +346,13 @@ What the shells hold:
   entries off `PYTHONPATH`: nixpkgs lists the Python packages of the project's
   own shell there, and pip would take them for installed. The ruff jobs get
   `ruff` alone.
+- Rust and Python meet in extension modules. Every Rust job that compiles
+  the project gets the Python jobs' interpreter when Cargo.lock or the root
+  manifest names pyo3, whose build script looks for one. A package built with
+  maturin or setuptools-rust gets `rustup` and the "Install Rust" step in
+  `python-test`, `python-release` and `vhs`. `python-test` installs it with
+  `pip install -e`, because pytest may import the package from the checkout,
+  where a plain install leaves no compiled module.
 - A project whose `[tool.uv]` has a `workspace`, `sources` or an `index` also
   gets `uv`, and `python-test` and `vhs` install it with `uv sync`, every
   member of the workspace included. pip doesn't read those settings and would
