@@ -168,6 +168,17 @@ public repositories. A private submodule has to be opened to them:
 - CircleCI: the project's checkout key has to be a user key, since a deploy key
   opens one repository.
 
+### Versions from git tags
+
+A Python project can take its version from the git tags when it is built, with
+setuptools-scm, hatch-vcs, versioningit, pbr, versioneer or PDM's `scm` source
+among others. GitHub, Gitea and GitLab make a shallow clone by default, which
+lacks them, and the project then calls itself something like `0.1.dev1`. pip
+replaces it with the release on PyPI if a test requirement needs a newer one,
+and the job tests that release. So `python-test` clones the full history of such
+a project. It is detected from `[build-system] requires`, `[tool.pdm.version]`
+or `setup.py`.
+
 ### VHS recordings
 
 `vhs` records the project's [VHS](https://github.com/charmbracelet/vhs) tapes

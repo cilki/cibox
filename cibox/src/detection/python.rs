@@ -96,6 +96,9 @@ pub struct PythonFacts {
     /// file pytest collects by default. Without either, `pytest` collects
     /// nothing and exits 5, failing the job on a project that has no tests.
     pub has_tests: bool,
+    /// Building the project takes its version from the git tags, see
+    /// [`version_from_git`]
+    pub version_from_git: bool,
 }
 
 /// Directories visited looking for a test file before giving up and
@@ -250,6 +253,51 @@ fn tool<'a>(pyproject: &'a toml::Table, name: &str) -> Option<&'a toml::Value> {
     pyproject.get("tool")?.get(name)
 }
 
+/// Build requirements that take a project's version from its git tags, as PyPI
+/// normalizes their names
+const GIT_VERSIONERS: [&str; 9] = [
+    "flit-scm",
+    "hatch-vcs",
+    "pbr",
+    "poetry-dynamic-versioning",
+    "setuptools-git-versioning",
+    "setuptools-scm",
+    "uv-dynamic-versioning",
+    "versioneer",
+    "versioningit",
+];
+
+/// Whether building the project at `path` takes its version from the git
+/// tags: with one of [`GIT_VERSIONERS`], with PDM's own `scm` source, or with
+/// a call in a `setup.py` that may predate pyproject.toml.
+fn version_from_git(path: &Path, pyproject: Option<&toml::Table>) -> bool {
+    let requires = pyproject
+        .and_then(|table| table.get("build-system")?.get("requires")?.as_array())
+        .is_some_and(|requires| {
+            requires.iter().filter_map(|r| r.as_str()).any(|requirement| {
+                // The name ends where the extras, version or marker begin
+                let name = requirement
+                    .trim_start()
+                    .split(|c: char| !c.is_ascii_alphanumeric() && !"-_.".contains(c))
+                    .next()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+                    .replace(['_', '.'], "-");
+                GIT_VERSIONERS.contains(&name.as_str())
+            })
+        });
+    let pdm_scm = pyproject
+        .and_then(|table| tool(table, "pdm")?.get("version")?.get("source")?.as_str())
+        == Some("scm");
+    requires
+        || pdm_scm
+        || fs::read_to_string(path.join("setup.py")).is_ok_and(|setup| {
+            ["use_scm_version", "pbr=True", "versioneer.get_version"]
+                .iter()
+                .any(|call| setup.contains(call))
+        })
+}
+
 pub(super) fn gather(path: &Path) -> Option<PythonFacts> {
     let has_pyproject = path.join("pyproject.toml").is_file();
     let has_setup_py = path.join("setup.py").is_file();
@@ -350,6 +398,7 @@ pub(super) fn gather(path: &Path) -> Option<PythonFacts> {
             .then(|| "dev".to_string())
     });
     let has_tests = has_tests(path, pyproject.as_ref());
+    let version_from_git = version_from_git(path, pyproject.as_ref());
     let buildable =
         has_setup_py || unparsed_pyproject || declares("project") || declares("build-system");
     let application = declares("project") && !package && !has_setup_py;
@@ -386,6 +435,7 @@ pub(super) fn gather(path: &Path) -> Option<PythonFacts> {
         poetry_test_group,
         test_requirements: test_requirements_file(path),
         has_tests,
+        version_from_git,
     })
 }
 
@@ -789,6 +839,27 @@ mod tests {
         // No project for uv to install, or one that is Poetry's
         assert!(!uv(SOURCES));
         assert!(!uv(&format!("{PROJECT}{SOURCES}[tool.poetry]\n")));
+    }
+
+    #[test]
+    fn test_version_from_git_is_found_in_the_build_definition() {
+        let from_git = |file: &str, contents: &str| {
+            let dir = tempdir().unwrap();
+            fs::write(dir.path().join(file), contents).unwrap();
+            gather(dir.path()).unwrap().version_from_git
+        };
+        for requirement in ["hatch-vcs", "setuptools_scm[toml]>=6.2", "Setuptools-SCM >= 8", "pbr"] {
+            let pyproject = format!("[build-system]\nrequires = [\"wheel\", \"{requirement}\"]\n");
+            assert!(from_git("pyproject.toml", &pyproject), "{requirement}");
+        }
+        assert!(from_git("pyproject.toml", "[tool.pdm.version]\nsource = \"scm\"\n"));
+        assert!(from_git("setup.py", "setup(use_scm_version=True)\n"));
+
+        // A version in a file, and a requirement that only starts like one
+        assert!(!from_git("pyproject.toml", HATCHLING));
+        assert!(!from_git("pyproject.toml", "[build-system]\nrequires = [\"pbr-extras\"]\n"));
+        assert!(!from_git("pyproject.toml", "[tool.pdm.version]\nsource = \"file\"\n"));
+        assert!(!from_git("setup.py", "setup(version=\"1.0\")\n"));
     }
 
     /// pytest exits 5 when it collects nothing, so a project without tests

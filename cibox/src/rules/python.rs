@@ -319,6 +319,20 @@ fn install_steps(facts: &ProjectFacts) -> Vec<Step> {
     steps
 }
 
+/// The checkout of the test job. A project that takes its version from the git
+/// tags needs them, and the commits since the last one. In the shallow clone
+/// most platforms make by default it calls itself something like `0.1.dev1`.
+/// When a test requirement depends on the project in turn (virtualenv on
+/// filelock), that version is too old for it, so pip replaces the project with
+/// the release on PyPI and the job tests that.
+fn test_checkout(facts: &ProjectFacts) -> Step {
+    if facts.python.as_ref().is_some_and(|py| py.version_from_git) {
+        Step::checkout_full_history()
+    } else {
+        Step::checkout()
+    }
+}
+
 /// How the test job starts pytest.
 ///
 /// `pytest` puts only the directory of a test file on `sys.path`, so in a
@@ -364,7 +378,7 @@ impl Rule for PythonTest {
     }
 
     fn jobs(&self, facts: &ProjectFacts) -> Vec<Job> {
-        let mut steps = vec![Step::checkout()];
+        let mut steps = vec![test_checkout(facts)];
         steps.extend(install_steps(facts));
         steps.push(Step::run("Install pytest", "pip install pytest"));
         steps.push(Step::run("Run tests", pytest_command(facts)));
@@ -605,6 +619,20 @@ mod tests {
                 Some(&Step::run("Run tests", expected)),
                 "{file}: {contents}"
             );
+        }
+    }
+
+    /// Without the tags, pip takes a project versioned by them for an old
+    /// release of itself
+    #[test]
+    fn test_test_job_fetches_the_tags_a_version_comes_from() {
+        let scm = PACKAGE.replace("[\"hatchling\"]", "[\"hatchling\", \"hatch-vcs\"]");
+        for (pyproject, checkout) in [
+            (scm.as_str(), Step::checkout_full_history()),
+            (PACKAGE, Step::checkout()),
+        ] {
+            let facts = facts_with(&[("pyproject.toml", pyproject)]);
+            assert_eq!(PythonTest::default().jobs(&facts)[0].steps[0], checkout, "{pyproject}");
         }
     }
 
