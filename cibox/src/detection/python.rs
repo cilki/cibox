@@ -1,4 +1,5 @@
 use configparser::ini::Ini;
+use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -120,15 +121,12 @@ const MAX_TEST_SEARCH_DIRS: usize = 2000;
 /// Configuring pytest counts by itself: a project that does may also have
 /// changed `python_files` or `testpaths`, and either one moves what gets
 /// collected out from under the default patterns.
-fn has_tests(path: &Path, pyproject: Option<&toml::Table>) -> bool {
-    let tool_pytest = pyproject
-        .and_then(|t| t.get("tool")?.get("pytest"))
-        .is_some();
+fn has_tests(path: &Path, pyproject: &Value) -> bool {
     let ini_section = |file: &str, section: &str| {
         fs::read_to_string(path.join(file))
             .is_ok_and(|ini| ini.lines().any(|line| line.trim() == section))
     };
-    tool_pytest
+    pyproject.pointer("/tool/pytest").is_some()
         || path.join("pytest.ini").is_file()
         || path.join(".pytest.ini").is_file()
         || ini_section("setup.cfg", "[tool:pytest]")
@@ -189,17 +187,11 @@ fn has_test_file(path: &Path) -> bool {
 const TEST_SETS: [&str; 4] = ["test", "tests", "testing", "dev"];
 
 /// The first of [`TEST_SETS`] that is `declared`
-fn first_test_set(declared: impl Fn(&str) -> bool) -> Option<String> {
+fn test_set(declared: impl Fn(&str) -> bool) -> Option<String> {
     TEST_SETS
         .iter()
         .find(|name| declared(name))
         .map(|name| name.to_string())
-}
-
-/// The first of [`TEST_SETS`] that `table` has a key for
-fn test_set(table: Option<&toml::Value>) -> Option<String> {
-    let table = table?.as_table()?;
-    first_test_set(|name| table.contains_key(name))
 }
 
 /// The sections of the setup.cfg in `path`, empty if there is none to read
@@ -257,11 +249,6 @@ fn pinned_minor(path: &Path) -> Option<u64> {
     }
 }
 
-/// pyproject.toml's `[tool.<name>]` table
-fn tool<'a>(pyproject: &'a toml::Table, name: &str) -> Option<&'a toml::Value> {
-    pyproject.get("tool")?.get(name)
-}
-
 /// Build requirements that take a project's version from its git tags, as PyPI
 /// normalizes their names
 const GIT_VERSIONERS: [&str; 9] = [
@@ -278,31 +265,32 @@ const GIT_VERSIONERS: [&str; 9] = [
 
 /// Whether pyproject.toml's `[build-system]` requires one of `packages`, named
 /// as PyPI normalizes them
-fn build_requires(pyproject: Option<&toml::Table>, packages: &[&str]) -> bool {
+fn build_requires(pyproject: &Value, packages: &[&str]) -> bool {
     pyproject
-        .and_then(|table| table.get("build-system")?.get("requires")?.as_array())
-        .is_some_and(|requires| {
-            requires.iter().filter_map(|r| r.as_str()).any(|requirement| {
-                // The name ends where the extras, version or marker begin
-                let name = requirement
-                    .trim_start()
-                    .split(|c: char| !c.is_ascii_alphanumeric() && !"-_.".contains(c))
-                    .next()
-                    .unwrap_or_default()
-                    .to_ascii_lowercase()
-                    .replace(['_', '.'], "-");
-                packages.contains(&name.as_str())
-            })
+        .pointer("/build-system/requires")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .any(|requirement| {
+            // The name ends where the extras, version or marker begin
+            let name = requirement
+                .trim_start()
+                .split(|c: char| !c.is_ascii_alphanumeric() && !"-_.".contains(c))
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .replace(['_', '.'], "-");
+            packages.contains(&name.as_str())
         })
 }
 
 /// Whether building the project at `path` takes its version from the git
 /// tags: with one of [`GIT_VERSIONERS`], with PDM's own `scm` source, or with
 /// a call in a `setup.py` that may predate pyproject.toml.
-fn version_from_git(path: &Path, pyproject: Option<&toml::Table>) -> bool {
-    let pdm_scm = pyproject
-        .and_then(|table| tool(table, "pdm")?.get("version")?.get("source")?.as_str())
-        == Some("scm");
+fn version_from_git(path: &Path, pyproject: &Value) -> bool {
+    let pdm_scm =
+        pyproject.pointer("/tool/pdm/version/source").and_then(Value::as_str) == Some("scm");
     build_requires(pyproject, &GIT_VERSIONERS)
         || pdm_scm
         || fs::read_to_string(path.join("setup.py")).is_ok_and(|setup| {
@@ -329,12 +317,9 @@ const C_BUILDERS: [&str; 7] = [
 /// Whether building the project at `path` compiles an extension module: it
 /// requires a tool for that, declares the module to setuptools, or configures
 /// cibuildwheel, which refuses a project without one.
-fn has_extension(path: &Path, pyproject: Option<&toml::Table>) -> bool {
-    let configured = pyproject.is_some_and(|table| {
-        tool(table, "cibuildwheel").is_some()
-            || tool(table, "setuptools").is_some_and(|s| s.get("ext-modules").is_some())
-    });
-    configured
+fn has_extension(path: &Path, pyproject: &Value) -> bool {
+    pyproject.pointer("/tool/cibuildwheel").is_some()
+        || pyproject.pointer("/tool/setuptools/ext-modules").is_some()
         || build_requires(pyproject, &RUST_BUILDERS)
         || build_requires(pyproject, &C_BUILDERS)
         || fs::read_to_string(path.join("setup.py")).is_ok_and(|setup| {
@@ -345,11 +330,11 @@ fn has_extension(path: &Path, pyproject: Option<&toml::Table>) -> bool {
 }
 
 /// See [`PythonFacts::cibuildwheel_options`]
-fn cibuildwheel_options(pyproject: Option<&toml::Table>) -> Vec<String> {
-    let table = pyproject.and_then(|table| tool(table, "cibuildwheel")?.as_table());
+fn cibuildwheel_options(pyproject: &Value) -> Vec<String> {
+    let table = pyproject.pointer("/tool/cibuildwheel").and_then(Value::as_object);
     let mut options = Vec::new();
     for (key, value) in table.into_iter().flatten() {
-        match value.as_table() {
+        match value.as_object() {
             Some(platform) if matches!(key.as_str(), "linux" | "macos" | "windows") => {
                 options.extend(platform.keys().map(|option| format!("{key}.{option}")));
             }
@@ -368,112 +353,81 @@ pub(super) fn gather(path: &Path) -> Option<PythonFacts> {
         return None;
     }
 
-    let pyproject = has_pyproject
-        .then(|| fs::read_to_string(path.join("pyproject.toml")).ok())
-        .flatten()
-        .and_then(|contents| contents.parse::<toml::Table>().ok());
-
-    let declares = |key: &str| pyproject.as_ref().is_some_and(|t| t.contains_key(key));
+    let pyproject: Option<Value> = fs::read_to_string(path.join("pyproject.toml"))
+        .ok()
+        .and_then(|contents| toml::from_str(&contents).ok());
     // An unreadable or malformed pyproject.toml is treated as a build
     // definition we couldn't parse rather than as tool config: pip will make
     // its own attempt at it, and `pip install .` is the better guess for a
     // file that exists at all.
     let unparsed_pyproject = has_pyproject && pyproject.is_none();
+    // Null without a readable file, and nothing is found in that
+    let pyproject = pyproject.unwrap_or_default();
+    let has = |key: &str| pyproject.pointer(key).is_some();
+    let flag = |key: &str| pyproject.pointer(key).and_then(Value::as_bool);
+    let text = |key: &str| pyproject.pointer(key).and_then(Value::as_str);
+    let test_set_in = |table: &str| test_set(|name| has(&format!("{table}/{name}")));
 
-    let poetry = pyproject.as_ref().and_then(|table| tool(table, "poetry"));
     // `[project]` alone describes an application as often as a library:
     // `uv init` writes one with no `[build-system]`, and uv (like PDM)
     // takes that as "not a package" — nothing is built or installed, only
     // its dependencies. Libraries declare a backend, as every packaging
     // tool's library template does; `tool.uv.package = true` is uv's way
     // to package one without, and `false` its way to opt one out.
-    let package = pyproject.as_ref().is_some_and(|table| {
-        let uv_package = tool(table, "uv").and_then(|uv| uv.get("package")?.as_bool());
-        let pdm_distribution =
-            tool(table, "pdm").and_then(|pdm| pdm.get("distribution")?.as_bool());
-        uv_package
-            .or(pdm_distribution)
-            .unwrap_or_else(|| table.contains_key("build-system"))
-    });
-    let named = |section: Option<&toml::Value>| section.is_some_and(|s| s.get("name").is_some());
+    let package = flag("/tool/uv/package")
+        .or(flag("/tool/pdm/distribution"))
+        .unwrap_or(has("/build-system"));
     // `package-mode = false` is Poetry's switch for a project that only
     // uses it to manage dependencies: there is no package to build or upload
-    let package_mode = poetry
-        .and_then(|poetry| poetry.get("package-mode")?.as_bool())
-        .unwrap_or(true);
-    let publishable = pyproject.as_ref().is_some_and(|table| {
-        // Poetry before 2.0 keeps the metadata in `[tool.poetry]` rather
-        // than `[project]`. poetry-core reads it from there, so `python -m
-        // build` builds the distribution all the same — but only with
-        // poetry-core as the backend: pip's setuptools fallback ignores it.
-        let poetry_core = table
-            .get("build-system")
-            .and_then(|b| b.get("build-backend")?.as_str())
-            .is_some_and(|backend| backend.starts_with("poetry.core"));
-        // PyPI rejects any upload carrying this classifier: it is how a
-        // project guards against being published by accident
-        let private = table
-            .get("project")
-            .and_then(|project| project.get("classifiers")?.as_array())
-            .is_some_and(|classifiers| {
-                classifiers.iter().any(|c| {
-                    c.as_str()
-                        .is_some_and(|c| c.trim_start().starts_with("Private ::"))
-                })
-            });
-        package_mode
-            && !private
-            && ((package && named(table.get("project"))) || (poetry_core && named(poetry)))
-    });
+    let package_mode = flag("/tool/poetry/package-mode").unwrap_or(true);
+    // Poetry before 2.0 keeps the metadata in `[tool.poetry]` rather than
+    // `[project]`. poetry-core reads it from there, so `python -m build`
+    // builds the distribution all the same — but only with poetry-core as
+    // the backend: pip's setuptools fallback ignores it.
+    let poetry_core =
+        text("/build-system/build-backend").is_some_and(|b| b.starts_with("poetry.core"));
+    // PyPI rejects any upload carrying this classifier: it is how a project
+    // guards against being published by accident
+    let private = pyproject
+        .pointer("/project/classifiers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .any(|classifier| classifier.trim_start().starts_with("Private ::"));
+    let publishable = package_mode
+        && !private
+        && (package && has("/project/name") || poetry_core && has("/tool/poetry/name"));
 
     // setuptools takes the metadata from setup.cfg when there is no
     // `[project]` table, and Poetry never does
-    let setup_cfg = if declares("project") || poetry.is_some() {
+    let setup_cfg = if has("/project") || has("/tool/poetry") {
         HashMap::new()
     } else {
         setup_cfg(path)
     };
 
-    let requires_python = pyproject
-        .as_ref()
-        .and_then(|table| table.get("project")?.get("requires-python")?.as_str())
+    let requires_python = text("/project/requires-python")
         .map(str::to_string)
         .or_else(|| setup_cfg.get("options")?.get("python_requires")?.clone());
 
-    let test_extra = test_set(
-        pyproject
-            .as_ref()
-            .and_then(|table| table.get("project")?.get("optional-dependencies")),
-    )
-    .or_else(|| {
+    let test_extra = test_set_in("/project/optional-dependencies").or_else(|| {
         let extras = setup_cfg.get("options.extras_require")?;
-        first_test_set(|name| extras.contains_key(name))
+        test_set(|name| extras.contains_key(name))
     });
-    let test_group = test_set(pyproject.as_ref().and_then(|table| table.get("dependency-groups")));
-    let poetry_python = poetry
-        .and_then(|poetry| poetry.get("dependencies")?.get("python")?.as_str())
-        .map(str::to_string);
-    let poetry_test_group = test_set(poetry.and_then(|poetry| poetry.get("group"))).or_else(|| {
-        poetry
-            .is_some_and(|poetry| poetry.get("dev-dependencies").is_some())
-            .then(|| "dev".to_string())
-    });
-    let has_tests = has_tests(path, pyproject.as_ref());
-    let version_from_git = version_from_git(path, pyproject.as_ref());
-    let buildable =
-        has_setup_py || unparsed_pyproject || declares("project") || declares("build-system");
-    let application = declares("project") && !package && !has_setup_py;
+    let poetry_test_group = test_set_in("/tool/poetry/group")
+        .or_else(|| has("/tool/poetry/dev-dependencies").then(|| "dev".to_string()));
+    let buildable = has_setup_py || unparsed_pyproject || has("/project") || has("/build-system");
+    let application = has("/project") && !package && !has_setup_py;
     let installable = buildable && package_mode && !application;
     // uv needs a `[project]` to sync, or a workspace of them
-    let uv_sources = poetry.is_none()
-        && pyproject
-            .as_ref()
-            .and_then(|table| tool(table, "uv"))
-            .is_some_and(|uv| {
-                let has = |key: &str| uv.get(key).is_some();
-                has("workspace") || declares("project") && (has("sources") || has("index"))
-            });
-    let installer = if !package_mode || poetry_test_group.is_some() || named(poetry) && !buildable {
+    let uv_sources = !has("/tool/poetry")
+        && (has("/tool/uv/workspace")
+            || has("/project") && (has("/tool/uv/sources") || has("/tool/uv/index")));
+    let installer = if !package_mode
+        || poetry_test_group.is_some()
+        || has("/tool/poetry/name") && !buildable
+    {
         Some(Installer::Poetry)
     } else if uv_sources {
         Some(Installer::Uv)
@@ -489,17 +443,17 @@ pub(super) fn gather(path: &Path) -> Option<PythonFacts> {
         installer,
         publishable,
         requires_python,
-        poetry_python,
+        poetry_python: text("/tool/poetry/dependencies/python").map(str::to_string),
         pinned_minor: pinned_minor(path),
         test_extra,
-        test_group,
+        test_group: test_set_in("/dependency-groups"),
         poetry_test_group,
         test_requirements: test_requirements_file(path),
-        has_tests,
-        version_from_git,
-        has_rust_extension: build_requires(pyproject.as_ref(), &RUST_BUILDERS),
-        has_extension: has_extension(path, pyproject.as_ref()),
-        cibuildwheel_options: cibuildwheel_options(pyproject.as_ref()),
+        has_tests: has_tests(path, &pyproject),
+        version_from_git: version_from_git(path, &pyproject),
+        has_rust_extension: build_requires(&pyproject, &RUST_BUILDERS),
+        has_extension: has_extension(path, &pyproject),
+        cibuildwheel_options: cibuildwheel_options(&pyproject),
     })
 }
 

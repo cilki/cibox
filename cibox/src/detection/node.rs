@@ -1,3 +1,4 @@
+use serde_json::Value;
 use std::fs;
 use std::path::Path;
 
@@ -56,16 +57,11 @@ pub struct NodeFacts {
 
 pub(super) fn gather(path: &Path) -> Option<NodeFacts> {
     let contents = fs::read_to_string(path.join("package.json")).ok()?;
-    let manifest: serde_json::Value = serde_json::from_str(&contents).ok()?;
+    let manifest: Value = serde_json::from_str(&contents).ok()?;
 
-    let script = |name: &str| {
-        manifest
-            .get("scripts")
-            .and_then(|s| s.get(name))
-            .and_then(|v| v.as_str())
-    };
+    let text = |key: &str| manifest.pointer(key).and_then(Value::as_str);
     // `npm init` seeds a test script that just errors out; treat it as absent
-    let has_test_script = script("test").is_some_and(|s| !s.contains("no test specified"));
+    let has_test_script = text("/scripts/test").is_some_and(|s| !s.contains("no test specified"));
 
     let (package_manager, has_lockfile) = package_manager(path);
     let is_yarn = package_manager == NodePackageManager::Yarn;
@@ -75,16 +71,12 @@ pub(super) fn gather(path: &Path) -> Option<NodeFacts> {
         yarn_berry: is_yarn && is_yarn_berry(path, &manifest),
         has_lockfile,
         has_test_script,
-        has_lint_script: script("lint").is_some(),
+        has_lint_script: text("/scripts/lint").is_some(),
         has_tsconfig: path.join("tsconfig.json").is_file(),
         has_prettier_config: has_prettier_config(path, &manifest),
         has_typescript_dep: has_dependency(&manifest, "typescript"),
         has_prettier_dep: has_dependency(&manifest, "prettier"),
-        engines_node: manifest
-            .get("engines")
-            .and_then(|e| e.get("node"))
-            .and_then(|v| v.as_str())
-            .map(str::to_string),
+        engines_node: text("/engines/node").map(str::to_string),
         pinned_major: pinned_major(path),
         pnpm_major: (package_manager == NodePackageManager::Pnpm)
             .then(|| pnpm_major(path, &manifest))
@@ -117,7 +109,7 @@ fn pinned_major(path: &Path) -> Option<u64> {
 /// the package isn't declared, `npx`/`bunx` would fall back to downloading
 /// whatever the registry has under that name — so the rules that run a tool
 /// rather than a package.json script gate on this.
-fn has_dependency(manifest: &serde_json::Value, name: &str) -> bool {
+fn has_dependency(manifest: &Value, name: &str) -> bool {
     [
         "dependencies",
         "devDependencies",
@@ -125,12 +117,7 @@ fn has_dependency(manifest: &serde_json::Value, name: &str) -> bool {
         "peerDependencies",
     ]
     .iter()
-    .any(|section| {
-        manifest
-            .get(section)
-            .and_then(|deps| deps.get(name))
-            .is_some()
-    })
+    .any(|section| manifest.pointer(&format!("/{section}/{name}")).is_some())
 }
 
 /// The package manager to drive, and whether a lockfile was found.
@@ -176,7 +163,7 @@ fn package_manager(path: &Path) -> (NodePackageManager, bool) {
 ///
 /// A project with none of them is Classic, which is also the safe guess: its
 /// commands are what cibox emitted before this was detected at all.
-fn is_yarn_berry(path: &Path, manifest: &serde_json::Value) -> bool {
+fn is_yarn_berry(path: &Path, manifest: &Value) -> bool {
     if let Some(spec) = manifest.get("packageManager").and_then(|v| v.as_str()) {
         if let Some(version) = spec.strip_prefix("yarn@") {
             // "4.6.0", but also "4.6.0+sha224.abc" and ">=2.0.0"
@@ -207,12 +194,9 @@ fn is_yarn_berry(path: &Path, manifest: &serde_json::Value) -> bool {
 /// older, and pnpm 10 the 6.x ones of pnpm 8, so there a frozen install fails.
 /// Format 9.0 is what every pnpm since 9 writes: it doesn't tell them apart,
 /// and the newest reads it.
-fn pnpm_major(path: &Path, manifest: &serde_json::Value) -> Option<u32> {
+fn pnpm_major(path: &Path, manifest: &Value) -> Option<u32> {
     let names_a_version = manifest.get("packageManager").is_some()
-        || manifest
-            .get("devEngines")
-            .and_then(|engines| engines.get("packageManager"))
-            .is_some();
+        || manifest.pointer("/devEngines/packageManager").is_some();
     if names_a_version {
         return None;
     }
@@ -235,7 +219,7 @@ fn pnpm_major(path: &Path, manifest: &serde_json::Value) -> Option<u32> {
 /// The TypeScript names (`.ts`, `.mts`, `.cts`) have been accepted since
 /// Prettier 3.5, and the Node the jobs run on strips types natively, so they
 /// load in CI as they do locally.
-fn has_prettier_config(path: &Path, manifest: &serde_json::Value) -> bool {
+fn has_prettier_config(path: &Path, manifest: &Value) -> bool {
     if manifest.get("prettier").is_some() {
         return true;
     }
