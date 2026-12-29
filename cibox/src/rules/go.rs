@@ -266,10 +266,7 @@ mod tests {
         // GOBIN is what makes the binaries collectible as artifacts. Not
         // `go build -o bin/`, which fails a library: "no main packages to
         // build"
-        assert!(build.steps.iter().any(|s| matches!(
-            s,
-            Step::Run { command, .. } if command == "GOBIN=\"$PWD/bin\" go install -v ./..."
-        )));
+        assert!(build.commands().contains(&"GOBIN=\"$PWD/bin\" go install -v ./..."));
         assert_eq!(build.artifacts, vec!["bin/"]);
     }
 
@@ -288,12 +285,7 @@ mod tests {
         for (rule, expected) in rules {
             assert!(rule.detect(&facts), "{}", rule.id());
             let jobs = rule.jobs(&facts);
-            assert!(
-                matches!(jobs[0].steps.last(), Some(Step::Run { command, .. }) if command == expected),
-                "{}: {:?}",
-                rule.id(),
-                jobs[0].steps.last()
-            );
+            assert_eq!(jobs[0].commands().last(), Some(&expected), "{}", rule.id());
         }
     }
 
@@ -315,14 +307,7 @@ mod tests {
             });
             assert_eq!(cache.paths, vec![".go-cache/".to_string()], "{}", rule.id());
 
-            let commands: Vec<&str> = jobs[0]
-                .steps
-                .iter()
-                .filter_map(|s| match s {
-                    Step::Run { command, .. } => Some(command.as_str()),
-                    _ => None,
-                })
-                .collect();
+            let commands = jobs[0].commands();
             assert!(
                 commands[0].starts_with("go env -w ")
                     && commands[0].contains("GOMODCACHE=\"$PWD/.go-cache/mod\"")
@@ -364,24 +349,18 @@ mod tests {
             (&GoAudit.jobs(&facts)[0], ["go", "gosec"]),
         ] {
             assert_eq!(job.shell, Some(Shell::new(&packages)), "{}", job.id);
-            let installs: Vec<&str> = job
-                .steps
-                .iter()
-                .filter_map(|s| match s {
-                    Step::Run { command, .. } if command.contains("go install") => {
-                        Some(command.as_str())
-                    }
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(installs, Vec::<&str>::new(), "{}", job.id);
+            let commands = job.commands();
+            assert!(
+                !commands.iter().any(|c| c.contains("go install")),
+                "{}: {commands:?}",
+                job.id
+            );
             // The tool is the first thing the job runs once the caches are
             // redirected
             assert!(
-                matches!(&job.steps[2], Step::Run { command, .. } if command.starts_with(packages[1])),
-                "{}: {:?}",
-                job.id,
-                job.steps[2]
+                commands[1].starts_with(packages[1]),
+                "{}: {commands:?}",
+                job.id
             );
         }
     }
@@ -392,17 +371,10 @@ mod tests {
         // default), so `gosec ./...` alone scans the module cache too: every
         // dependency of the project, downloaded there to type-check the code
         let jobs = GoAudit.jobs(&ProjectFacts::default());
-        let scans: Vec<&str> = jobs[0]
-            .steps
-            .iter()
-            .filter_map(|s| match s {
-                Step::Run { command, .. } if command.starts_with("gosec ") => {
-                    Some(command.as_str())
-                }
-                _ => None,
-            })
-            .collect();
-        assert_eq!(scans, vec![r"gosec -exclude-dir='\.go-cache' ./..."]);
+        assert_eq!(
+            jobs[0].command("Run gosec"),
+            r"gosec -exclude-dir='\.go-cache' ./..."
+        );
     }
 
     #[test]
@@ -412,10 +384,7 @@ mod tests {
             ..ProjectFacts::default()
         };
         let expected = r"gosec -exclude-dir='\.go-cache' -exclude-dir='^lib(/|$)' -exclude-dir='^third_party/greet\.go(/|$)' ./...";
-        assert!(matches!(
-            GoAudit.jobs(&facts)[0].steps.last(),
-            Some(Step::Run { command, .. }) if command == expected
-        ));
+        assert_eq!(GoAudit.jobs(&facts)[0].command("Run gosec"), expected);
     }
 
     #[test]

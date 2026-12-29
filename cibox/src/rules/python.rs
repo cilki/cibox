@@ -776,15 +776,7 @@ mod tests {
         assert!(install_commands(&ProjectFacts::default()).is_empty());
 
         let jobs = PythonTest::default().jobs(&ProjectFacts::default());
-        let commands: Vec<&str> = jobs[0]
-            .steps
-            .iter()
-            .filter_map(|step| match step {
-                Step::Run { command, .. } => Some(command.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(commands, ["pip install pytest", "python -m pytest"]);
+        assert_eq!(jobs[0].commands(), ["pip install pytest", "python -m pytest"]);
     }
 
     fn package_for(requires_python: &str) -> &'static str {
@@ -915,16 +907,6 @@ mod tests {
         }
     }
 
-    fn run_commands(job: &Job) -> Vec<&str> {
-        job.steps
-            .iter()
-            .filter_map(|step| match step {
-                Step::Run { command, .. } => Some(command.as_str()),
-                _ => None,
-            })
-            .collect()
-    }
-
     /// The interpreter of a dev shell sits in the read-only nix store, so a
     /// bare `pip install` has nowhere to put a package. Every job that runs
     /// pip needs the hook that creates a virtualenv once and activates it in
@@ -936,7 +918,7 @@ mod tests {
         for rule in pip_rules {
             let job = &rule.jobs(&facts)[0];
             assert!(
-                run_commands(job).iter().any(|c| c.contains("pip install")),
+                job.commands().iter().any(|c| c.contains("pip install")),
                 "{}",
                 job.id
             );
@@ -1031,8 +1013,8 @@ mod tests {
             assert_eq!(job.shell, Some(Shell::new(&["ruff"])), "{}", job.id);
             assert_eq!(job.steps[0], Step::checkout(), "{}", job.id);
         }
-        assert_eq!(run_commands(lint), ["ruff check ."]);
-        assert_eq!(run_commands(fmt), ["ruff format --check ."]);
+        assert_eq!(lint.commands(), ["ruff check ."]);
+        assert_eq!(fmt.commands(), ["ruff format --check ."]);
     }
 
     #[test]

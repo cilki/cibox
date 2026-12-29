@@ -753,9 +753,7 @@ mod tests {
         assert!(!job.tags_only);
         assert_eq!(job.matrix, None, "artifacts are incompatible with a matrix");
         assert_eq!(job.artifacts, vec!["artifacts/"]);
-        assert!(job.steps.iter().any(
-            |s| matches!(s, Step::Run { command, .. } if command == "cargo build --release")
-        ));
+        assert!(job.commands().contains(&"cargo build --release"));
     }
 
     /// Only the top-level executables of this build: not the intermediates,
@@ -772,7 +770,7 @@ mod tests {
             fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
         };
         let job = RustBuild.jobs(&ProjectFacts::default()).remove(0);
-        let commands = run_commands(&job);
+        let commands = job.commands();
         let [_, clear, "cargo build --release", collect] = commands[..] else {
             panic!("{commands:?}");
         };
@@ -824,19 +822,7 @@ mod tests {
         // The detected version is baked into the commands
         let jobs = RustMsrv.jobs(&with_msrv);
         assert_eq!(jobs[0].id, "rust-msrv");
-        assert!(jobs[0].steps.iter().any(
-            |s| matches!(s, Step::Run { command, .. } if command == "cargo +1.74.0 check")
-        ));
-    }
-
-    fn run_commands(job: &Job) -> Vec<&str> {
-        job.steps
-            .iter()
-            .filter_map(|s| match s {
-                Step::Run { command, .. } => Some(command.as_str()),
-                _ => None,
-            })
-            .collect()
+        assert!(jobs[0].commands().contains(&"cargo +1.74.0 check"));
     }
 
     /// The MSRV's own cargo picks dependency releases that need a newer
@@ -851,7 +837,7 @@ mod tests {
         let jobs = RustMsrv.jobs(&with_msrv);
         assert_eq!(jobs[0].shell, Some(shell("stable")));
         assert_eq!(
-            run_commands(&jobs[0]),
+            jobs[0].commands(),
             [
                 "rustup set profile minimal && rustup default \"$CIBOX_RUST_TOOLCHAIN\"",
                 "CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo generate-lockfile",
@@ -864,7 +850,7 @@ mod tests {
     #[test]
     fn test_msrv_force_enabled_derives_version_in_shell() {
         let jobs = RustMsrv.jobs(&ProjectFacts::default());
-        let commands = run_commands(&jobs[0]);
+        let commands = jobs[0].commands();
         // The job's own toolchain, then one command for the whole check
         assert_eq!(commands.len(), 2, "{commands:?}");
         assert_eq!(jobs[0].steps[1], install_toolchain(&[]));
@@ -888,7 +874,7 @@ mod tests {
         // Force-enabled anyway, it falls back to reading the version in
         // shell, where it stays inside quotes
         let job = RustMsrv.jobs(&hostile).remove(0);
-        let commands = run_commands(&job);
+        let commands = job.commands();
         for command in &commands {
             assert!(!command.contains("curl"), "{command}");
         }
@@ -920,10 +906,7 @@ mod tests {
 
         let jobs = RustFeatureCombos.jobs(&with_features);
         assert_eq!(jobs[0].id, "rust-feature-combos");
-        assert!(jobs[0].steps.iter().any(
-            |s| matches!(s, Step::Run { command, .. }
-                if command == "cargo hack --feature-powerset check")
-        ));
+        assert!(jobs[0].commands().contains(&"cargo hack --feature-powerset check"));
     }
 
     #[test]
@@ -942,10 +925,7 @@ mod tests {
         let jobs = RustMinimalVersions.jobs(&ProjectFacts::default());
         assert_eq!(jobs[0].id, "rust-minimal-versions");
         assert_eq!(jobs[0].stage, Stage::Test);
-        assert!(jobs[0].steps.iter().any(
-            |s| matches!(s, Step::Run { command, .. }
-                if command == "cargo +nightly update -Zminimal-versions")
-        ));
+        assert!(jobs[0].commands().contains(&"cargo +nightly update -Zminimal-versions"));
     }
 
     #[test]
@@ -984,9 +964,7 @@ mod tests {
         assert!(jobs[0].tags_only);
         assert_eq!(jobs[0].stage, Stage::Deploy);
         assert_eq!(jobs[0].secrets, vec!["CARGO_REGISTRY_TOKEN"]);
-        assert!(jobs[0].steps.iter().any(
-            |s| matches!(s, Step::Run { command, .. } if command == "cargo publish")
-        ));
+        assert!(jobs[0].commands().contains(&"cargo publish"));
     }
 
     /// Every rust rule, with facts rich enough that each one emits its job
@@ -1110,7 +1088,7 @@ mod tests {
                 RustDoc.jobs(&facts),
             ]
             .iter()
-            .map(|jobs| run_commands(&jobs[0]).last().unwrap().to_string())
+            .map(|jobs| jobs[0].commands().last().unwrap().to_string())
             .collect()
         };
         let plain = [
@@ -1175,7 +1153,7 @@ mod tests {
                 "{}",
                 job.id
             );
-            let commands = run_commands(&job);
+            let commands = job.commands();
             assert!(
                 !commands[0].contains("cargo") && commands[1..].iter().any(|c| c.contains("cargo")),
                 "{}: {commands:?}",
@@ -1259,7 +1237,7 @@ mod tests {
                 job.id
             );
             assert_eq!(
-                run_commands(&job),
+                job.commands(),
                 [
                     "rustup set profile minimal && rustup default \"$CIBOX_RUST_TOOLCHAIN\"",
                     command

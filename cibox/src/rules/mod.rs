@@ -828,28 +828,20 @@ mod tests {
         let mut config = CiboxConfig::default();
         config.docker_build.images =
             Some(DockerImages::LastStage("fossable/cibox".to_string()));
-        let resolved = resolve(&facts, &config);
-        let build = resolved
+        assert!(commands(&facts, &config, "docker-build")
             .iter()
-            .find(|r| r.rule.id() == "docker-build")
-            .unwrap();
-        assert!(build.jobs[0].steps.iter().any(|s| matches!(
-            s,
-            crate::ir::Step::Run { command, .. } if command.contains("-t fossable/cibox")
-        )));
+            .any(|c| c.contains("-t fossable/cibox")));
     }
 
-    /// The commands of every job the docker rules emit for `facts` + `config`
-    fn docker_commands(facts: &ProjectFacts, config: &CiboxConfig) -> Vec<String> {
+    /// The commands of every job that the rules whose id starts with `rules`
+    /// emit for `facts` + `config`
+    fn commands(facts: &ProjectFacts, config: &CiboxConfig, rules: &str) -> Vec<String> {
         resolve(facts, config)
-            .into_iter()
-            .filter(|r| r.rule.id().starts_with("docker-"))
-            .flat_map(|r| r.jobs)
-            .flat_map(|job| job.steps)
-            .filter_map(|step| match step {
-                crate::ir::Step::Run { command, .. } => Some(command),
-                _ => None,
-            })
+            .iter()
+            .filter(|r| r.rule.id().starts_with(rules))
+            .flat_map(|r| &r.jobs)
+            .flat_map(Job::commands)
+            .map(str::to_string)
             .collect()
     }
 
@@ -874,7 +866,7 @@ mod tests {
             } else {
                 config.docker_build.images = images;
             }
-            let commands = docker_commands(&facts, &config);
+            let commands = commands(&facts, &config, "docker-");
             for expected in [
                 "docker build --target server -t a/server .",
                 "docker build --target worker -t a/worker .",
@@ -915,7 +907,7 @@ mod tests {
         assert_eq!(image, "owner/repo-curl-evil.sh-sh");
 
         let raw = facts.repo_slug.clone().unwrap();
-        let commands = docker_commands(&facts, &config);
+        let commands = commands(&facts, &config, "docker-");
         for command in &commands {
             assert!(!command.contains(&raw), "{command:?}");
         }
@@ -939,7 +931,7 @@ mod tests {
 
         let config = CiboxConfig::default();
         assert_eq!(default_docker_image(&facts), "my-app");
-        assert!(docker_commands(&facts, &config)
+        assert!(commands(&facts, &config, "docker-")
             .iter()
             .any(|c| c == "docker build -t my-app ."));
     }
@@ -950,21 +942,7 @@ mod tests {
         fs::write(dir.path().join("Dockerfile"), "FROM alpine\n").unwrap();
         let facts = crate::detection::gather_facts(dir.path());
 
-        let release_commands = |config: &CiboxConfig| -> Vec<String> {
-            let release = resolve(&facts, config)
-                .into_iter()
-                .find(|r| r.rule.id() == "docker-release")
-                .unwrap();
-            release
-                .jobs
-                .into_iter()
-                .flat_map(|job| job.steps)
-                .filter_map(|step| match step {
-                    crate::ir::Step::Run { command, .. } => Some(command),
-                    _ => None,
-                })
-                .collect()
-        };
+        let release_commands = |config: &CiboxConfig| commands(&facts, config, "docker-release");
 
         // Omitted: amd64 and arm64
         let mut config = CiboxConfig::default();
@@ -994,15 +972,9 @@ mod tests {
 
         let mut config = CiboxConfig::default();
         config.docker_release.sync_readme = Some(true);
-        let resolved = resolve(&facts, &config);
-        let release = resolved
+        assert!(commands(&facts, &config, "docker-release")
             .iter()
-            .find(|r| r.rule.id() == "docker-release")
-            .unwrap();
-        assert!(release.jobs[0].steps.iter().any(|s| matches!(
-            s,
-            crate::ir::Step::Run { command, .. } if command.contains("docker-pushrm")
-        )));
+            .any(|c| c.contains("docker-pushrm")));
     }
 
     #[test]
@@ -1040,7 +1012,7 @@ mod tests {
 
         let config = CiboxConfig::default();
         assert_eq!(default_docker_image(&facts), "acme/api");
-        assert!(docker_commands(&facts, &config)
+        assert!(commands(&facts, &config, "docker-")
             .iter()
             .any(|c| c == "docker build -t acme/api ."));
         assert_eq!(aur_packages(&facts, &config), vec!["api"]);
@@ -1082,17 +1054,10 @@ mod tests {
 
         let config = CiboxConfig::default();
         assert_eq!(aur_packages(&facts, &config), vec!["repo-curl-evil.sh-sh"]);
-        let resolved = resolve(&facts, &config);
-        let aur = resolved
-            .iter()
-            .find(|r| r.rule.id() == "aur-release")
-            .unwrap();
-        for job in &aur.jobs {
-            for step in &job.steps {
-                if let crate::ir::Step::Run { command, .. } = step {
-                    assert!(!command.contains(&raw), "{command:?}");
-                }
-            }
+        let commands = commands(&facts, &config, "aur-release");
+        assert!(!commands.is_empty());
+        for command in commands {
+            assert!(!command.contains(&raw), "{command:?}");
         }
     }
 

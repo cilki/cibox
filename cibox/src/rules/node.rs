@@ -481,15 +481,7 @@ mod tests {
                 (".prettierrc", "{}"),
                 (lockfile, ""),
             ]);
-            let commands: Vec<String> = [NodeTypecheck.jobs(&facts), NodeFmt.jobs(&facts)]
-                .concat()
-                .iter()
-                .flat_map(|job| job.steps.clone())
-                .filter_map(|step| match step {
-                    Step::Run { command, .. } => Some(command),
-                    _ => None,
-                })
-                .collect();
+            let commands = commands(&facts);
 
             assert!(
                 commands.contains(&"./node_modules/.bin/tsc --noEmit".to_string()),
@@ -516,10 +508,7 @@ mod tests {
         assert_eq!(jobs[0].id, "node-test");
         assert_eq!(jobs[0].image.as_deref(), Some(CIBOX_IMAGE));
         assert_eq!(jobs[0].shell, Some(Shell::new(&["nodejs_22"])));
-        assert!(jobs[0].steps.iter().any(|s| matches!(
-            s,
-            Step::Run { command, .. } if command == "npm install"
-        )));
+        assert!(jobs[0].commands().contains(&"npm install"));
     }
 
     #[test]
@@ -529,10 +518,7 @@ mod tests {
             ("package-lock.json", "{}"),
         ]);
         let jobs = NodeTest::default().jobs(&facts);
-        assert!(jobs[0].steps.iter().any(|s| matches!(
-            s,
-            Step::Run { command, .. } if command == "npm ci"
-        )));
+        assert!(jobs[0].commands().contains(&"npm ci"));
     }
 
     /// `npm-shrinkwrap.json` is a lockfile too, and `npm ci` installs from it.
@@ -545,19 +531,9 @@ mod tests {
             ("npm-shrinkwrap.json", "{}"),
         ]);
         let jobs = NodeTest::default().jobs(&facts);
-        let commands: Vec<&String> = jobs[0]
-            .steps
-            .iter()
-            .filter_map(|s| match s {
-                Step::Run { command, .. } => Some(command),
-                _ => None,
-            })
-            .collect();
-        assert!(commands.iter().any(|c| *c == "npm ci"), "{commands:?}");
-        assert!(
-            !commands.iter().any(|c| *c == "npm install"),
-            "{commands:?}"
-        );
+        let commands = jobs[0].commands();
+        assert!(commands.contains(&"npm ci"), "{commands:?}");
+        assert!(!commands.contains(&"npm install"), "{commands:?}");
     }
 
     #[test]
@@ -572,10 +548,7 @@ mod tests {
             jobs[0].shell,
             Some(Shell::new(&["bun"]).with_prebuilt_libs())
         );
-        assert!(jobs[0].steps.iter().any(|s| matches!(
-            s,
-            Step::Run { command, .. } if command == "bun install --frozen-lockfile"
-        )));
+        assert!(jobs[0].commands().contains(&"bun install --frozen-lockfile"));
     }
 
     #[test]
@@ -830,11 +803,8 @@ mod tests {
         ]
         .concat()
         .iter()
-        .flat_map(|job| job.steps.clone())
-        .filter_map(|step| match step {
-            Step::Run { command, .. } => Some(command),
-            _ => None,
-        })
+        .flat_map(Job::commands)
+        .map(str::to_string)
         .collect()
     }
 
@@ -926,14 +896,7 @@ mod tests {
             ]);
             let job = &NodeFmt.jobs(&facts)[0];
             assert_eq!(job.cache.as_ref().unwrap().paths, vec![cache.to_string()]);
-            let check = job
-                .steps
-                .iter()
-                .find_map(|s| match s {
-                    Step::Run { command, .. } if command.contains("prettier") => Some(command),
-                    _ => None,
-                })
-                .unwrap();
+            let check = job.command("Check formatting");
             assert!(
                 check.contains(&format!("prettier --check . '!{cache}**'")),
                 "{lockfile}: {check}"
@@ -1007,14 +970,7 @@ mod tests {
         for lockfile in ["pnpm-lock.yaml", "yarn.lock"] {
             let facts = facts_with(&[("package.json", "{}"), (lockfile, "")]);
             let jobs = NodeLint.jobs(&facts);
-            let commands: Vec<&str> = jobs[0]
-                .steps
-                .iter()
-                .filter_map(|s| match s {
-                    Step::Run { command, .. } => Some(command.as_str()),
-                    _ => None,
-                })
-                .collect();
+            let commands = jobs[0].commands();
             assert_eq!(
                 commands[0],
                 "mkdir -p \"$HOME/.cibox-corepack/bin\" && \
@@ -1026,10 +982,7 @@ mod tests {
         }
         let facts = facts_with(&[("package.json", "{}"), ("package-lock.json", "")]);
         let jobs = NodeLint.jobs(&facts);
-        assert!(!jobs[0].steps.iter().any(|s| matches!(
-            s,
-            Step::Run { command, .. } if command.contains("corepack")
-        )));
+        assert!(!jobs[0].commands().iter().any(|c| c.contains("corepack")));
     }
 
     /// Corepack's default is the newest pnpm, which rejects the lockfile of an
@@ -1079,16 +1032,7 @@ mod tests {
                     .and_then(|hook| hook.strip_suffix(":$PATH\""))
                     .unwrap();
                 let prefix = bin.strip_suffix("/bin").unwrap();
-                let enable = job
-                    .steps
-                    .iter()
-                    .find_map(|s| match s {
-                        Step::Run { name, command } if name == "Enable corepack" => {
-                            Some(command.as_str())
-                        }
-                        _ => None,
-                    })
-                    .unwrap();
+                let enable = job.command("Enable corepack");
                 assert!(
                     enable.contains(&format!(
                         "npm install --global --prefix \"{prefix}\" corepack"
@@ -1134,10 +1078,7 @@ mod tests {
                     job.id
                 );
                 assert!(
-                    !job.steps.iter().any(|s| matches!(
-                        s,
-                        Step::Run { command, .. } if command.contains("corepack")
-                    )),
+                    !job.commands().iter().any(|c| c.contains("corepack")),
                     "{lockfile}: {}",
                     job.id
                 );

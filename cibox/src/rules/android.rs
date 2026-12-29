@@ -268,15 +268,8 @@ mod tests {
             rust_toolchain: None,
         };
         rule.jobs(&ProjectFacts::default())[0]
-            .steps
-            .iter()
-            .find_map(|step| match step {
-                Step::Run { name, command } if name == "Install Android SDK" => {
-                    Some(command.clone())
-                }
-                _ => None,
-            })
-            .expect("android-build has an SDK install step")
+            .command("Install Android SDK")
+            .to_string()
     }
 
     /// Run the SDK step the way GitLab and CircleCI do (`bash -eo
@@ -314,11 +307,9 @@ mod tests {
         };
         let job = &rule.jobs(&ProjectFacts::default())[0];
         assert_eq!(job.image.as_deref(), Some(super::super::DEBIAN_IMAGE));
-        assert!(job.steps.iter().any(|s| matches!(
-            s,
-            Step::Run { name, command }
-                if name == "Install build tools" && command.contains("default-jdk-headless")
-        )));
+        assert!(job
+            .command("Install build tools")
+            .contains("default-jdk-headless"));
     }
 
     #[test]

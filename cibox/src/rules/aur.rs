@@ -201,16 +201,6 @@ mod tests {
         }
     }
 
-    fn run_command<'a>(job: &'a Job, name: &str) -> &'a str {
-        job.steps
-            .iter()
-            .find_map(|s| match s {
-                Step::Run { name: n, command } if n == name => Some(command.as_str()),
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("job {} has no step '{name}'", job.id))
-    }
-
     #[test]
     fn test_disabled_by_default() {
         assert!(!rule(&["app"]).detect(&ProjectFacts::default()));
@@ -236,7 +226,8 @@ mod tests {
         // produce jobs even when resolve() never injected a name
         let jobs = rule(&[]).jobs(&ProjectFacts::default());
         assert_eq!(jobs.len(), 1);
-        assert!(run_command(&jobs[0], "Clone app from the AUR")
+        assert!(jobs[0]
+            .command("Clone app from the AUR")
             .contains("ssh://aur@aur.archlinux.org/app.git"));
     }
 
@@ -263,12 +254,12 @@ mod tests {
         assert_eq!(jobs.len(), 2);
         assert_eq!(jobs[0].id, "aur-release-goldboot");
         assert_eq!(jobs[1].id, "aur-release-goldboot-registry");
-        assert!(run_command(&jobs[0], "Clone goldboot from the AUR")
+        assert!(jobs[0]
+            .command("Clone goldboot from the AUR")
             .contains("ssh://aur@aur.archlinux.org/goldboot.git"));
-        assert!(
-            run_command(&jobs[1], "Clone goldboot-registry from the AUR")
-                .contains("ssh://aur@aur.archlinux.org/goldboot-registry.git")
-        );
+        assert!(jobs[1]
+            .command("Clone goldboot-registry from the AUR")
+            .contains("ssh://aur@aur.archlinux.org/goldboot-registry.git"));
         for job in &jobs {
             assert!(rule.owns_job_id(&job.id), "{}", job.id);
         }
@@ -283,7 +274,7 @@ mod tests {
         // error: the rule only exists when explicitly enabled, and a skip
         // would silently drop releases
         let job = &rule(&["cibox"]).jobs(&ProjectFacts::default())[0];
-        let ssh = run_command(job, "Set up SSH for the AUR");
+        let ssh = job.command("Set up SSH for the AUR");
         assert!(
             ssh.starts_with("umask 077; if [ -z \"${AUR_SSH_PRIVATE_KEY:-}\" ]; then"),
             "{ssh}"
@@ -298,7 +289,7 @@ mod tests {
         // checked against the fingerprint the AUR publishes, and only the
         // key type that was scanned can be the one verified.
         let job = &rule(&["cibox"]).jobs(&ProjectFacts::default())[0];
-        let ssh = run_command(job, "Set up SSH for the AUR");
+        let ssh = job.command("Set up SSH for the AUR");
         assert!(
             ssh.contains(
                 "ssh-keyscan -t ed25519 aur.archlinux.org > /home/builder/.ssh/known_hosts"
@@ -318,12 +309,8 @@ mod tests {
             "{ssh}"
         );
         // The check guards the clone, so it has to be in the earlier step
-        let position = |name: &str| {
-            job.steps
-                .iter()
-                .position(|s| matches!(s, Step::Run { name: n, .. } if n == name))
-                .unwrap()
-        };
+        let names = job.step_names();
+        let position = |name: &str| names.iter().position(|n| *n == name).unwrap();
         assert!(position("Set up SSH for the AUR") < position("Clone cibox from the AUR"));
     }
 
@@ -332,7 +319,7 @@ mod tests {
         // A trailing `chmod 600` would leave the key at the default 0644 for
         // the rest of the step; the umask has to come first
         let job = &rule(&["cibox"]).jobs(&ProjectFacts::default())[0];
-        let ssh = run_command(job, "Set up SSH for the AUR");
+        let ssh = job.command("Set up SSH for the AUR");
         let umask = ssh.find("umask 077").expect("umask");
         let write = ssh.find("> /home/builder/.ssh/aur").expect("key write");
         assert!(umask < write, "{ssh}");
@@ -344,13 +331,10 @@ mod tests {
         // expansion; `NAME=value` on a command line would put the private
         // key into argv, readable through /proc
         let job = &rule(&["cibox"]).jobs(&ProjectFacts::default())[0];
-        for step in &job.steps {
-            let Step::Run { command, .. } = step else {
-                continue;
-            };
+        for command in job.commands() {
             assert!(!command.contains("AUR_SSH_PRIVATE_KEY="), "{command}");
         }
-        let ssh = run_command(job, "Set up SSH for the AUR");
+        let ssh = job.command("Set up SSH for the AUR");
         assert!(
             ssh.contains("printf '%s\\n' \"$AUR_SSH_PRIVATE_KEY\" > /home/builder/.ssh/aur"),
             "{ssh}"
@@ -362,10 +346,7 @@ mod tests {
         // makepkg refuses to run as root, and container jobs are root on
         // every platform
         let job = &rule(&["cibox"]).jobs(&ProjectFacts::default())[0];
-        for step in &job.steps {
-            let Step::Run { command, .. } = step else {
-                continue;
-            };
+        for command in job.commands() {
             if command.contains("makepkg") || command.contains("updpkgsums") {
                 assert!(command.contains("runuser -u builder"), "{command}");
             }
@@ -375,7 +356,7 @@ mod tests {
     #[test]
     fn test_pkgver_strips_leading_v_and_resets_pkgrel() {
         let job = &rule(&["cibox"]).jobs(&ProjectFacts::default())[0];
-        let step = run_command(job, "Set pkgver from the git tag");
+        let step = job.command("Set pkgver from the git tag");
         assert!(step.contains("git describe --tags --exact-match"), "{step}");
         assert!(step.contains("${version#v}"), "{step}");
         assert!(step.contains("s/^pkgrel=.*/pkgrel=1/"), "{step}");
@@ -386,8 +367,8 @@ mod tests {
     #[test]
     fn test_srcinfo_regenerated_and_pushed() {
         let job = &rule(&["cibox"]).jobs(&ProjectFacts::default())[0];
-        assert!(run_command(job, "Regenerate .SRCINFO").contains("makepkg --printsrcinfo"));
-        let push = run_command(job, "Push to the AUR");
+        assert!(job.command("Regenerate .SRCINFO").contains("makepkg --printsrcinfo"));
+        let push = job.command("Push to the AUR");
         assert!(push.contains("git add PKGBUILD .SRCINFO"), "{push}");
         assert!(push.contains("git push origin master"), "{push}");
     }
@@ -395,17 +376,13 @@ mod tests {
     #[test]
     fn test_full_build_and_lint_before_push() {
         let job = &rule(&["cibox"]).jobs(&ProjectFacts::default())[0];
-        let build = run_command(job, "Build and lint the package");
+        let build = job.command("Build and lint the package");
         assert!(build.contains("makepkg -sf --noconfirm"), "{build}");
         assert!(build.contains("namcap PKGBUILD"), "{build}");
         assert!(build.contains("namcap *.pkg.tar*"), "{build}");
         // Lint must come before the push in step order
-        let position = |name: &str| {
-            job.steps
-                .iter()
-                .position(|s| matches!(s, Step::Run { name: n, .. } if n == name))
-                .unwrap()
-        };
+        let names = job.step_names();
+        let position = |name: &str| names.iter().position(|n| *n == name).unwrap();
         assert!(position("Build and lint the package") < position("Push to the AUR"));
     }
 }

@@ -182,10 +182,7 @@ mod tests {
         let build = &ZigBuild.jobs(&ProjectFacts::default())[0];
         assert_eq!(build.stage, Stage::Build);
         // Build jobs compile in release mode and upload their outputs
-        assert!(build.steps.iter().any(|s| matches!(
-            s,
-            Step::Run { command, .. } if command == "zig build --release=safe"
-        )));
+        assert!(build.commands().contains(&"zig build --release=safe"));
         assert_eq!(build.artifacts, vec!["zig-out/"]);
     }
 
@@ -201,12 +198,8 @@ mod tests {
             assert_eq!(job.shell, Some(Shell::new(&["zig"])), "{}", job.id);
             assert_eq!(job.steps.len(), 2, "{}: {:?}", job.id, job.steps);
             assert_eq!(job.steps[0], Step::checkout(), "{}", job.id);
-            assert!(
-                matches!(&job.steps[1], Step::Run { command, .. } if command.starts_with("zig ")),
-                "{}: {:?}",
-                job.id,
-                job.steps[1]
-            );
+            let commands = job.commands();
+            assert!(commands[0].starts_with("zig "), "{}: {commands:?}", job.id);
         }
     }
 

@@ -171,20 +171,6 @@ mod tests {
         crate::detection::gather_facts(dir.path())
     }
 
-    fn command<'a>(job: &'a Job, step_name: &str) -> &'a str {
-        job.steps
-            .iter()
-            .find_map(|step| match step {
-                Step::Run { name, command } | Step::Push { name, command }
-                    if name == step_name =>
-                {
-                    Some(command.as_str())
-                }
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("no step {step_name:?}: {:?}", job.steps))
-    }
-
     const CARGO: (&str, &str) = (
         "Cargo.toml",
         "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
@@ -223,7 +209,8 @@ mod tests {
             .flat_map(|rule| rule.jobs(&facts).remove(0).steps.split_off(1))
             .collect();
         assert_eq!(job.steps[1..=builds.len()], builds);
-        assert!(command(job, "Record the tapes")
+        assert!(job
+            .command("Record the tapes")
             .contains("PATH=\"$PWD/artifacts:$PWD/bin:$PATH\" xargs"));
 
         let shell = job.shell.as_ref().unwrap();
@@ -237,7 +224,7 @@ mod tests {
     #[test]
     fn test_python_package_is_installed() {
         let job = &Vhs.jobs(&facts(&[("demo.tape", TAPE), PYPROJECT]))[0];
-        assert_eq!(command(job, "Install project"), "pip install .");
+        assert_eq!(job.command("Install project"), "pip install .");
         let shell = job.shell.as_ref().unwrap();
         assert!(shell.hook.is_some());
         // or every recording shows the name of the job's virtualenv
@@ -250,7 +237,7 @@ mod tests {
     fn test_python_package_with_uv_sources_is_installed_with_uv() {
         let pyproject = format!("{}[tool.uv.sources]\nlib = {{ path = \"lib\" }}\n", PYPROJECT.1);
         let job = &Vhs.jobs(&facts(&[("demo.tape", TAPE), ("pyproject.toml", &pyproject)]))[0];
-        assert_eq!(command(job, "Install project"), python::UV_SYNC);
+        assert_eq!(job.command("Install project"), python::UV_SYNC);
         assert_eq!(job.shell.as_ref().unwrap().packages.last().unwrap(), "uv");
     }
 

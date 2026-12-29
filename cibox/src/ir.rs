@@ -477,6 +477,35 @@ impl Job {
     }
 }
 
+/// How the tests read what a job runs
+#[cfg(test)]
+impl Job {
+    /// The name and command of every step that runs one, in order
+    fn command_steps(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.steps.iter().filter_map(|step| match step {
+            Step::Run { name, command } | Step::Push { name, command } => {
+                Some((name.as_str(), command.as_str()))
+            }
+            Step::Checkout { .. } => None,
+        })
+    }
+
+    pub fn step_names(&self) -> Vec<&str> {
+        self.command_steps().map(|(name, _)| name).collect()
+    }
+
+    pub fn commands(&self) -> Vec<&str> {
+        self.command_steps().map(|(_, command)| command).collect()
+    }
+
+    /// The command of the step called `name`, which has to be there
+    pub fn command(&self, name: &str) -> &str {
+        self.command_steps()
+            .find_map(|(n, command)| (n == name).then_some(command))
+            .unwrap_or_else(|| panic!("job {} has no step '{name}'", self.id))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

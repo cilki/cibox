@@ -415,16 +415,6 @@ mod tests {
         images
     }
 
-    fn step_names(job: &Job) -> Vec<&str> {
-        job.steps
-            .iter()
-            .filter_map(|s| match s {
-                Step::Run { name, .. } => Some(name.as_str()),
-                _ => None,
-            })
-            .collect()
-    }
-
     #[test]
     fn test_detect_requires_dockerfile() {
         let rule = DockerBuild {
@@ -443,9 +433,7 @@ mod tests {
         assert!(job.needs_docker);
         assert!(!job.tags_only);
         assert!(job.secrets.is_empty());
-        assert!(!job.steps.iter().any(
-            |s| matches!(s, Step::Run { command, .. } if command.starts_with("docker push"))
-        ));
+        assert!(!job.commands().iter().any(|c| c.starts_with("docker push")));
     }
 
     #[test]
@@ -461,26 +449,16 @@ mod tests {
         assert_eq!(job.secrets, vec!["DOCKER_PASSWORD"]);
         assert_eq!(job.variables, vec!["DOCKER_USERNAME"]);
         assert_eq!(
-            run_command(job, "Build image"),
+            job.command("Build image"),
             "docker build -t owner/app:latest ."
         );
         // The image goes out as both `latest` and the git tag name
         assert_eq!(
-            run_command(job, "Push image"),
+            job.command("Push image"),
             "version=\"$(git describe --tags --exact-match)\"; \
              docker tag owner/app:latest \"owner/app:$version\"; \
              docker push owner/app:latest; docker push \"owner/app:$version\""
         );
-    }
-
-    fn run_command<'a>(job: &'a Job, name: &str) -> &'a str {
-        job.steps
-            .iter()
-            .find_map(|s| match s {
-                Step::Run { name: n, command } if n == name => Some(command.as_str()),
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("job {} has no step '{name}'", job.id))
     }
 
     #[test]
@@ -506,16 +484,16 @@ mod tests {
         assert_eq!(job.runs_on, crate::ir::RunnerOs::Linux);
         assert!(job.tags_only);
         assert_eq!(
-            run_command(job, "Build and push image"),
+            job.command("Build and push image"),
             "version=\"$(git describe --tags --exact-match)\"; \
              docker buildx build --platform linux/arm64,linux/amd64,linux/arm/v7,linux/ppc64le \
              -t owner/app:latest -t \"owner/app:$version\" --push ."
         );
         assert_eq!(
-            run_command(job, "Set up QEMU"),
+            job.command("Set up QEMU"),
             "docker run --privileged --rm tonistiigi/binfmt --install all"
         );
-        assert_eq!(run_command(job, "Set up buildx"), "docker buildx create --use");
+        assert_eq!(job.command("Set up buildx"), "docker buildx create --use");
     }
 
     #[test]
@@ -526,12 +504,9 @@ mod tests {
             sync_readme: false,
         };
         let job = &rule.jobs(&docker_facts())[0];
-        assert!(!job
-            .steps
-            .iter()
-            .any(|s| matches!(s, Step::Run { name, .. } if name == "Set up QEMU")));
+        assert!(!job.step_names().contains(&"Set up QEMU"));
         assert_eq!(
-            run_command(job, "Build and push image"),
+            job.command("Build and push image"),
             "version=\"$(git describe --tags --exact-match)\"; \
              docker buildx build --platform linux/amd64 \
              -t owner/app:latest -t \"owner/app:$version\" --push ."
@@ -552,7 +527,7 @@ mod tests {
         assert_eq!(linux.id, "docker-release-linux");
         assert_eq!(linux.runs_on, crate::ir::RunnerOs::Linux);
         assert_eq!(
-            run_command(linux, "Build and push image"),
+            linux.command("Build and push image"),
             "docker buildx build --platform linux/arm64 -t owner/app:linux --push ."
         );
 
@@ -560,11 +535,11 @@ mod tests {
         assert_eq!(windows.id, "docker-release-windows");
         assert_eq!(windows.runs_on, crate::ir::RunnerOs::Windows);
         assert_eq!(
-            run_command(windows, "Build image"),
+            windows.command("Build image"),
             "docker build -t owner/app:windows-amd64 ."
         );
         assert_eq!(
-            run_command(windows, "Push image"),
+            windows.command("Push image"),
             "docker push owner/app:windows-amd64"
         );
 
@@ -575,7 +550,7 @@ mod tests {
             vec!["docker-release-linux", "docker-release-windows"]
         );
         assert_eq!(
-            run_command(merge, "Merge manifests"),
+            merge.command("Merge manifests"),
             "version=\"$(git describe --tags --exact-match)\"; \
              docker buildx imagetools create -t owner/app:latest -t \"owner/app:$version\" \
              owner/app:linux owner/app:windows-amd64"
@@ -603,15 +578,15 @@ mod tests {
         // than appending a second colon, which every one of these commands
         // would reject outright
         assert_eq!(
-            run_command(&jobs[0], "Build and push image"),
+            jobs[0].command("Build and push image"),
             "docker buildx build --platform linux/amd64 -t ghcr.io/owner/app:edge-linux --push ."
         );
         assert_eq!(
-            run_command(&jobs[1], "Build image"),
+            jobs[1].command("Build image"),
             "docker build -t ghcr.io/owner/app:edge-windows-amd64 ."
         );
         assert_eq!(
-            run_command(&jobs[2], "Merge manifests"),
+            jobs[2].command("Merge manifests"),
             "version=\"$(git describe --tags --exact-match)\"; \
              docker buildx imagetools create -t ghcr.io/owner/app:edge-latest \
              -t \"ghcr.io/owner/app:edge-$version\" \
@@ -628,11 +603,11 @@ mod tests {
         };
         let job = &rule.jobs(&docker_facts())[0];
         assert_eq!(
-            run_command(job, "Build image"),
+            job.command("Build image"),
             "docker build -t owner/app:edge-latest ."
         );
         assert_eq!(
-            run_command(job, "Push image"),
+            job.command("Push image"),
             "version=\"$(git describe --tags --exact-match)\"; \
              docker tag owner/app:edge-latest \"owner/app:edge-$version\"; \
              docker push owner/app:edge-latest; docker push \"owner/app:edge-$version\""
@@ -654,7 +629,7 @@ mod tests {
         // Windows runners still get a POSIX shell (Git Bash on GitHub), so
         // the version read works there too
         assert_eq!(
-            run_command(job, "Push image"),
+            job.command("Push image"),
             "version=\"$(git describe --tags --exact-match)\"; \
              docker tag owner/app:latest \"owner/app:$version\"; \
              docker push owner/app:latest; docker push \"owner/app:$version\""
@@ -672,7 +647,7 @@ mod tests {
         assert_eq!(job.secrets, vec!["GITHUB_TOKEN"]);
         // The user name needs no declaring: see below
         assert!(job.variables.is_empty());
-        let login = run_command(job, "Login to registry");
+        let login = job.command("Login to registry");
         assert!(login.contains("docker login ghcr.io"));
         assert!(login.starts_with("if [ -n \"${GITHUB_TOKEN:-}\" ]; then"));
         // GitLab and CircleCI have no GITHUB_ACTOR, and docker refuses an
@@ -715,7 +690,7 @@ mod tests {
         };
         let job = &rule.jobs(&docker_facts())[0];
         assert_eq!(
-            run_command(job, "Login to registry"),
+            job.command("Login to registry"),
             "if [ -n \"${DOCKER_USERNAME:-}\" ]; then echo \"$DOCKER_PASSWORD\" | docker login -u \"$DOCKER_USERNAME\" --password-stdin; else echo \"DOCKER_USERNAME not set; skipping docker login\"; fi"
         );
     }
@@ -728,7 +703,8 @@ mod tests {
             sync_readme: false,
         };
         let job = &rule.jobs(&docker_facts())[0];
-        assert!(run_command(job, "Login to registry")
+        assert!(job
+            .command("Login to registry")
             .contains("docker login localhost:5000 -u \"$DOCKER_USERNAME\""));
     }
 
@@ -774,9 +750,9 @@ mod tests {
             sync_readme: true,
         };
         let job = &rule.jobs(&docker_facts())[0];
-        assert!(matches!(job.steps.last(), Some(Step::Run { name, .. }) if name == SYNC_STEP));
+        assert_eq!(job.step_names().last(), Some(&SYNC_STEP));
         assert_eq!(
-            run_command(job, SYNC_STEP),
+            job.command(SYNC_STEP),
             "if [ -n \"${DOCKER_USERNAME:-}\" ] && [ -f README.md ]; then \
              DOCKER_USER=\"$DOCKER_USERNAME\" DOCKER_PASS=\"$DOCKER_PASSWORD\" \
              docker run --rm -i -e DOCKER_USER -e DOCKER_PASS \
@@ -805,10 +781,7 @@ mod tests {
                 sync_readme: true,
             };
             for job in rule.jobs(&docker_facts()) {
-                for step in &job.steps {
-                    let Step::Run { command, .. } = step else {
-                        continue;
-                    };
+                for command in job.commands() {
                     assert!(
                         !command.contains("-e DOCKER_PASS=")
                             && !command.contains("-e DOCKER_USER="),
@@ -829,7 +802,7 @@ mod tests {
         };
         let jobs = rule.jobs(&docker_facts());
         assert_eq!(jobs.len(), 1);
-        assert!(matches!(jobs[0].steps.last(), Some(Step::Run { name, .. }) if name == SYNC_STEP));
+        assert_eq!(jobs[0].step_names().last(), Some(&SYNC_STEP));
     }
 
     #[test]
@@ -843,14 +816,14 @@ mod tests {
         // Staging jobs push intermediate tags; only the merge job syncs
         for staging in &jobs[..2] {
             assert!(
-                !staging.steps.iter().any(|s| matches!(s, Step::Run { name, .. } if name == SYNC_STEP)),
+                !staging.step_names().contains(&SYNC_STEP),
                 "{}",
                 staging.id
             );
         }
         let merge = &jobs[2];
         assert!(matches!(merge.steps.first(), Some(Step::Checkout { .. })));
-        assert!(matches!(merge.steps.last(), Some(Step::Run { name, .. }) if name == SYNC_STEP));
+        assert_eq!(merge.step_names().last(), Some(&SYNC_STEP));
     }
 
     #[test]
@@ -863,7 +836,7 @@ mod tests {
         let jobs = rule.jobs(&docker_facts());
         for job in &jobs {
             assert!(
-                !job.steps.iter().any(|s| matches!(s, Step::Run { name, .. } if name == SYNC_STEP)),
+                !job.step_names().contains(&SYNC_STEP),
                 "{}",
                 job.id
             );
@@ -879,10 +852,7 @@ mod tests {
         };
         let jobs = rule.jobs(&docker_facts());
         assert_eq!(jobs.len(), 1);
-        assert!(!jobs[0]
-            .steps
-            .iter()
-            .any(|s| matches!(s, Step::Run { name, .. } if name == SYNC_STEP)));
+        assert!(!jobs[0].step_names().contains(&SYNC_STEP));
     }
 
     #[test]
@@ -892,9 +862,9 @@ mod tests {
         };
         let jobs = rule.jobs(&docker_facts());
         assert_eq!(jobs.len(), 1);
-        assert_eq!(run_command(&jobs[0], "Build image"), "docker build -t owner/app .");
+        assert_eq!(jobs[0].command("Build image"), "docker build -t owner/app .");
         assert_eq!(
-            run_command(&jobs[0], "Build image (registry)"),
+            jobs[0].command("Build image (registry)"),
             "docker build --target registry -t owner/app-registry ."
         );
     }
@@ -908,7 +878,7 @@ mod tests {
             images: with_registry("owner/app"),
         };
         assert_eq!(
-            run_command(&rule.jobs(&facts)[0], "Build image (registry)"),
+            rule.jobs(&facts)[0].command("Build image (registry)"),
             "docker build -f Containerfile --target registry -t owner/app-registry ."
         );
     }
@@ -924,7 +894,7 @@ mod tests {
         assert_eq!(jobs.len(), 1);
         // One login and one builder, whose cache the second build reuses
         assert_eq!(
-            step_names(&jobs[0]),
+            jobs[0].step_names(),
             vec![
                 "Login to registry",
                 "Set up QEMU",
@@ -934,7 +904,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            run_command(&jobs[0], "Build and push image (registry)"),
+            jobs[0].command("Build and push image (registry)"),
             "version=\"$(git describe --tags --exact-match)\"; \
              docker buildx build --platform linux/amd64,linux/arm64 --target registry \
              -t ghcr.io/owner/app-registry:latest \
@@ -951,7 +921,7 @@ mod tests {
         };
         let job = &rule.jobs(&docker_facts())[0];
         assert_eq!(
-            step_names(job),
+            job.step_names(),
             vec![
                 "Login to registry",
                 "Build image",
@@ -963,12 +933,14 @@ mod tests {
             ]
         );
         assert_eq!(
-            run_command(job, "Build image (registry)"),
+            job.command("Build image (registry)"),
             "docker build --target registry -t owner/app-registry:latest ."
         );
-        assert!(run_command(job, "Push image (registry)")
+        assert!(job
+            .command("Push image (registry)")
             .ends_with("docker push \"owner/app-registry:$version\""));
-        assert!(run_command(job, "Sync README to Docker Hub (registry)")
+        assert!(job
+            .command("Sync README to Docker Hub (registry)")
             .contains("owner/app-registry < README.md"));
     }
 
@@ -982,20 +954,20 @@ mod tests {
         let jobs = rule.jobs(&docker_facts());
         assert_eq!(jobs.len(), 3);
         assert_eq!(
-            run_command(&jobs[0], "Build and push image (registry)"),
+            jobs[0].command("Build and push image (registry)"),
             "docker buildx build --platform linux/amd64 --target registry \
              -t owner/app-registry:linux --push ."
         );
         assert_eq!(
-            run_command(&jobs[1], "Build image (registry)"),
+            jobs[1].command("Build image (registry)"),
             "docker build --target registry -t owner/app-registry:windows-amd64 ."
         );
         assert_eq!(
-            run_command(&jobs[1], "Push image (registry)"),
+            jobs[1].command("Push image (registry)"),
             "docker push owner/app-registry:windows-amd64"
         );
         assert_eq!(
-            run_command(&jobs[2], "Merge manifests (registry)"),
+            jobs[2].command("Merge manifests (registry)"),
             "version=\"$(git describe --tags --exact-match)\"; \
              docker buildx imagetools create -t owner/app-registry:latest \
              -t \"owner/app-registry:$version\" \

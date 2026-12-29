@@ -157,10 +157,7 @@ mod tests {
         assert_eq!(jobs[0].id, "cmake-test");
         assert_eq!(jobs[0].image.as_deref(), Some(CIBOX_IMAGE));
         assert_eq!(jobs[0].shell, Some(Shell::new(&["cmake"])));
-        assert!(jobs[0].steps.iter().any(|s| matches!(
-            s,
-            Step::Run { command, .. } if command.starts_with("ctest")
-        )));
+        assert!(jobs[0].commands().iter().any(|c| c.starts_with("ctest")));
         assert_eq!(
             CmakeBuild.jobs(&ProjectFacts::default())[0].stage,
             Stage::Build
@@ -185,19 +182,13 @@ mod tests {
             assert_eq!(job.image.as_deref(), Some(CIBOX_IMAGE), "{}", job.id);
             assert_eq!(job.shell, Some(Shell::new(&[package])), "{}", job.id);
             assert_eq!(job.steps[0], Step::checkout(), "{}", job.id);
+            let commands = job.commands();
+            assert!(commands[0].starts_with(first), "{}: {commands:?}", job.id);
             assert!(
-                matches!(&job.steps[1], Step::Run { command, .. } if command.starts_with(first)),
-                "{}: {:?}",
-                job.id,
-                job.steps[1]
+                !commands.iter().any(|c| c.contains("install")),
+                "{}: {commands:?}",
+                job.id
             );
-            for step in &job.steps {
-                assert!(
-                    !matches!(step, Step::Run { command, .. } if command.contains("install")),
-                    "{}: {step:?}",
-                    job.id
-                );
-            }
         }
     }
 
@@ -236,21 +227,14 @@ mod tests {
         git(&["init", "-q"]);
         git(&["add", "."]);
 
-        let command = CmakeFmt.jobs(&ProjectFacts::default())[0]
-            .steps
-            .iter()
-            .find_map(|step| match step {
-                Step::Run { name, command } if name == "Check formatting" => Some(command.clone()),
-                _ => None,
-            })
-            .unwrap();
+        let job = &CmakeFmt.jobs(&ProjectFacts::default())[0];
         let path = format!(
             "{}:{}",
             bin.display(),
             std::env::var("PATH").unwrap_or_default()
         );
         let output = Command::new("bash")
-            .args(["-eo", "pipefail", "-c", &command])
+            .args(["-eo", "pipefail", "-c", job.command("Check formatting")])
             .env("PATH", path)
             .current_dir(&repo)
             .output()
