@@ -441,6 +441,10 @@ What the shells hold:
   runs the version package.json names (`packageManager`), or else the newest,
   except that a pnpm lockfile the newest can't read gets the major that can:
   pnpm 7 for format 5.x, pnpm 8 for 6.x.
+- Node jobs also get `python3` when the install may compile a native addon,
+  because node-gyp is written in Python: there is a `binding.gyp`, or
+  package.json or the lockfile names a package addons are built with
+  (`node-gyp`, `node-gyp-build`, `node-addon-api`, `nan`, `prebuild-install`).
 - The `vhs` job gets fonts through `FONTCONFIG_FILE`, since the image has none:
   JetBrains Mono, VHS's default, and DejaVu. A tape that sets another
   `FontFamily` is drawn in one of these.

@@ -53,6 +53,8 @@ pub struct NodeFacts {
     /// The pnpm major to install the project with, when its lockfile needs
     /// one older than the newest and package.json doesn't name a version
     pub pnpm_major: Option<u32>,
+    /// The install step may compile a native addon, see [`uses_node_gyp`]
+    pub uses_node_gyp: bool,
 }
 
 pub(super) fn gather(path: &Path) -> Option<NodeFacts> {
@@ -81,6 +83,7 @@ pub(super) fn gather(path: &Path) -> Option<NodeFacts> {
         pnpm_major: (package_manager == NodePackageManager::Pnpm)
             .then(|| pnpm_major(path, &manifest))
             .flatten(),
+        uses_node_gyp: uses_node_gyp(path, &manifest),
     })
 }
 
@@ -120,6 +123,39 @@ fn has_dependency(manifest: &Value, name: &str) -> bool {
     .any(|section| manifest.pointer(&format!("/{section}/{name}")).is_some())
 }
 
+/// Packages an addon depends on to be compiled, or to look for a prebuilt
+/// binary first and be compiled when there is none for the platform
+const ADDON_BUILDERS: [&str; 5] =
+    ["nan", "node-addon-api", "node-gyp", "node-gyp-build", "prebuild-install"];
+
+/// Whether installing the project at `path` may run node-gyp, which is written
+/// in Python: the project is an addon itself (npm compiles a `binding.gyp` at
+/// the root), or one of [`ADDON_BUILDERS`] is among its dependencies. Those of
+/// its dependencies are in the lockfile only. Every format has a package's
+/// name between characters that can't be part of one.
+fn uses_node_gyp(path: &Path, manifest: &Value) -> bool {
+    path.join("binding.gyp").is_file()
+        || ADDON_BUILDERS.iter().any(|name| has_dependency(manifest, name))
+        || LOCKFILES.iter().any(|(file, _)| {
+            // bun.lockb is binary, with the names in it as text
+            let lock = fs::read(path.join(file)).unwrap_or_default();
+            String::from_utf8_lossy(&lock)
+                .split(|c: char| !c.is_ascii_alphanumeric() && !"-_.".contains(c))
+                .any(|word| ADDON_BUILDERS.contains(&word))
+        })
+}
+
+/// Lockfile names and the package manager each belongs to, in the order they
+/// are looked for
+const LOCKFILES: [(&str, NodePackageManager); 6] = [
+    ("bun.lockb", NodePackageManager::Bun),
+    ("bun.lock", NodePackageManager::Bun),
+    ("pnpm-lock.yaml", NodePackageManager::Pnpm),
+    ("yarn.lock", NodePackageManager::Yarn),
+    ("npm-shrinkwrap.json", NodePackageManager::Npm),
+    ("package-lock.json", NodePackageManager::Npm),
+];
+
 /// The package manager to drive, and whether a lockfile was found.
 ///
 /// The second half is not cosmetic: it is what decides between a lockfile
@@ -135,15 +171,7 @@ fn has_dependency(manifest: &Value, name: &str) -> bool {
 /// registry commits, since npm strips `package-lock.json` from published
 /// tarballs but ships a shrinkwrap.
 fn package_manager(path: &Path) -> (NodePackageManager, bool) {
-    let lockfiles = [
-        ("bun.lockb", NodePackageManager::Bun),
-        ("bun.lock", NodePackageManager::Bun),
-        ("pnpm-lock.yaml", NodePackageManager::Pnpm),
-        ("yarn.lock", NodePackageManager::Yarn),
-        ("npm-shrinkwrap.json", NodePackageManager::Npm),
-        ("package-lock.json", NodePackageManager::Npm),
-    ];
-    for (file, pm) in lockfiles {
+    for (file, pm) in LOCKFILES {
         if path.join(file).is_file() {
             return (pm, true);
         }
@@ -291,6 +319,30 @@ mod tests {
         .unwrap();
         let facts = gather(dir.path()).unwrap();
         assert!(!facts.has_test_script);
+    }
+
+    #[test]
+    fn test_addons_are_found_in_the_project_and_its_lockfile() {
+        let uses_node_gyp = |manifest: &str, file: &str, contents: &str| {
+            let dir = tempdir().unwrap();
+            fs::write(dir.path().join("package.json"), manifest).unwrap();
+            fs::write(dir.path().join(file), contents).unwrap();
+            gather(dir.path()).unwrap().uses_node_gyp
+        };
+        assert!(uses_node_gyp("{}", "binding.gyp", "{}"));
+        assert!(uses_node_gyp(r#"{"dependencies": {"node-addon-api": "^8"}}"#, "a.js", ""));
+        // A dependency's own dependency, as each lockfile writes it
+        for (file, entry) in [
+            ("package-lock.json", r#""node_modules/node-gyp-build": {"#),
+            ("pnpm-lock.yaml", "  node-gyp-build@4.8.4:\n"),
+            ("yarn.lock", "node-gyp-build@^4.8.2:\n"),
+            ("yarn.lock", "\"node-gyp-build@npm:^4.8.2\":\n"),
+            ("bun.lock", r#""node-gyp-build": ["node-gyp-build@4.8.4""#),
+        ] {
+            assert!(uses_node_gyp("{}", file, entry), "{file}: {entry}");
+        }
+        // Only the whole name counts
+        assert!(!uses_node_gyp("{}", "yarn.lock", "nanoid@^5:\nnode-gyp-build-optional@^5:\n"));
     }
 
     #[test]

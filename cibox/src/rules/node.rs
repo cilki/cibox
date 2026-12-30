@@ -29,9 +29,13 @@ pub(crate) fn default_package(facts: &ProjectFacts) -> &'static str {
 }
 
 /// The dev shell of a node job running on `package`. A yarn or pnpm project
-/// also gets the directory [`enable_corepack`] fills on its PATH.
+/// also gets the directory [`enable_corepack`] fills on its PATH, and one that
+/// may compile an addon the Python node-gyp runs on.
 fn shell(n: &NodeFacts, package: &str) -> Shell {
-    let shell = Shell::new(&[package]);
+    let mut shell = Shell::new(&[package]);
+    if n.uses_node_gyp {
+        shell.packages.push("python3".to_string());
+    }
     match n.package_manager {
         NodePackageManager::Yarn | NodePackageManager::Pnpm => {
             shell.with_hook(format!("export PATH=\"{COREPACK_DIR}/bin:$PATH\""))
@@ -541,6 +545,16 @@ mod tests {
         let commands = jobs[0].commands();
         assert!(commands.contains(&"npm ci"), "{commands:?}");
         assert!(!commands.contains(&"npm install"), "{commands:?}");
+    }
+
+    /// node-gyp is written in Python, and the image has none
+    #[test]
+    fn test_a_project_with_an_addon_gets_a_python() {
+        let facts = facts_with(&[("package.json", "{}"), ("binding.gyp", "{}")]);
+        for rule in [&NodeTest::default() as &dyn Rule, &NodeLint, &NodeTypecheck, &NodeFmt] {
+            let job = &rule.jobs(&facts)[0];
+            assert_eq!(job.shell, Some(Shell::new(&["nodejs_22", "python3"])), "{}", rule.id());
+        }
     }
 
     #[test]
