@@ -23,8 +23,11 @@ impl DevShell {
     pub fn expr(self) -> &'static str {
         match self {
             // The file holds either a shell or a function returning one, and
-            // `nix-shell` takes both
-            DevShell::ShellNix => "lib.toFunction (import ./shell.nix) { }",
+            // `nix-shell` takes both. One that wraps a flake with flake-compat
+            // holds the flake's outputs instead, with its shell as `default`.
+            DevShell::ShellNix => {
+                "let shell = lib.toFunction (import ./shell.nix) { }; in shell.default or shell"
+            }
             // A flake may define shells without making one the default, and
             // detection doesn't evaluate it to find out
             DevShell::Flake => {

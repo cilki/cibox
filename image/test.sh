@@ -79,12 +79,22 @@ cat > shell.nix << 'EOF'
 { pkgs ? import <nixpkgs> { } }:
 pkgs.mkShell { packages = [ pkgs.hello ]; GREETING = "a b"; shellHook = "export FROM_PROJECT=1"; }
 EOF
-CIBOX_ENV_FILE=$work/project/env.sh \
-    CIBOX_SHELL='(lib.toFunction (import ./shell.nix) { }).overrideAttrs (old: { nativeBuildInputs = [ jq ] ++ old.nativeBuildInputs or [ ]; })' \
-    cibox-env 2> /dev/null
+project_shell='(let shell = lib.toFunction (import ./shell.nix) { }; in shell.default or shell).overrideAttrs (old: { nativeBuildInputs = [ jq ] ++ old.nativeBuildInputs or [ ]; })'
+CIBOX_ENV_FILE=$work/project/env.sh CIBOX_SHELL=$project_shell cibox-env 2> /dev/null
 # shellcheck disable=SC2016
 check "a project shell.nix composes with the job's packages" "Hello, world! jq 1 a b" \
     "$(BASH_ENV=$work/project/env.sh step 'echo "$(hello) $(basename "$(command -v jq)") $FROM_PROJECT $GREETING"')"
+
+# What flake-compat's `shellNix` looks like: the outputs of the flake, and its
+# dev shell as `default`
+cat > shell.nix << 'EOF'
+with import <nixpkgs> { };
+{ packages = { }; default = mkShell { packages = [ hello ]; }; }
+EOF
+CIBOX_ENV_FILE=$work/flake-compat/env.sh CIBOX_SHELL=$project_shell cibox-env 2> /dev/null || true
+# shellcheck disable=SC2016
+check "a shell.nix that wraps a flake gives the flake's shell" "Hello, world! jq" \
+    "$(BASH_ENV=$work/flake-compat/env.sh step 'echo "$(hello) $(basename "$(command -v jq)")"' 2> /dev/null)"
 
 # venvShellHook and its like install a shell hook of their own only while
 # shellHook is empty, so the job's hook must not get in its way

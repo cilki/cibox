@@ -469,7 +469,7 @@ replaces the detected shell and goes to every job, those included;
 The job's shell is the project's with `overrideAttrs` applied:
 
 ```nix
-(lib.toFunction (import ./shell.nix) { }).overrideAttrs (old: {
+(let shell = lib.toFunction (import ./shell.nix) { }; in shell.default or shell).overrideAttrs (old: {
   nativeBuildInputs = [ rustup pkg-config ] ++ old.nativeBuildInputs or [ ];
   hardeningDisable = [ "fortify" ] ++ old.hardeningDisable or [ ];
   CIBOX_RUST_TOOLCHAIN = "stable";
@@ -486,8 +486,10 @@ The job's shell is the project's with `overrideAttrs` applied:
 - The C compiler is the project's. A `mkShellNoCC` shell has none, and a job
   that links needs `nix.packages: ["gcc"]` then.
 - The shell has to be a derivation with `overrideAttrs`, which everything made
-  by `mkShell` or `mkDerivation` is. The project's nixpkgs is whichever the
-  file names; `<nixpkgs>` is the image's.
+  by `mkShell` or `mkDerivation` is. A `shell.nix` may also return a set with
+  the shell as `default`, as one that wraps a flake with
+  [flake-compat](https://github.com/edolstra/flake-compat) does. The project's
+  nixpkgs is whichever the file names; `<nixpkgs>` is the image's.
 - A flake without a default dev shell for the runner's system adds nothing.
 
 ### Merging on `cibox update`
