@@ -421,9 +421,13 @@ What the shells hold:
   the project gets the Python jobs' interpreter when Cargo.lock or the root
   manifest names pyo3, whose build script looks for one. A package built with
   maturin or setuptools-rust gets `rustup` and the "Install Rust" step in
-  `python-test`, `python-typecheck`, `python-release` and `vhs`. `python-test`
-  installs it with `pip install -e`, because pytest may import the package from
-  the checkout, where a plain install leaves no compiled module.
+  `python-test`, `python-typecheck`, `python-release` and `vhs`.
+- `python-test` installs a package with a compiled extension, in any language,
+  with `pip install -e`, because pytest may import the package from the
+  checkout, where a plain install leaves no compiled module. One built with
+  meson-python is compiled again whenever it is imported, so its build
+  requirements are installed first and pip builds with those
+  (`--no-build-isolation`), not in an environment it deletes afterwards.
 - A project whose `[tool.uv]` has a `workspace`, `sources` or an `index` also
   gets `uv`, and `python-test`, `python-typecheck` and `vhs` install it with
   `uv sync`, every member of the workspace included. pip doesn't read those

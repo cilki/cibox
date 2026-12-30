@@ -144,6 +144,8 @@ pub struct PythonFacts {
     /// Building the project compiles an extension module in any language, so
     /// its wheels are for one platform each, see [`has_extension`]
     pub has_extension: bool,
+    /// Building the project runs Meson, with meson-python
+    pub uses_meson: bool,
     /// The options `[tool.cibuildwheel]` sets, as `archs`, or as `linux.archs`
     /// for one in the table of a single platform
     pub cibuildwheel_options: Vec<String>,
@@ -608,6 +610,7 @@ pub(super) fn gather(path: &Path) -> Option<PythonFacts> {
         version_from_git: version_from_git(path, &pyproject),
         has_rust_extension: build_requires(&pyproject, &RUST_BUILDERS),
         has_extension: has_extension(path, &pyproject),
+        uses_meson: build_requires(&pyproject, &["meson-python"]),
         cibuildwheel_options: cibuildwheel_options(&pyproject),
         type_checking: type_checking(path, &pyproject, &sets),
     })

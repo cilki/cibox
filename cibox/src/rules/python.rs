@@ -228,25 +228,34 @@ fn poetry_clause(clause: &str) -> Option<String> {
     })
 }
 
-/// Installs an application's `[project]` dependencies, and those of its
-/// `extras`, without building the project — what `uv sync` does for it. pip
-/// has no way to install a pyproject.toml's dependencies alone, so they are
-/// read with `tomllib` at run time, keeping the pipeline in step with the
+/// Installs `requirements`, a Python expression for a list in pyproject.toml's
+/// `[table]`, which it sees as a variable (`build_system` for
+/// `[build-system]`).
+///
+/// pip has no way to install a pyproject.toml's dependencies alone, so they
+/// are read with `tomllib` at run time, keeping the pipeline in step with the
 /// file. `tomllib` arrived in Python 3.11; an older interpreter gets its
-/// backport, `tomli`, which the environment marker skips everywhere else. The
+/// backport, `tomli`, which the environment marker skips everywhere else.
+fn install_from_pyproject(table: &str, requirements: &str) -> String {
+    let variable = table.replace('-', "_");
+    format!(
+        "pip install \"tomli; python_version < '3.11'\" && python -c \"import sys; \
+         toml = __import__('tomllib' if sys.version_info >= (3, 11) else 'tomli'); \
+         {variable} = toml.load(open('pyproject.toml', 'rb'))['{table}']; \
+         print('\\n'.join({requirements}))\" \
+         | pip install -r /dev/stdin"
+    )
+}
+
+/// Installs an application's `[project]` dependencies, and those of its
+/// `extras`, without building the project — what `uv sync` does for it. The
 /// detector only names extras that are safe to put in the command as is.
 fn application_install_command(extras: &[&str]) -> String {
     let extra: String = extras
         .iter()
         .map(|extra| format!(" + project.get('optional-dependencies', {{}}).get('{extra}', [])"))
         .collect();
-    format!(
-        "pip install \"tomli; python_version < '3.11'\" && python -c \"import sys; \
-         toml = __import__('tomllib' if sys.version_info >= (3, 11) else 'tomli'); \
-         project = toml.load(open('pyproject.toml', 'rb'))['project']; \
-         print('\\n'.join(project.get('dependencies', []){extra}))\" \
-         | pip install -r /dev/stdin"
-    )
+    install_from_pyproject("project", &format!("project.get('dependencies', []){extra}"))
 }
 
 /// Install steps appropriate for the project layout.
@@ -268,11 +277,16 @@ fn application_install_command(extras: &[&str]) -> String {
 /// `tests`, `testing`, `dev`) — come along: pytest plugins live there, and a suite written against
 /// pytest-asyncio or a fixture plugin fails outright without them.
 ///
-/// A project with a Rust extension is installed in place (`-e`). maturin's
-/// usual layout has the Python package at the root of the checkout, and when
-/// `tests/` is a package too, pytest puts the root first on `sys.path`: the
-/// tests would import the package without its compiled module, which `pip
+/// A project with a compiled extension is installed in place (`-e`). Many have
+/// the Python package at the root of the checkout, and when the tests are in
+/// it, or `tests/` is a package too, pytest puts the root first on `sys.path`:
+/// the tests would import the package without its compiled module, which `pip
 /// install .` leaves in site-packages alone.
+///
+/// meson-python's in-place install runs ninja again when the package is
+/// imported. pip normally builds in an environment it deletes afterwards,
+/// ninja and Cython included, so there the build requirements go into the
+/// virtualenv and pip builds with those.
 ///
 /// The `type_check` job also installs the set of requirements that lists the
 /// checker, if the tests don't use it already: the version the project wants
@@ -343,14 +357,27 @@ fn install_steps(facts: &ProjectFacts, type_check: bool) -> Vec<Step> {
                 application_install_command(&extras),
             ),
             Installer::Pip => {
-                let editable = if py.has_rust_extension || type_check { "-e " } else { "" };
+                let flags = if py.uses_meson {
+                    steps.push(Step::run(
+                        "Install build requirements",
+                        install_from_pyproject(
+                            "build-system",
+                            "build_system['requires'] + ['ninja']",
+                        ),
+                    ));
+                    "--no-build-isolation -e "
+                } else if py.has_extension || type_check {
+                    "-e "
+                } else {
+                    ""
+                };
                 (
                     "Install project",
                     if extras.is_empty() {
-                        format!("pip install {editable}.")
+                        format!("pip install {flags}.")
                     } else {
                         // Quoted: the brackets are a glob pattern to the shell
-                        format!("pip install {editable}'.[{}]'", extras.join(","))
+                        format!("pip install {flags}'.[{}]'", extras.join(","))
                     },
                 )
             }
@@ -391,10 +418,10 @@ fn test_checkout(facts: &ProjectFacts) -> Step {
 /// project the job doesn't install, `tests/test_app.py` can't import the
 /// `app.py` beside `tests/`. `python -m pytest` adds the root of the checkout.
 ///
-/// After `pip install .` the root has to stay off the path: the package in the
-/// checkout would hide the installed one, which alone has the compiled
-/// extensions. Poetry and uv install the project in place, or not at all if it
-/// isn't a package, so there the root is right either way.
+/// After `pip install .` the root stays off the path: the package in the
+/// checkout would hide the installed one, which is what users get. Poetry and
+/// uv install the project in place, or not at all if it isn't a package, so
+/// there the root is right either way.
 fn pytest_command(facts: &ProjectFacts) -> &'static str {
     if installer(facts) == Some(Installer::Pip) {
         "pytest"
@@ -829,6 +856,34 @@ mod tests {
             }
             assert_eq!(install_commands(&facts)[1], install);
         }
+    }
+
+    /// Tests that import the package from the checkout need its compiled module
+    /// there, whatever language it is written in
+    #[test]
+    fn test_compiled_package_is_installed_in_place() {
+        let extension = "from setuptools import setup, Extension\n\
+                         setup(ext_modules=[Extension('p.c', ['p/c.c'])])\n";
+        let facts = facts_with(&[("pyproject.toml", PACKAGE), ("setup.py", extension)]);
+        assert_eq!(install_commands(&facts), ["pip install -e ."]);
+
+        // Importing the package runs the build again, which needs the tools
+        // the first one had
+        let meson = "[build-system]\nrequires = [\"meson-python>=0.18\", \"Cython\"]\n\
+                     build-backend = \"mesonpy\"\n[project]\nname = \"p\"\n\
+                     [project.optional-dependencies]\ntest = [\"six\"]\n";
+        let commands = install_commands(&facts_with(&[("pyproject.toml", meson)]));
+        let [requirements, project] = commands.as_slice() else {
+            panic!("{commands:?}");
+        };
+        assert!(
+            requirements.contains(
+                "build_system = toml.load(open('pyproject.toml', 'rb'))['build-system']; \
+                 print('\\n'.join(build_system['requires'] + ['ninja']))"
+            ),
+            "{requirements}"
+        );
+        assert_eq!(project, "pip install --no-build-isolation -e '.[test]'");
     }
 
     /// `pip install .` builds an application (`[project]`, no
