@@ -131,7 +131,7 @@ fn install_steps(n: &NodeFacts) -> Vec<Step> {
             enable_corepack(n),
             Step::run(
                 "Install dependencies",
-                "pnpm install --frozen-lockfile --store-dir .pnpm-store",
+                format!("pnpm install --frozen-lockfile --store-dir {CACHE_DIR}"),
             ),
         ],
         NodePackageManager::Bun => vec![Step::run(
@@ -173,37 +173,43 @@ fn tool(n: &NodeFacts, cmd: &str) -> String {
     }
 }
 
-/// Where the jobs keep the package manager's download cache, and the env
-/// that points it there. It lives inside the checkout because GitLab caches
-/// must live inside the project directory.
-fn dependency_cache(n: &NodeFacts) -> (Vec<(&'static str, &'static str)>, &'static str) {
+/// Where the jobs keep the package manager's download cache. It lives inside
+/// the checkout because GitLab caches must live inside the project directory.
+///
+/// There the project's own scripts come across it: `prettier --check .` and
+/// `eslint .` walk into any directory they aren't told to skip, pnpm's store
+/// has executables without an extension that prettier takes for scripts, and
+/// bun's cache holds every package unpacked. On a developer's machine the
+/// cache is under $HOME, so only CI would fail. A directory by the name of
+/// `node_modules` is one that JavaScript tools skip at any depth.
+const CACHE_DIR: &str = ".node-cache/node_modules";
+
+/// The environment that points the package manager at [`CACHE_DIR`]
+fn cache_env(n: &NodeFacts) -> Vec<(&'static str, &'static str)> {
     match n.package_manager {
-        NodePackageManager::Npm => (vec![("npm_config_cache", ".npm-cache")], ".npm-cache/"),
+        NodePackageManager::Npm => vec![("npm_config_cache", CACHE_DIR)],
         // Modern ignores cacheFolder entirely while enableGlobalCache is on
         // (its default), and puts the cache under $HOME instead — where no
         // backend can cache it. Turning that off makes YARN_CACHE_FOLDER
         // count again.
-        NodePackageManager::Yarn if n.yarn_berry => (
-            vec![
-                ("YARN_ENABLE_GLOBAL_CACHE", "false"),
-                ("YARN_CACHE_FOLDER", ".yarn-cache"),
-            ],
-            ".yarn-cache/",
-        ),
-        NodePackageManager::Yarn => (vec![("YARN_CACHE_FOLDER", ".yarn-cache")], ".yarn-cache/"),
-        NodePackageManager::Pnpm => (vec![], ".pnpm-store/"),
-        NodePackageManager::Bun => (vec![("BUN_INSTALL_CACHE_DIR", ".bun-cache")], ".bun-cache/"),
+        NodePackageManager::Yarn if n.yarn_berry => vec![
+            ("YARN_ENABLE_GLOBAL_CACHE", "false"),
+            ("YARN_CACHE_FOLDER", CACHE_DIR),
+        ],
+        NodePackageManager::Yarn => vec![("YARN_CACHE_FOLDER", CACHE_DIR)],
+        // Takes it as an option of the install command
+        NodePackageManager::Pnpm => vec![],
+        NodePackageManager::Bun => vec![("BUN_INSTALL_CACHE_DIR", CACHE_DIR)],
     }
 }
 
 /// Base job with the per-manager shell and the dependency cache
 fn base_job(id: &str, name: &str, stage: Stage, timeout: u32, n: &NodeFacts) -> Job {
-    let (cache_env, cache_path) = dependency_cache(n);
     let mut job = Job::new(id, name, stage)
         .with_shell(shell(n, package(n)))
         .with_timeout(timeout)
-        .with_cache("node-cache", vec![cache_path.to_string()]);
-    for (key, value) in cache_env {
+        .with_cache("node-cache", vec![format!("{CACHE_DIR}/")]);
+    for (key, value) in cache_env(n) {
         job = job.with_env(key, value);
     }
     job
@@ -329,22 +335,14 @@ impl Rule for NodeTypecheck {
     }
 }
 
-/// `prettier --check .`, minus the dependency cache the install step just
-/// filled inside the checkout.
+/// `prettier --check .`, minus the pipeline files cibox manages.
 ///
-/// Prettier skips only `node_modules` and VCS directories on its own, so it
-/// would otherwise walk into the cache: pnpm's store keeps a minified
-/// `*-index.json` per package and bun's holds every package unpacked, and
-/// none of that is formatted to the project's style. On a developer's
-/// machine the cache lives under $HOME, so only CI tripped over it.
-///
-/// It also skips the pipeline files cibox manages. Prettier formats YAML,
-/// and its style (indented block sequences, double quotes) is not the one
-/// cibox writes, so a fresh `cibox update` would otherwise produce a
-/// pipeline whose own fmt job fails on it. Formatting them with prettier
-/// wouldn't help either: the next `cibox update` rewrites the managed jobs
-/// in cibox's style again. Every platform's files are listed, since a rule
-/// doesn't know which platforms it is being generated for.
+/// Prettier formats YAML, and its style (indented block sequences, double
+/// quotes) is not the one cibox writes, so a fresh `cibox update` would
+/// otherwise produce a pipeline whose own fmt job fails on it. Formatting them
+/// with prettier wouldn't help either: the next `cibox update` rewrites the
+/// managed jobs in cibox's style again. Every platform's files are listed,
+/// since a rule doesn't know which platforms it is being generated for.
 ///
 /// Nor does it check pnpm's lockfile, the only one prettier doesn't skip on
 /// its own: pnpm writes it with single quotes and blank lines prettier wants
@@ -353,8 +351,7 @@ impl Rule for NodeTypecheck {
 /// And it skips the submodules, which the install step may need: their code
 /// is formatted to the style of another project.
 fn prettier_check(n: &NodeFacts, facts: &ProjectFacts) -> String {
-    let (_, cache_path) = dependency_cache(n);
-    let mut command = format!("prettier --check . '!{cache_path}**'");
+    let mut command = "prettier --check .".to_string();
     for path in Platform::all().iter().flat_map(Platform::managed_paths) {
         command.push_str(&format!(" '!{}'", path.display()));
     }
@@ -873,7 +870,7 @@ mod tests {
         assert!(
             commands
                 .iter()
-                .any(|c| c.starts_with("yarn exec prettier --check . '!.yarn-cache/**'")),
+                .any(|c| c.starts_with("yarn exec prettier --check .")),
             "{commands:?}"
         );
         for command in &commands {
@@ -893,36 +890,44 @@ mod tests {
         assert!(
             commands
                 .iter()
-                .any(|c| c.starts_with("./node_modules/.bin/prettier --check . '!.yarn-cache/**'")),
+                .any(|c| c.starts_with("./node_modules/.bin/prettier --check .")),
             "{commands:?}"
         );
     }
 
     #[test]
-    fn test_prettier_skips_the_dependency_cache() {
-        // Every manager's cache lives inside the checkout so the backends can
-        // archive it, and prettier only skips node_modules on its own: pnpm's
-        // store and bun's unpacked packages would fail `--check` on files that
-        // aren't the project's
-        for (lockfile, cache) in [
-            ("package-lock.json", ".npm-cache/"),
-            ("pnpm-lock.yaml", ".pnpm-store/"),
-            ("bun.lockb", ".bun-cache/"),
-            ("yarn.lock", ".yarn-cache/"),
+    fn test_dependency_cache_is_where_javascript_tools_do_not_look() {
+        // The project's own scripts run beside the cache, and only the name
+        // `node_modules` keeps `prettier --check .` and `eslint .` out of it
+        let cache = ".node-cache/node_modules";
+        for (lockfile, variable) in [
+            ("package-lock.json", Some("npm_config_cache")),
+            ("pnpm-lock.yaml", None),
+            ("bun.lockb", Some("BUN_INSTALL_CACHE_DIR")),
+            ("yarn.lock", Some("YARN_CACHE_FOLDER")),
         ] {
-            let facts = facts_with(&[
-                ("package.json", r#"{"devDependencies": {"prettier": "^3"}}"#),
-                (".prettierrc", "{}"),
-                (lockfile, ""),
-            ]);
-            let job = &NodeFmt.jobs(&facts)[0];
-            assert_eq!(job.cache.as_ref().unwrap().paths, vec![cache.to_string()]);
-            let check = job.command("Check formatting");
-            assert!(
-                check.contains(&format!("prettier --check . '!{cache}**'")),
-                "{lockfile}: {check}"
-            );
-            // Prettier skips the other managers' lockfiles by itself
+            let facts = facts_with(&[("package.json", "{}"), (lockfile, "")]);
+            let job = &NodeLint.jobs(&facts)[0];
+            assert_eq!(job.cache.as_ref().unwrap().paths, vec![format!("{cache}/")]);
+            match variable {
+                Some(variable) => {
+                    let env = (variable.to_string(), cache.to_string());
+                    assert!(job.env.contains(&env), "{lockfile}: {:?}", job.env);
+                }
+                None => {
+                    let install = job.command("Install dependencies");
+                    assert!(install.ends_with(&format!(" --store-dir {cache}")), "{install}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_prettier_skips_pnpms_lockfile() {
+        // Prettier skips the other managers' lockfiles by itself
+        for lockfile in ["package-lock.json", "pnpm-lock.yaml", "bun.lockb", "yarn.lock"] {
+            let facts = facts_with(&[("package.json", "{}"), (lockfile, "")]);
+            let check = NodeFmt.jobs(&facts)[0].command("Check formatting").to_string();
             assert_eq!(
                 check.contains(" '!pnpm-lock.yaml'"),
                 lockfile == "pnpm-lock.yaml",
@@ -971,7 +976,7 @@ mod tests {
         let job = &NodeTest::default().jobs(&berry_facts())[0];
         assert_eq!(
             job.cache.as_ref().unwrap().paths,
-            vec![".yarn-cache/".to_string()]
+            vec![format!("{CACHE_DIR}/")]
         );
         let env = |key: &str| {
             job.env
@@ -980,7 +985,7 @@ mod tests {
                 .map(|(_, v)| v.as_str())
         };
         assert_eq!(env("YARN_ENABLE_GLOBAL_CACHE"), Some("false"));
-        assert_eq!(env("YARN_CACHE_FOLDER"), Some(".yarn-cache"));
+        assert_eq!(env("YARN_CACHE_FOLDER"), Some(CACHE_DIR));
 
         // Classic has no global cache to turn off
         let job = &NodeTest::default().jobs(&classic_facts())[0];
