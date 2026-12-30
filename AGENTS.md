@@ -86,7 +86,9 @@ Rust crate to build, on the official rust image, installs a JDK with apt-get,
 and installs the Android SDK at job runtime into a cached directory inside
 the checkout — it is multiple GB — the same reasoning that relocates
 CARGO_HOME into the checkout in the rust rules. Docker jobs need a daemon,
-not tools: see "Platform selection and managed files" below.
+not tools: see "Platform selection and managed files" below. The Linux wheel
+job of `python-release` is one of them, and installs Python itself where the
+docker host has none.
 
 ## Generated pipeline behavior
 
@@ -178,6 +180,44 @@ replaces it with the release on PyPI if a test requirement needs a newer one,
 and the job tests that release. So `python-test` clones the full history of such
 a project. It is detected from `[build-system] requires`, `[tool.pdm.version]`
 or `setup.py`.
+
+### PyPI releases
+
+`python-release` builds a pure Python package with `python -m build` and
+uploads the wheel and the source distribution. A package with a compiled
+extension module needs a wheel per platform, and PyPI refuses the one that
+command makes on Linux. Such a package is detected from `[build-system]
+requires` (maturin, setuptools-rust, Cython, cffi, pybind11, nanobind,
+scikit-build, meson-python), from `ext_modules` and the like in `setup.py`,
+from `[tool.setuptools] ext-modules`, or from a `[tool.cibuildwheel]` table.
+[cibuildwheel](https://cibuildwheel.pypa.io) builds its wheels:
+
+| Job                      | Wheels                                    | Platforms   |
+| ------------------------ | ----------------------------------------- | ----------- |
+| `python-release-linux`   | manylinux and musllinux, x86_64 and arm64 | all         |
+| `python-release-macos`   | x86_64 and arm64                          | GitHub only |
+| `python-release-windows` | AMD64                                     | GitHub only |
+
+Only GitHub brings macOS and Windows runners. On the other platforms those
+jobs are left out (`Job::hosted_only`), and users of these systems compile the
+source distribution.
+
+Each job uploads its own wheels, and `python-release` uploads the source
+distribution when all of them are done. Until then pip gives a user whose
+wheel is missing the previous release, instead of compiling the new one. If a
+job fails, some wheels of the release are out already. Running it again
+completes the release, since files that are on PyPI are skipped.
+
+`[tool.cibuildwheel]` in `pyproject.toml` configures the builds: Python
+versions to skip, libraries to install in the container, tests to run. The
+jobs set two options themselves, `archs` and, for a Rust extension on Linux, a
+`before-all` that installs Rust, and neither when the project sets it. A
+project with a `before-all` of its own installs Rust there.
+
+The Linux job is a docker job, so it needs what those need on each platform
+(see "Platform selection and managed files"), and builds arm64 under
+emulation. That is slow: a large project can take hours, and the jobs time out
+after six. `archs` or `skip` shortens it.
 
 ### VHS recordings
 
@@ -274,7 +314,8 @@ declares), so nothing is cached between docker jobs.
 
 ### Dev shells and the cibox image
 
-Every job except the docker jobs, `android-build` and `aur-release` runs in
+Every job except the docker jobs, the wheel jobs of `python-release`,
+`android-build` and `aur-release` runs in
 the cibox image and takes its tools from a nix dev shell, on every platform:
 
 ```yaml

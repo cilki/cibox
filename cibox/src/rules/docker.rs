@@ -111,6 +111,14 @@ impl Rule for DockerBuild {
 /// pushes a versioned tag starts with this.
 const READ_VERSION: &str = "version=\"$(git describe --tags --exact-match)\"; ";
 
+/// Lets the daemon run containers of foreign architectures
+pub(crate) fn set_up_qemu() -> Step {
+    Step::run(
+        "Set up QEMU",
+        "docker run --privileged --rm tonistiigi/binfmt --install all",
+    )
+}
+
 /// Push the images to a registry when a version tag is pushed. Each image is
 /// pushed under two tags: `latest` and the name of the git tag — folded into
 /// the tag its name already carries, if it carries one at all. All images are
@@ -241,10 +249,7 @@ impl DockerRelease {
         let mut steps = Vec::new();
         // QEMU is only needed to emulate foreign architectures
         if linux.iter().any(|p| docker_platform::needs_emulation(p)) {
-            steps.push(Step::run(
-                "Set up QEMU",
-                "docker run --privileged --rm tonistiigi/binfmt --install all",
-            ));
+            steps.push(set_up_qemu());
         }
         steps.push(Step::run("Set up buildx", "docker buildx create --use"));
         let platform_list = linux.join(",");

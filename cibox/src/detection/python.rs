@@ -102,6 +102,12 @@ pub struct PythonFacts {
     /// Building the project compiles a Rust extension module, with maturin or
     /// setuptools-rust
     pub has_rust_extension: bool,
+    /// Building the project compiles an extension module in any language, so
+    /// its wheels are for one platform each, see [`has_extension`]
+    pub has_extension: bool,
+    /// The options `[tool.cibuildwheel]` sets, as `archs`, or as `linux.archs`
+    /// for one in the table of a single platform
+    pub cibuildwheel_options: Vec<String>,
 }
 
 /// Directories visited looking for a test file before giving up and
@@ -306,6 +312,53 @@ fn version_from_git(path: &Path, pyproject: Option<&toml::Table>) -> bool {
         })
 }
 
+/// Build requirements that are only there to compile Rust
+const RUST_BUILDERS: [&str; 2] = ["maturin", "setuptools-rust"];
+
+/// Build requirements that are only there to compile C, C++ or Cython
+const C_BUILDERS: [&str; 7] = [
+    "cffi",
+    "cython",
+    "meson-python",
+    "nanobind",
+    "pybind11",
+    "scikit-build",
+    "scikit-build-core",
+];
+
+/// Whether building the project at `path` compiles an extension module: it
+/// requires a tool for that, declares the module to setuptools, or configures
+/// cibuildwheel, which refuses a project without one.
+fn has_extension(path: &Path, pyproject: Option<&toml::Table>) -> bool {
+    let configured = pyproject.is_some_and(|table| {
+        tool(table, "cibuildwheel").is_some()
+            || tool(table, "setuptools").is_some_and(|s| s.get("ext-modules").is_some())
+    });
+    configured
+        || build_requires(pyproject, &RUST_BUILDERS)
+        || build_requires(pyproject, &C_BUILDERS)
+        || fs::read_to_string(path.join("setup.py")).is_ok_and(|setup| {
+            ["ext_modules", "cffi_modules", "rust_extensions"]
+                .iter()
+                .any(|argument| setup.contains(argument))
+        })
+}
+
+/// See [`PythonFacts::cibuildwheel_options`]
+fn cibuildwheel_options(pyproject: Option<&toml::Table>) -> Vec<String> {
+    let table = pyproject.and_then(|table| tool(table, "cibuildwheel")?.as_table());
+    let mut options = Vec::new();
+    for (key, value) in table.into_iter().flatten() {
+        match value.as_table() {
+            Some(platform) if matches!(key.as_str(), "linux" | "macos" | "windows") => {
+                options.extend(platform.keys().map(|option| format!("{key}.{option}")));
+            }
+            _ => options.push(key.clone()),
+        }
+    }
+    options
+}
+
 pub(super) fn gather(path: &Path) -> Option<PythonFacts> {
     let has_pyproject = path.join("pyproject.toml").is_file();
     let has_setup_py = path.join("setup.py").is_file();
@@ -444,7 +497,9 @@ pub(super) fn gather(path: &Path) -> Option<PythonFacts> {
         test_requirements: test_requirements_file(path),
         has_tests,
         version_from_git,
-        has_rust_extension: build_requires(pyproject.as_ref(), &["maturin", "setuptools-rust"]),
+        has_rust_extension: build_requires(pyproject.as_ref(), &RUST_BUILDERS),
+        has_extension: has_extension(path, pyproject.as_ref()),
+        cibuildwheel_options: cibuildwheel_options(pyproject.as_ref()),
     })
 }
 
@@ -882,6 +937,42 @@ mod tests {
                 pyproject_facts(&format!("[build-system]\nrequires = [\"wheel\", \"{requirement}\"]\n"));
             assert_eq!(facts.has_rust_extension, expected, "{requirement}");
         }
+    }
+
+    #[test]
+    fn test_extension_is_found_in_the_build_definition() {
+        let extension = |file: &str, contents: &str| {
+            let dir = tempdir().unwrap();
+            fs::write(dir.path().join(file), contents).unwrap();
+            gather(dir.path()).unwrap().has_extension
+        };
+        for requirement in ["maturin>=1", "Cython>=3", "scikit_build_core", "pybind11~=2.13"] {
+            let pyproject = format!("[build-system]\nrequires = [\"wheel\", \"{requirement}\"]\n");
+            assert!(extension("pyproject.toml", &pyproject), "{requirement}");
+        }
+        assert!(extension("pyproject.toml", "[tool.cibuildwheel]\nskip = \"pp*\"\n"));
+        assert!(extension(
+            "pyproject.toml",
+            "[[tool.setuptools.ext-modules]]\nname = \"p._p\"\nsources = [\"p.c\"]\n"
+        ));
+        assert!(extension("setup.py", "setup(ext_modules=[Extension('p', ['p.c'])])\n"));
+
+        assert!(!extension("pyproject.toml", HATCHLING));
+        assert!(!extension("setup.py", "setup(packages=['p'])\n"));
+        // Needed to run the project, not to build it
+        assert!(!extension("pyproject.toml", "[project]\nname = \"p\"\ndependencies = [\"cffi\"]\n"));
+    }
+
+    #[test]
+    fn test_cibuildwheel_options_are_listed_with_their_platform() {
+        let facts = pyproject_facts(
+            "[tool.cibuildwheel]\nskip = \"pp*\"\nenvironment = { A = \"1\" }\n\
+             [tool.cibuildwheel.linux]\nbefore-all = \"make\"\n",
+        );
+        let mut options = facts.cibuildwheel_options;
+        options.sort();
+        assert_eq!(options, ["environment", "linux.before-all", "skip"]);
+        assert!(pyproject_facts(HATCHLING).cibuildwheel_options.is_empty());
     }
 
     /// pytest exits 5 when it collects nothing, so a project without tests

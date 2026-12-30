@@ -521,6 +521,7 @@ fn lower_job(job: &Job, gate: TagGate, platform: Platform) -> GitHubJob {
             .map(|_| format!("{} (${{{{ matrix.version }}}})", job.name)),
         runs_on: match job.runs_on {
             RunnerOs::Linux => "ubuntu-latest",
+            RunnerOs::MacOs => "macos-latest",
             RunnerOs::Windows => "windows-latest",
         }
         .to_string(),

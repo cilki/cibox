@@ -7,7 +7,7 @@ pub use merge::{merge_file, Counts, MergeOutcome};
 
 use crate::config::Platform;
 use crate::error::Result;
-use crate::ir::Job;
+use crate::ir::{Job, RunnerOs};
 use crate::platforms::circleci::lower::lower_circleci;
 use crate::platforms::github::lower::lower_github;
 pub use crate::platforms::github::lower::WorkflowKind;
@@ -78,7 +78,10 @@ pub struct PlannedFile {
 /// what lets `update` prune cibox's jobs out of an existing pipeline. The
 /// command rejects a resolution that leaves nothing to write or prune itself.
 pub fn plan(resolved: &[ResolvedRule], platform: Platform) -> Result<Vec<PlannedFile>> {
-    let jobs = enabled_jobs(resolved);
+    let mut jobs = enabled_jobs(resolved);
+    if platform != Platform::GitHub {
+        leave_out_hosted(&mut jobs);
+    }
 
     match platform {
         Platform::GitHub | Platform::Gitea => {
@@ -103,7 +106,7 @@ pub fn plan(resolved: &[ResolvedRule], platform: Platform) -> Result<Vec<Planned
             ])
         }
         Platform::GitLab | Platform::CircleCI => {
-            if let Some(job) = jobs.iter().find(|j| j.runs_on == crate::ir::RunnerOs::Windows) {
+            if let Some(job) = jobs.iter().find(|j| j.runs_on == RunnerOs::Windows) {
                 bail!(
                     "job '{}' needs a Windows runner, which is only supported on GitHub/Gitea; \
                      remove \"windows/amd64\" from docker_release.platforms or switch platform",
@@ -116,6 +119,17 @@ pub fn plan(resolved: &[ResolvedRule], platform: Platform) -> Result<Vec<Planned
                 kind: WorkflowKind::Ci,
             }])
         }
+    }
+}
+
+/// Drop the jobs that only run on a hosted runner the platform doesn't have
+/// (see [`Job::hosted_only`]), and every reference to them
+fn leave_out_hosted(jobs: &mut Vec<Job>) {
+    let (left_out, kept): (Vec<Job>, Vec<Job>) =
+        std::mem::take(jobs).into_iter().partition(|job| job.hosted_only);
+    *jobs = kept;
+    for job in jobs {
+        job.needs.retain(|id| left_out.iter().all(|other| other.id != *id));
     }
 }
 
@@ -610,6 +624,42 @@ mod tests {
         // GitHub and Gitea are fine
         outputs(&resolved, Platform::GitHub).unwrap();
         outputs(&resolved, Platform::Gitea).unwrap();
+    }
+
+    /// A job for a runner only GitHub has would refuse to generate on GitLab
+    /// and CircleCI, and wait forever on Gitea, along with the job needing it
+    #[test]
+    fn test_hosted_jobs_are_left_out_where_there_is_no_runner() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("pyproject.toml"),
+            "[build-system]\nrequires = [\"maturin\"]\n[project]\nname = \"p\"\n",
+        )
+        .unwrap();
+        let facts = crate::detection::gather_facts(dir.path());
+        let resolved = resolve(&facts, &CiboxConfig::default());
+
+        for platform in Platform::all() {
+            let release = plan(&resolved, platform).unwrap().pop().unwrap();
+            let sdist = release.jobs.iter().find(|j| j.id == "python-release").unwrap();
+            let expected: &[&str] = match platform {
+                Platform::GitHub => {
+                    &["python-release-linux", "python-release-macos", "python-release-windows"]
+                }
+                _ => &["python-release-linux"],
+            };
+            assert_eq!(sdist.needs, expected, "{platform:?}");
+            let wheels: Vec<&str> = release
+                .jobs
+                .iter()
+                .map(|j| j.id.as_str())
+                .filter(|id| id.starts_with("python-release-"))
+                .collect();
+            assert_eq!(wheels, expected, "{platform:?}");
+
+            let yaml = render_file(platform, &release).unwrap();
+            assert_eq!(yaml.contains("macos-latest"), platform == Platform::GitHub, "{yaml}");
+        }
     }
 
     #[test]

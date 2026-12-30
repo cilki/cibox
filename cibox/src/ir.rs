@@ -34,13 +34,14 @@ impl Stage {
     }
 }
 
-/// Operating system of the runner a job needs. Windows is honored only by
-/// GitHub/Gitea lowering (`runs-on: windows-latest`); the other platforms
-/// refuse to generate windows jobs.
+/// Operating system of the runner a job needs. Anything but Linux is honored
+/// only by GitHub/Gitea lowering (`runs-on: windows-latest`); the other
+/// platforms refuse to generate such a job, unless it is [`Job::hosted_only`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RunnerOs {
     #[default]
     Linux,
+    MacOs,
     Windows,
 }
 
@@ -381,8 +382,12 @@ pub struct Job {
     pub permissions: Vec<(String, String)>,
     /// Ids of other jobs this one depends on
     pub needs: Vec<String>,
-    /// Runner operating system; Linux unless the job can only run on Windows
+    /// Runner operating system; Linux unless the job can only run on another
     pub runs_on: RunnerOs,
+    /// Leave the job out, and out of the `needs` of others, where the platform
+    /// doesn't bring a runner for `runs_on`. Only GitHub does for macOS and
+    /// Windows: a Gitea job waits forever for a runner nobody registered.
+    pub hosted_only: bool,
 }
 
 impl Job {
@@ -408,6 +413,7 @@ impl Job {
             permissions: Vec::new(),
             needs: Vec::new(),
             runs_on: RunnerOs::default(),
+            hosted_only: false,
         }
     }
 
@@ -519,6 +525,13 @@ impl Job {
 
     pub fn on_windows(mut self) -> Self {
         self.runs_on = RunnerOs::Windows;
+        self
+    }
+
+    /// Run on `os` where the platform has a runner for it, and nowhere else
+    pub fn on_hosted(mut self, os: RunnerOs) -> Self {
+        self.runs_on = os;
+        self.hosted_only = true;
         self
     }
 }

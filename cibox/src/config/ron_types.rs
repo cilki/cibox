@@ -57,7 +57,10 @@ pub struct CiboxConfig {
     /// Check code formatting with ruff
     #[serde(skip_serializing_if = "is_default")]
     pub python_fmt: RuleToggle,
-    /// Build and upload to PyPI on version tags (requires TWINE_PASSWORD)
+    /// Build and upload to PyPI on version tags (requires TWINE_PASSWORD). A
+    /// package with a compiled extension gets wheels built by cibuildwheel, for
+    /// Linux and, on GitHub, macOS and Windows. Configure them in pyproject.toml's
+    /// `[tool.cibuildwheel]`.
     #[serde(skip_serializing_if = "is_default")]
     pub python_release: RuleToggle,
     /// Run go test on every push. Accepts Go versions as "1.x", e.g. "1.26":

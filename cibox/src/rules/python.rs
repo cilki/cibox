@@ -1,6 +1,6 @@
-use super::{nearest_package, rust, with_versions, Rule};
+use super::{docker, nearest_package, rust, with_versions, Rule};
 use crate::detection::{Installer, ProjectFacts};
-use crate::ir::{Job, Shell, Stage, Step};
+use crate::ir::{Job, RunnerOs, Shell, Stage, Step};
 use pep440_rs::{release_specifiers_to_ranges, VersionSpecifier, VersionSpecifiers};
 
 /// The Python 3 minors to choose from and their nixpkgs attributes, oldest
@@ -487,12 +487,144 @@ impl Rule for PythonFmt {
     }
 }
 
-/// Publish to PyPI when a version tag is pushed
+/// Installs cibuildwheel and twine into a virtualenv of their own. The jobs
+/// that build wheels run on a docker host or a macOS runner, whose `python3`
+/// may refuse to install packages (PEP 668). The `docker` image GitLab and
+/// Gitea jobs run in is Alpine without Python, and CircleCI's has Python
+/// without `venv`.
+///
+/// The `uv` extra is for a project that has cibuildwheel build with uv, which
+/// it takes from the host on macOS and Windows.
+const INSTALL_WHEEL_TOOLS: &str = "if command -v apk >/dev/null; then apk add --no-cache python3; \
+     elif ! python3 -c 'import ensurepip' 2>/dev/null; then \
+     sudo apt-get update && sudo apt-get install -y python3-venv; fi && \
+     python3 -m venv \"$HOME/.cibox-venv\" && \
+     \"$HOME/.cibox-venv/bin/pip\" install 'cibuildwheel[uv]' twine";
+
+/// Installs Rust in the container cibuildwheel builds Linux wheels in, which
+/// has a C toolchain only. The links put cargo on PATH without setting
+/// cibuildwheel's `environment`, which would replace the project's own.
+const INSTALL_RUST_IN_CONTAINER: &str =
+    "curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal \
+     && ln -s \"$HOME\"/.cargo/bin/* /usr/local/bin/";
+
+/// Publish to PyPI when a version tag is pushed.
+///
+/// A project with an extension module needs a wheel per platform, and PyPI
+/// refuses one that `python -m build` made on Linux: its tag (`linux_x86_64`)
+/// promises nothing about the libraries it was linked against. cibuildwheel
+/// builds Linux wheels in the manylinux and musllinux containers, whose
+/// libraries are old enough, and runs on macOS and Windows for theirs.
+///
+/// Each of those jobs uploads its own wheels, and the source distribution goes
+/// last. pip prefers an older release with a wheel to a newer one without
+/// anything it can install, so until then no user is left to compile the
+/// project because their wheel wasn't there yet. When a job fails, running it
+/// again completes the release: files PyPI already has are skipped.
 pub struct PythonRelease;
+
+impl PythonRelease {
+    /// A job that uploads to PyPI
+    fn release_job(&self, suffix: &str, name: &str, timeout: u32, steps: Vec<Step>) -> Job {
+        Job::new(format!("{}{suffix}", self.id()), name, Stage::Deploy)
+            .with_timeout(timeout)
+            .tags_only()
+            .with_env("TWINE_USERNAME", "__token__")
+            .with_secrets(vec!["TWINE_PASSWORD".to_string()])
+            .with_steps(steps)
+    }
+
+    /// The jobs that build and upload the wheels, one per operating system.
+    ///
+    /// What `[tool.cibuildwheel]` says stays in effect. Its environment
+    /// variables override it, so a job sets none for an option that is there.
+    fn wheel_jobs(&self, facts: &ProjectFacts) -> Vec<Job> {
+        let rust = has_rust_extension(facts);
+        let configured = |os: &str, option: &str| {
+            facts.python.as_ref().is_some_and(|py| {
+                let for_os = format!("{os}.{option}");
+                py.cibuildwheel_options.iter().any(|o| *o == option || *o == for_os)
+            })
+        };
+        // The architectures current machines have. By default cibuildwheel
+        // builds for the runner's own, and for 32-bit Windows.
+        let archs = |os: &str, archs: &str| {
+            if configured(os, "archs") {
+                String::new()
+            } else {
+                format!("CIBW_ARCHS='{archs}' ")
+            }
+        };
+        let build = |variables: String, cibuildwheel: &str| {
+            Step::run("Build wheels", format!("{variables}{cibuildwheel} --output-dir wheelhouse"))
+        };
+        let upload = |python: &str| {
+            Step::run(
+                "Upload to PyPI",
+                format!("{python} -m twine upload --skip-existing wheelhouse/*"),
+            )
+        };
+        const PYTHON: &str = "\"$HOME/.cibox-venv/bin/python\"";
+        let cibuildwheel = format!("{PYTHON} -m cibuildwheel");
+
+        let mut variables = archs("linux", "x86_64 aarch64");
+        if rust && !configured("linux", "before-all") {
+            variables += &format!("CIBW_BEFORE_ALL='{INSTALL_RUST_IN_CONTAINER}' ");
+        }
+        let linux = vec![
+            Step::checkout(),
+            docker::set_up_qemu(),
+            Step::run("Install build tools", INSTALL_WHEEL_TOOLS),
+            build(variables, &cibuildwheel),
+            upload(PYTHON),
+        ];
+
+        // GitHub's macOS and Windows runners have rustup, with the target of
+        // the machine itself
+        let mut macos = vec![Step::checkout()];
+        if rust {
+            macos.push(Step::run(
+                "Install Rust targets",
+                "rustup target add x86_64-apple-darwin aarch64-apple-darwin",
+            ));
+        }
+        macos.extend([
+            Step::run("Install build tools", INSTALL_WHEEL_TOOLS),
+            build(archs("macos", "x86_64 arm64"), &cibuildwheel),
+            upload(PYTHON),
+        ]);
+
+        let windows = vec![
+            Step::checkout(),
+            Step::run("Install build tools", "python -m pip install 'cibuildwheel[uv]' twine"),
+            build(archs("windows", "AMD64"), "python -m cibuildwheel"),
+            upload("python"),
+        ];
+
+        // A wheel per Python version and libc, half of them under emulation,
+        // takes hours for a large project. This is the most GitHub allows.
+        let job = |suffix: &str, os: &str, steps| {
+            self.release_job(suffix, &format!("PyPI wheels ({os})"), 360, steps)
+        };
+        vec![
+            job("-linux", "Linux", linux).with_docker(),
+            job("-macos", "macOS", macos).on_hosted(RunnerOs::MacOs),
+            job("-windows", "Windows", windows).on_hosted(RunnerOs::Windows),
+        ]
+    }
+}
 
 impl Rule for PythonRelease {
     fn id(&self) -> &'static str {
         "python-release"
+    }
+
+    fn owns_job_id(&self, id: &str) -> bool {
+        // The jobs that build the wheels of a compiled package
+        id == self.id()
+            || ["-linux", "-macos", "-windows"]
+                .iter()
+                .any(|os| id.strip_prefix(self.id()) == Some(os))
     }
 
     fn name(&self) -> &'static str {
@@ -508,20 +640,27 @@ impl Rule for PythonRelease {
     }
 
     fn jobs(&self, facts: &ProjectFacts) -> Vec<Job> {
+        let compiled = facts.python.as_ref().is_some_and(|py| py.has_extension);
+        let mut jobs = if compiled { self.wheel_jobs(facts) } else { Vec::new() };
+        let (build, upload) = if compiled {
+            ("python -m build --sdist", "twine upload --skip-existing dist/*")
+        } else {
+            ("python -m build", "twine upload dist/*")
+        };
+
         let mut steps = vec![Step::checkout()];
         steps.extend(install_rust(facts));
         steps.extend([
             Step::run("Install build tools", "pip install build twine"),
-            Step::run("Build distribution", "python -m build"),
-            Step::run("Upload to PyPI", "twine upload dist/*"),
+            Step::run("Build distribution", build),
+            Step::run("Upload to PyPI", upload),
         ]);
-        vec![Job::new(self.id(), self.name(), Stage::Deploy)
+        let release = self
+            .release_job("", self.name(), 15, steps)
             .with_shell(build_shell(facts, package(facts)))
-            .with_timeout(15)
-            .tags_only()
-            .with_env("TWINE_USERNAME", "__token__")
-            .with_secrets(vec!["TWINE_PASSWORD".to_string()])
-            .with_steps(steps)]
+            .with_needs(jobs.iter().map(|job| job.id.clone()).collect());
+        jobs.push(release);
+        jobs
     }
 }
 
@@ -603,7 +742,8 @@ mod tests {
             [(package, "pip install -e ."), (&with_extra, "pip install -e '.[test]'")]
         {
             let facts = facts_with(&[("pyproject.toml", pyproject)]);
-            for job in [PythonTest::default().jobs(&facts), PythonRelease.jobs(&facts)].concat() {
+            let jobs = [PythonTest::default().jobs(&facts), PythonRelease.jobs(&facts)].concat();
+            for job in jobs.into_iter().filter(|job| job.uses_shell()) {
                 assert_eq!(job.steps[1], rust, "{}", job.id);
                 let shell = job.shell.unwrap();
                 assert_eq!(shell.packages, ["python312", "rustup", "pkg-config"], "{}", job.id);
@@ -1249,6 +1389,77 @@ mod tests {
         assert!(jobs[0]
             .env
             .contains(&("TWINE_USERNAME".to_string(), "__token__".to_string())));
+    }
+
+    const MATURIN: &str = "[build-system]\nrequires = [\"maturin>=1,<2\"]\n\
+                           build-backend = \"maturin\"\n[project]\nname = \"p\"\n";
+    const CYTHON: &str = "[build-system]\nrequires = [\"setuptools\", \"cython\"]\n\
+                          [project]\nname = \"p\"\n";
+
+    fn release_jobs(pyproject: &str) -> Vec<Job> {
+        PythonRelease.jobs(&facts_with(&[("pyproject.toml", pyproject)]))
+    }
+
+    /// PyPI refuses the wheel `python -m build` makes of an extension module
+    #[test]
+    fn test_compiled_package_gets_a_wheel_job_per_system() {
+        let jobs = release_jobs(CYTHON);
+        let ids: Vec<&str> = jobs.iter().map(|job| job.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["python-release-linux", "python-release-macos", "python-release-windows", "python-release"]
+        );
+        for job in &jobs {
+            assert!(job.tags_only, "{}", job.id);
+            assert_eq!(job.secrets, ["TWINE_PASSWORD"], "{}", job.id);
+            // A job run again after a failure finds some of its files there
+            assert!(job.command("Upload to PyPI").contains("--skip-existing"), "{}", job.id);
+        }
+        let [linux, macos, windows, sdist] = &jobs[..] else { unreachable!() };
+        assert!(linux.needs_docker && !linux.hosted_only);
+        assert_eq!((macos.runs_on, macos.hosted_only), (RunnerOs::MacOs, true));
+        assert_eq!((windows.runs_on, windows.hosted_only), (RunnerOs::Windows, true));
+        assert!(linux.command("Build wheels").starts_with("CIBW_ARCHS='x86_64 aarch64' "));
+        assert!(!linux.command("Build wheels").contains("rustup"));
+
+        // The source goes last: with it there and a wheel missing, pip
+        // compiles the project on the user's machine
+        assert_eq!(sdist.needs, ids[..3]);
+        assert_eq!(sdist.command("Build distribution"), "python -m build --sdist");
+    }
+
+    #[test]
+    fn test_pure_package_is_released_in_one_job() {
+        let jobs = release_jobs(PACKAGE);
+        assert_eq!(jobs.len(), 1);
+        assert!(jobs[0].needs.is_empty());
+        assert_eq!(jobs[0].command("Build distribution"), "python -m build");
+        assert_eq!(jobs[0].command("Upload to PyPI"), "twine upload dist/*");
+    }
+
+    #[test]
+    fn test_wheels_of_a_rust_extension_get_a_toolchain() {
+        let jobs = release_jobs(MATURIN);
+        assert!(jobs[0].command("Build wheels").contains("https://sh.rustup.rs"));
+        assert!(jobs[1].command("Install Rust targets").contains("x86_64-apple-darwin"));
+    }
+
+    /// cibuildwheel's variables win over pyproject.toml, so a job that set
+    /// one the project configures would undo it
+    #[test]
+    fn test_the_projects_cibuildwheel_options_are_left_alone() {
+        let build = |config: &str| -> Vec<String> {
+            release_jobs(&format!("{MATURIN}{config}"))[..3]
+                .iter()
+                .map(|job| job.command("Build wheels").to_string())
+                .collect()
+        };
+        let all = build("[tool.cibuildwheel]\narchs = \"native\"\nbefore-all = \"make\"\n");
+        assert!(all.iter().all(|command| !command.contains("CIBW_")), "{all:?}");
+
+        let linux = build("[tool.cibuildwheel.linux]\narchs = \"native\"\n");
+        assert!(!linux[0].contains("CIBW_ARCHS") && linux[0].contains("CIBW_BEFORE_ALL"));
+        assert!(linux[1].contains("CIBW_ARCHS") && linux[2].contains("CIBW_ARCHS"));
     }
 
     /// A `uv init` application has nothing to publish: uploading it would
