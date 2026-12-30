@@ -1,5 +1,5 @@
 use configparser::ini::Ini;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -28,6 +28,54 @@ pub enum Installer {
     PipDependencies,
     /// `pip install .`
     Pip,
+}
+
+/// A static type checker
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeChecker {
+    Mypy,
+    Pyright,
+}
+
+impl TypeChecker {
+    /// Its name on PyPI, which is also its command
+    pub fn name(self) -> &'static str {
+        match self {
+            TypeChecker::Mypy => "mypy",
+            TypeChecker::Pyright => "pyright",
+        }
+    }
+}
+
+/// Where a project can declare requirements apart from its own
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetKind {
+    Extra,
+    /// A PEP 735 `[dependency-groups]` group
+    Group,
+    /// A `[tool.poetry.group.<name>]`
+    PoetryGroup,
+    /// A requirements file, named by its path relative to the project root
+    File,
+}
+
+/// A named set of requirements
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequirementSet {
+    pub kind: SetKind,
+    pub name: String,
+}
+
+/// How a project is type-checked
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeChecking {
+    pub checker: TypeChecker,
+    /// The configuration says what to check. mypy refuses to run without a
+    /// target there or on the command line. Pyright takes the whole project.
+    pub has_targets: bool,
+    /// Where the project lists the checker, usually beside its plugins and
+    /// the stubs the code is checked against
+    pub requirements: Option<RequirementSet>,
 }
 
 /// Facts about a Python project
@@ -89,7 +137,7 @@ pub struct PythonFacts {
     pub poetry_test_group: Option<String>,
     /// The requirements file holding the test requirements, relative to the
     /// project root (`requirements-dev.txt`, `test-requirements.txt`,
-    /// `requirements/test.txt`, …), see [`test_requirements_file`]. The
+    /// `requirements/test.txt`, …), see [`requirements_files`]. The
     /// usual home for pytest plugins in a project that keeps its
     /// dependencies in requirements files rather than in pyproject.toml.
     pub test_requirements: Option<String>,
@@ -109,6 +157,8 @@ pub struct PythonFacts {
     /// The options `[tool.cibuildwheel]` sets, as `archs`, or as `linux.archs`
     /// for one in the table of a single platform
     pub cibuildwheel_options: Vec<String>,
+    /// The type checker the project configures, see [`type_checking`]
+    pub type_checking: Option<TypeChecking>,
 }
 
 /// Directories visited looking for a test file before giving up and
@@ -194,25 +244,32 @@ fn test_set(declared: impl Fn(&str) -> bool) -> Option<String> {
         .map(|name| name.to_string())
 }
 
-/// The sections of the setup.cfg in `path`, empty if there is none to read
-fn setup_cfg(path: &Path) -> HashMap<String, HashMap<String, Option<String>>> {
+/// The sections of an ini file
+type Sections = HashMap<String, HashMap<String, Option<String>>>;
+
+/// The sections of the ini file `name` in `path`, empty if there is none to
+/// read
+fn ini_file(path: &Path, name: &str) -> Sections {
     let mut ini = Ini::new();
     // An indented line continues the value above it. Without this, each
     // requirement listed under an extra would pass for an extra of its own.
     ini.set_multiline(true);
-    fs::read_to_string(path.join("setup.cfg"))
+    fs::read_to_string(path.join(name))
         .ok()
         .and_then(|contents| ini.read(contents).ok())
         .unwrap_or_default()
 }
 
-/// The first test requirements file present in the project at `path`, by
-/// [`TEST_SETS`] name first (narrowest wins, as for extras and groups) and
+/// The requirements files present in the project at `path` for the sets
+/// `names`, by name first (narrowest wins, as for extras and groups) and
 /// then by the spellings projects use for it: `requirements-dev.txt`,
 /// `requirements_dev.txt`, `dev-requirements.txt`, `dev_requirements.txt`,
 /// and `requirements/dev.txt`.
-fn test_requirements_file(path: &Path) -> Option<String> {
-    TEST_SETS
+fn requirements_files<'a>(
+    path: &'a Path,
+    names: &'a [&'a str],
+) -> impl Iterator<Item = String> + 'a {
+    names
         .iter()
         .flat_map(|name| {
             [
@@ -223,7 +280,7 @@ fn test_requirements_file(path: &Path) -> Option<String> {
                 format!("requirements/{name}.txt"),
             ]
         })
-        .find(|file| path.join(file).is_file())
+        .filter(move |file| path.join(file).is_file())
 }
 
 /// The CPython 3 minor `.python-version` in `path` pins, see
@@ -263,6 +320,18 @@ const GIT_VERSIONERS: [&str; 9] = [
     "versioningit",
 ];
 
+/// The name of the package `requirement` asks for, as PyPI normalizes it
+fn requirement_name(requirement: &str) -> String {
+    // It ends where the extras, version or marker begin
+    requirement
+        .trim_start()
+        .split(|c: char| !c.is_ascii_alphanumeric() && !"-_.".contains(c))
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .replace(['_', '.'], "-")
+}
+
 /// Whether pyproject.toml's `[build-system]` requires one of `packages`, named
 /// as PyPI normalizes them
 fn build_requires(pyproject: &Value, packages: &[&str]) -> bool {
@@ -272,17 +341,7 @@ fn build_requires(pyproject: &Value, packages: &[&str]) -> bool {
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .any(|requirement| {
-            // The name ends where the extras, version or marker begin
-            let name = requirement
-                .trim_start()
-                .split(|c: char| !c.is_ascii_alphanumeric() && !"-_.".contains(c))
-                .next()
-                .unwrap_or_default()
-                .to_ascii_lowercase()
-                .replace(['_', '.'], "-");
-            packages.contains(&name.as_str())
-        })
+        .any(|requirement| packages.contains(&requirement_name(requirement).as_str()))
 }
 
 /// Whether building the project at `path` takes its version from the git
@@ -342,6 +401,131 @@ fn cibuildwheel_options(pyproject: &Value) -> Vec<String> {
         }
     }
     options
+}
+
+/// Whether the mypy configuration of the project at `path` says what to
+/// check, or `None` if there is none. mypy reads the first of these files
+/// that configures it.
+fn mypy_targets(path: &Path, pyproject: &Value) -> Option<bool> {
+    const TARGETS: [&str; 3] = ["files", "packages", "modules"];
+    let in_ini = |file: &str| {
+        ini_file(path, file).get("mypy").map(|section| {
+            TARGETS.iter().any(|key| {
+                section.get(*key).is_some_and(|v| v.as_ref().is_some_and(|v| !v.trim().is_empty()))
+            })
+        })
+    };
+    ["mypy.ini", ".mypy.ini"]
+        .into_iter()
+        .find(|file| path.join(file).is_file())
+        // The file may configure single modules only
+        .map(|file| in_ini(file).unwrap_or(false))
+        .or_else(|| {
+            let mypy = pyproject.pointer("/tool/mypy")?;
+            Some(TARGETS.iter().any(|key| match mypy.get(key) {
+                Some(Value::Array(targets)) => !targets.is_empty(),
+                Some(Value::String(targets)) => !targets.trim().is_empty(),
+                _ => false,
+            }))
+        })
+        .or_else(|| in_ini("setup.cfg"))
+}
+
+/// Names of requirements files that may list a type checker, besides
+/// [`TEST_SETS`]
+const TYPING_SETS: [&str; 6] = ["typing", "types", "typecheck", "mypy", "pyright", "lint"];
+
+/// Every requirement set of the project at `path`, with the names of the
+/// packages it lists. Those the test job installs come first.
+fn requirement_sets(
+    path: &Path,
+    pyproject: &Value,
+    setup_cfg: &Sections,
+) -> Vec<(RequirementSet, Vec<String>)> {
+    let table = |key: &str| pyproject.pointer(key).and_then(Value::as_object);
+    let array = |requirements: &Value| -> Vec<String> {
+        let requirements = requirements.as_array().into_iter().flatten();
+        requirements.filter_map(Value::as_str).map(requirement_name).collect()
+    };
+    let lines = |text: &str| text.lines().map(requirement_name).collect::<Vec<_>>();
+
+    let mut sets = Vec::new();
+    let mut add = |kind, name: &str, packages: Vec<String>| {
+        // The names end up in commands
+        let plain = name.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c));
+        if plain {
+            sets.push((RequirementSet { kind, name: name.to_string() }, packages));
+        }
+    };
+    for (name, requirements) in table("/project/optional-dependencies").into_iter().flatten() {
+        add(SetKind::Extra, name, array(requirements));
+    }
+    for (name, requirements) in setup_cfg.get("options.extras_require").into_iter().flatten() {
+        let requirements = requirements.as_deref().unwrap_or_default();
+        add(SetKind::Extra, name, lines(requirements));
+    }
+    for (name, requirements) in table("/dependency-groups").into_iter().flatten() {
+        add(SetKind::Group, name, array(requirements));
+    }
+    let packages = |table: &Map<String, Value>| table.keys().map(|k| requirement_name(k)).collect();
+    if let Some(dev) = table("/tool/poetry/dev-dependencies") {
+        add(SetKind::PoetryGroup, "dev", packages(dev));
+    }
+    for (name, group) in table("/tool/poetry/group").into_iter().flatten() {
+        if let Some(dependencies) = group.get("dependencies").and_then(Value::as_object) {
+            add(SetKind::PoetryGroup, name, packages(dependencies));
+        }
+    }
+    for file in requirements_files(path, &[&TEST_SETS[..], &TYPING_SETS].concat()) {
+        let contents = fs::read_to_string(path.join(&file)).unwrap_or_default();
+        add(SetKind::File, &file, lines(&contents));
+    }
+
+    // By name, since setup.cfg's extras come in no particular order. The files
+    // are in order already.
+    sets.sort_by_key(|(set, _)| {
+        let rank = TEST_SETS.iter().position(|test| *test == set.name);
+        let name = if set.kind == SetKind::File { String::new() } else { set.name.clone() };
+        (rank.unwrap_or(TEST_SETS.len()), name)
+    });
+    sets
+}
+
+/// The type checker the project at `path` configures. With a configuration
+/// for both, it is the one the project lists among its requirements, or else
+/// mypy.
+fn type_checking(
+    path: &Path,
+    pyproject: &Value,
+    setup_cfg: &Sections,
+) -> Option<TypeChecking> {
+    let mypy = mypy_targets(path, pyproject);
+    let pyright = path.join("pyrightconfig.json").is_file()
+        || pyproject.pointer("/tool/pyright").is_some();
+    if mypy.is_none() && !pyright {
+        return None;
+    }
+
+    let sets = requirement_sets(path, pyproject, setup_cfg);
+    let listed_in = |checker: TypeChecker| {
+        let mut listing = sets.iter().filter(|(_, names)| names.iter().any(|n| n == checker.name()));
+        listing.next().map(|(set, _)| set.clone())
+    };
+    let checker = if mypy.is_none()
+        || pyright
+            && listed_in(TypeChecker::Mypy).is_none()
+            && listed_in(TypeChecker::Pyright).is_some()
+    {
+        TypeChecker::Pyright
+    } else {
+        TypeChecker::Mypy
+    };
+    Some(TypeChecking {
+        checker,
+        has_targets: checker == TypeChecker::Pyright || mypy == Some(true),
+        requirements: listed_in(checker),
+    })
 }
 
 pub(super) fn gather(path: &Path) -> Option<PythonFacts> {
@@ -404,7 +588,7 @@ pub(super) fn gather(path: &Path) -> Option<PythonFacts> {
     let setup_cfg = if has("/project") || has("/tool/poetry") {
         HashMap::new()
     } else {
-        setup_cfg(path)
+        ini_file(path, "setup.cfg")
     };
 
     let requires_python = text("/project/requires-python")
@@ -448,12 +632,13 @@ pub(super) fn gather(path: &Path) -> Option<PythonFacts> {
         test_extra,
         test_group: test_set_in("/dependency-groups"),
         poetry_test_group,
-        test_requirements: test_requirements_file(path),
+        test_requirements: requirements_files(path, &TEST_SETS).next(),
         has_tests: has_tests(path, &pyproject),
         version_from_git: version_from_git(path, &pyproject),
         has_rust_extension: build_requires(&pyproject, &RUST_BUILDERS),
         has_extension: has_extension(path, &pyproject),
         cibuildwheel_options: cibuildwheel_options(&pyproject),
+        type_checking: type_checking(path, &pyproject, &setup_cfg),
     })
 }
 
@@ -927,6 +1112,86 @@ mod tests {
         options.sort();
         assert_eq!(options, ["environment", "linux.before-all", "skip"]);
         assert!(pyproject_facts(HATCHLING).cibuildwheel_options.is_empty());
+    }
+
+    fn type_checking_with(files: &[(&str, &str)]) -> Option<TypeChecking> {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("requirements.txt"), "requests\n").unwrap();
+        for (name, contents) in files {
+            let file = dir.path().join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, contents).unwrap();
+        }
+        gather(dir.path()).unwrap().type_checking
+    }
+
+    #[test]
+    fn test_type_checker_is_found_by_its_configuration() {
+        for (file, contents, checker, has_targets) in [
+            ("pyproject.toml", "[tool.mypy]\nstrict = true\n", TypeChecker::Mypy, false),
+            ("pyproject.toml", "[tool.mypy]\nfiles = [\"src\"]\n", TypeChecker::Mypy, true),
+            ("pyproject.toml", "[tool.mypy]\nfiles = \"src\"\n", TypeChecker::Mypy, true),
+            ("pyproject.toml", "[tool.mypy]\nfiles = []\n", TypeChecker::Mypy, false),
+            ("mypy.ini", "[mypy]\npackages = p\n", TypeChecker::Mypy, true),
+            ("mypy.ini", "[mypy-foo.*]\nignore_missing_imports = True\n", TypeChecker::Mypy, false),
+            (".mypy.ini", "[mypy]\nmodules = p\n", TypeChecker::Mypy, true),
+            ("setup.cfg", "[mypy]\nfiles =\n    src,\n    tests\n", TypeChecker::Mypy, true),
+            ("pyproject.toml", "[tool.pyright]\n", TypeChecker::Pyright, true),
+            ("pyrightconfig.json", "{}", TypeChecker::Pyright, true),
+        ] {
+            let expected = TypeChecking { checker, has_targets, requirements: None };
+            assert_eq!(type_checking_with(&[(file, contents)]), Some(expected), "{file}: {contents}");
+        }
+        assert_eq!(type_checking_with(&[]), None);
+        assert_eq!(type_checking_with(&[("setup.cfg", "[flake8]\n")]), None);
+        // Listed, but not configured
+        assert_eq!(type_checking_with(&[("requirements-dev.txt", "mypy\n")]), None);
+
+        // mypy stops at the first file that configures it
+        let files = [("mypy.ini", "[mypy]\n"), ("pyproject.toml", "[tool.mypy]\nfiles = \"src\"\n")];
+        assert!(!type_checking_with(&files).unwrap().has_targets);
+    }
+
+    #[test]
+    fn test_type_checker_is_looked_up_among_the_requirements() {
+        let listed = |files: &[(&str, &str)]| {
+            let mut files = files.to_vec();
+            files.push(("mypy.ini", "[mypy]\n"));
+            let set = type_checking_with(&files).unwrap().requirements?;
+            Some((set.kind, set.name))
+        };
+        for (file, contents, kind, name) in [
+            ("pyproject.toml", "[project.optional-dependencies]\ntyping = [\"mypy>=1\"]\n", SetKind::Extra, "typing"),
+            ("setup.cfg", "[options.extras_require]\nlint =\n    ruff\n    mypy[reports]==1.8\n", SetKind::Extra, "lint"),
+            ("pyproject.toml", "[dependency-groups]\ntypes = [\"MyPy ~= 1.8\"]\n", SetKind::Group, "types"),
+            ("pyproject.toml", "[tool.poetry.group.lint.dependencies]\nmypy = \"*\"\n", SetKind::PoetryGroup, "lint"),
+            ("pyproject.toml", "[tool.poetry.dev-dependencies]\nmypy = \"*\"\n", SetKind::PoetryGroup, "dev"),
+            ("requirements/typing.txt", "# pinned\nmypy==1.8\n", SetKind::File, "requirements/typing.txt"),
+        ] {
+            assert_eq!(listed(&[(file, contents)]), Some((kind, name.to_string())), "{contents}");
+        }
+        // A set the tests use comes before one with an earlier name
+        let both = "[dependency-groups]\nchecks = [\"mypy\"]\ndev = [\"mypy\"]\n";
+        assert_eq!(listed(&[("pyproject.toml", both)]), Some((SetKind::Group, "dev".to_string())));
+        // Another package, and a name that isn't safe in a command
+        for other in ["checks = [\"mypy-extensions\"]", "\"x; id\" = [\"mypy\"]"] {
+            let groups = format!("[dependency-groups]\n{other}\n");
+            assert_eq!(listed(&[("pyproject.toml", &groups)]), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn test_listed_type_checker_wins_when_both_are_configured() {
+        let config = "[tool.mypy]\n[tool.pyright]\n";
+        for (groups, expected) in [
+            ("", TypeChecker::Mypy),
+            ("dev = [\"pyright\"]\n", TypeChecker::Pyright),
+            ("dev = [\"mypy\"]\n", TypeChecker::Mypy),
+            ("dev = [\"mypy\", \"pyright\"]\n", TypeChecker::Mypy),
+        ] {
+            let facts = pyproject_facts(&format!("{config}[dependency-groups]\n{groups}"));
+            assert_eq!(facts.type_checking.unwrap().checker, expected, "{groups}");
+        }
     }
 
     /// pytest exits 5 when it collects nothing, so a project without tests

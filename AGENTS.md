@@ -181,6 +181,30 @@ and the job tests that release. So `python-test` clones the full history of such
 a project. It is detected from `[build-system] requires`, `[tool.pdm.version]`
 or `setup.py`.
 
+### Python type checks
+
+`python-typecheck` runs mypy or pyright, whichever the project configures:
+
+- mypy: `mypy.ini`, `.mypy.ini`, `[tool.mypy]`, or a `[mypy]` section in
+  `setup.cfg`.
+- pyright: `pyrightconfig.json` or `[tool.pyright]`.
+
+With both, it is the one listed among the project's requirements, or else mypy.
+A project that configures neither gets no job, since code nobody has
+type-checked yet would fail on every push.
+
+A checker reports every import it can't resolve, so the job installs what
+`python-test` does. It adds the extra, dependency group, Poetry group or
+requirements file that lists the checker, if that is another one: the stubs and
+plugins are usually there too, and so is the version. A project that lists the
+checker nowhere gets the newest. The project itself is installed with `pip
+install -e`, because setuptools leaves a copy of it in `build/` otherwise and
+mypy fails on a module it finds twice.
+
+mypy gets the targets its configuration names (`files`, `packages` or
+`modules`), or `.` without any. Submodules are checked like the rest of the
+tree unless the project's configuration excludes them.
+
 ### PyPI releases
 
 `python-release` builds a pure Python package with `python -m build` and
@@ -397,17 +421,21 @@ What the shells hold:
   the project gets the Python jobs' interpreter when Cargo.lock or the root
   manifest names pyo3, whose build script looks for one. A package built with
   maturin or setuptools-rust gets `rustup` and the "Install Rust" step in
-  `python-test`, `python-release` and `vhs`. `python-test` installs it with
-  `pip install -e`, because pytest may import the package from the checkout,
-  where a plain install leaves no compiled module.
+  `python-test`, `python-typecheck`, `python-release` and `vhs`. `python-test`
+  installs it with `pip install -e`, because pytest may import the package from
+  the checkout, where a plain install leaves no compiled module.
 - A project whose `[tool.uv]` has a `workspace`, `sources` or an `index` also
-  gets `uv`, and `python-test` and `vhs` install it with `uv sync`, every
-  member of the workspace included. pip doesn't read those settings and would
-  look for each dependency on PyPI. Any other uv project is installed with pip.
+  gets `uv`, and `python-test`, `python-typecheck` and `vhs` install it with
+  `uv sync`, every member of the workspace included. pip doesn't read those
+  settings and would look for each dependency on PyPI. Any other uv project is
+  installed with pip.
 - Jobs that install with pip or run on `bun` also get libstdc++ and zlib on
   `LD_LIBRARY_PATH`. Prebuilt wheels (numpy) and Node-API addons (sharp)
   expect the system to have them, and nix-ld doesn't cover a library loaded
   into a nixpkgs interpreter. Node.js links libstdc++ itself.
+- `python-typecheck` gets `nodejs` when it runs pyright, whose PyPI package is
+  a wrapper around the Node.js program. Older versions fetch that with npm,
+  which the image's own node comes without.
 - Node jobs get `nodejs_N`, or `bun`. yarn and pnpm come from corepack,
   enabled into a directory in `$HOME` that the shell hook puts on PATH. It
   runs the version package.json names (`packageManager`), or else the newest,

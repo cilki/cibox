@@ -28,7 +28,7 @@ pub use docker::DockerFacts;
 pub use go::GoFacts;
 pub use nix::DevShell;
 pub use node::{NodeFacts, NodePackageManager};
-pub use python::{Installer, PythonFacts};
+pub use python::{Installer, PythonFacts, SetKind, TypeChecker};
 pub use rust::RustFacts;
 pub use shell::ShellFacts;
 pub use zig::ZigFacts;

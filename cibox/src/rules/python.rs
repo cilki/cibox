@@ -1,5 +1,5 @@
 use super::{docker, nearest_package, rust, with_versions, Rule};
-use crate::detection::{Installer, ProjectFacts};
+use crate::detection::{Installer, ProjectFacts, SetKind, TypeChecker};
 use crate::ir::{Job, RunnerOs, Shell, Stage, Step};
 use pep440_rs::{release_specifiers_to_ranges, VersionSpecifier, VersionSpecifiers};
 
@@ -228,18 +228,18 @@ fn poetry_clause(clause: &str) -> Option<String> {
     })
 }
 
-/// Installs an application's `[project]` dependencies, and those of its test
-/// `extra`, without building the project — what `uv sync` does for it. pip
+/// Installs an application's `[project]` dependencies, and those of its
+/// `extras`, without building the project — what `uv sync` does for it. pip
 /// has no way to install a pyproject.toml's dependencies alone, so they are
 /// read with `tomllib` at run time, keeping the pipeline in step with the
 /// file. `tomllib` arrived in Python 3.11; an older interpreter gets its
-/// backport, `tomli`, which the environment marker skips everywhere else. The extra
-/// is named by the detector from a fixed list, so it is safe to put in the
-/// command as is.
-fn application_install_command(extra: Option<&str>) -> String {
-    let extra = extra
+/// backport, `tomli`, which the environment marker skips everywhere else. The
+/// detector only names extras that are safe to put in the command as is.
+fn application_install_command(extras: &[String]) -> String {
+    let extra: String = extras
+        .iter()
         .map(|extra| format!(" + project.get('optional-dependencies', {{}}).get('{extra}', [])"))
-        .unwrap_or_default();
+        .collect();
     format!(
         "pip install \"tomli; python_version < '3.11'\" && python -c \"import sys; \
          toml = __import__('tomllib' if sys.version_info >= (3, 11) else 'tomli'); \
@@ -273,10 +273,31 @@ fn application_install_command(extra: Option<&str>) -> String {
 /// `tests/` is a package too, pytest puts the root first on `sys.path`: the
 /// tests would import the package without its compiled module, which `pip
 /// install .` leaves in site-packages alone.
-fn install_steps(facts: &ProjectFacts) -> Vec<Step> {
+///
+/// The `type_check` job also installs the set of requirements that lists the
+/// checker, if the tests don't use it already: the version the project wants
+/// is there, with the stubs it checks against. Its install is in place too.
+/// setuptools leaves a copy of the package in `build/` otherwise, and mypy
+/// gives up on a project that has a module twice.
+fn install_steps(facts: &ProjectFacts, type_check: bool) -> Vec<Step> {
     let Some(py) = &facts.python else {
         return Vec::new();
     };
+    let listed = py.type_checking.as_ref().filter(|_| type_check);
+    let listed = listed.and_then(|typing| typing.requirements.as_ref());
+    // The names of the test requirements of one kind, then the checker's
+    let sets = |test: &Option<String>, kind: SetKind| -> Vec<String> {
+        let listed = listed.filter(|set| set.kind == kind).map(|set| &set.name);
+        let listed = listed.filter(|name| test.as_ref() != Some(*name));
+        test.iter().chain(listed).cloned().collect()
+    };
+    let extras = sets(&py.test_extra, SetKind::Extra);
+    let groups = sets(&py.test_group, SetKind::Group);
+    let poetry_groups = sets(&py.poetry_test_group, SetKind::PoetryGroup);
+    let files = sets(&py.test_requirements, SetKind::File);
+    // Nothing else installs a Poetry group
+    let installer = if poetry_groups.is_empty() { py.installer } else { Some(Installer::Poetry) };
+
     let mut steps = Vec::from_iter(install_rust(facts));
     if py.has_requirements_txt {
         steps.push(Step::run(
@@ -284,19 +305,20 @@ fn install_steps(facts: &ProjectFacts) -> Vec<Step> {
             "pip install -r requirements.txt",
         ));
     }
-    if let Some(file) = &py.test_requirements {
+    for file in &files {
         // Named by the detector from a fixed list, so safe to put in a shell
         // command as is
-        steps.push(Step::run(
-            "Install test requirements",
-            format!("pip install -r {file}"),
-        ));
+        let name = if Some(file) == py.test_requirements.as_ref() {
+            "Install test requirements"
+        } else {
+            "Install type checking requirements"
+        };
+        steps.push(Step::run(name, format!("pip install -r {file}")));
     }
-    let option = |flag: &str, value: &Option<String>| match value {
-        Some(value) => format!(" {flag} {value}"),
-        None => String::new(),
+    let options = |flag: &str, values: &[String]| -> String {
+        values.iter().map(|value| format!(" {flag} {value}")).collect()
     };
-    if let Some(installer) = py.installer {
+    if let Some(installer) = installer {
         let (name, command) = match installer {
             // Poetry installs the project, its dependencies and its test
             // requirements, at the versions poetry.lock pins. It installs
@@ -307,52 +329,55 @@ fn install_steps(facts: &ProjectFacts) -> Vec<Step> {
                 "Install project with Poetry",
                 format!(
                     "pip install poetry && POETRY_VIRTUALENVS_CREATE=false poetry install{}{}",
-                    option("--with", &py.poetry_test_group),
-                    option("--extras", &py.test_extra)
+                    options("--with", &poetry_groups),
+                    options("--extras", &extras)
                 ),
             ),
             Installer::Uv => (
                 "Install project with uv",
                 UV_SYNC.to_string()
-                    + &option("--group", &py.test_group)
-                    + &option("--extra", &py.test_extra),
+                    + &options("--group", &groups)
+                    + &options("--extra", &extras),
             ),
             Installer::PipDependencies => (
                 "Install project dependencies",
-                application_install_command(py.test_extra.as_deref()),
+                application_install_command(&extras),
             ),
             Installer::Pip => {
-                let editable = if py.has_rust_extension { "-e " } else { "" };
+                let editable = if py.has_rust_extension || type_check { "-e " } else { "" };
                 (
                     "Install project",
-                    match &py.test_extra {
+                    if extras.is_empty() {
+                        format!("pip install {editable}.")
+                    } else {
                         // Quoted: the brackets are a glob pattern to the shell
-                        Some(extra) => format!("pip install {editable}'.[{extra}]'"),
-                        None => format!("pip install {editable}."),
+                        format!("pip install {editable}'.[{}]'", extras.join(","))
                     },
                 )
             }
         };
         steps.push(Step::run(name, command));
     }
-    // uv has installed the group already
-    if let Some(group) = py.test_group.as_ref().filter(|_| py.installer != Some(Installer::Uv)) {
+    // uv has installed the groups already
+    if !groups.is_empty() && installer != Some(Installer::Uv) {
         // `--group` arrived in pip 25.1, newer than the pip an interpreter
         // may put into its virtualenv
+        let name = if type_check { "Install dependency groups" } else { "Install test dependency group" };
+        let groups = options("--group", &groups);
         steps.push(Step::run(
-            "Install test dependency group",
-            format!("pip install --upgrade 'pip>=25.1' && pip install --group {group}"),
+            name,
+            format!("pip install --upgrade 'pip>=25.1' && pip install{groups}"),
         ));
     }
     steps
 }
 
-/// The checkout of the test job. A project that takes its version from the git
+/// The checkout of a job that installs test requirements. A project that takes its version from the git
 /// tags needs them, and the commits since the last one. In the shallow clone
 /// most platforms make by default it calls itself something like `0.1.dev1`.
 /// When a test requirement depends on the project in turn (virtualenv on
 /// filelock), that version is too old for it, so pip replaces the project with
-/// the release on PyPI and the job tests that.
+/// the release on PyPI and the job tests or checks that.
 fn test_checkout(facts: &ProjectFacts) -> Step {
     if facts.python.as_ref().is_some_and(|py| py.version_from_git) {
         Step::checkout_full_history()
@@ -407,7 +432,7 @@ impl Rule for PythonTest {
 
     fn jobs(&self, facts: &ProjectFacts) -> Vec<Job> {
         let mut steps = vec![test_checkout(facts)];
-        steps.extend(install_steps(facts));
+        steps.extend(install_steps(facts, false));
         steps.push(Step::run("Install pytest", "pip install pytest"));
         steps.push(Step::run("Run tests", pytest_command(facts)));
         let job = Job::new(self.id(), self.name(), Stage::Test)
@@ -484,6 +509,56 @@ impl Rule for PythonFmt {
                 Step::checkout(),
                 Step::run("Check formatting", "ruff format --check ."),
             ])]
+    }
+}
+
+/// Type-check with the checker the project configures
+pub struct PythonTypecheck;
+
+impl Rule for PythonTypecheck {
+    fn id(&self) -> &'static str {
+        "python-typecheck"
+    }
+
+    fn name(&self) -> &'static str {
+        "Python type check"
+    }
+
+    fn description(&self) -> &'static str {
+        "Type-check with mypy or pyright, whichever the project configures"
+    }
+
+    fn detect(&self, facts: &ProjectFacts) -> bool {
+        // Code nobody has type-checked yet would fail on every push
+        facts.python.as_ref().is_some_and(|py| py.type_checking.is_some())
+    }
+
+    fn jobs(&self, facts: &ProjectFacts) -> Vec<Job> {
+        let typing = facts.python.as_ref().and_then(|py| py.type_checking.as_ref());
+        let checker = typing.map_or(TypeChecker::Mypy, |typing| typing.checker);
+        let name = checker.name();
+        let command = if typing.is_some_and(|typing| typing.has_targets) {
+            name.to_string()
+        } else {
+            format!("{name} .")
+        };
+
+        let mut shell = install_shell(facts, package(facts));
+        if checker == TypeChecker::Pyright {
+            // The package on PyPI is a wrapper that runs on Node.js. Its older
+            // versions also fetch pyright with npm, which the image doesn't have.
+            shell.packages.push("nodejs".to_string());
+        }
+        // A checker without the project's dependencies reports every import
+        let mut steps = vec![test_checkout(facts)];
+        steps.extend(install_steps(facts, true));
+        // Leaves the version alone that the project's requirements installed
+        steps.push(Step::run(format!("Install {name}"), format!("pip install {name}")));
+        steps.push(Step::run("Type-check", command));
+        vec![Job::new(self.id(), self.name(), Stage::Lint)
+            .with_shell(shell)
+            .with_timeout(30)
+            .with_steps(steps)]
     }
 }
 
@@ -697,7 +772,11 @@ mod tests {
     }
 
     fn install_commands(facts: &ProjectFacts) -> Vec<String> {
-        install_steps(facts)
+        run_commands(install_steps(facts, false))
+    }
+
+    fn run_commands(steps: Vec<Step>) -> Vec<String> {
+        steps
             .into_iter()
             .map(|step| match step {
                 Step::Run { command, .. } => command,
@@ -761,7 +840,7 @@ mod tests {
     fn test_application_installs_only_its_dependencies() {
         let app = "[project]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"six\"]\n";
         let commands = install_commands(&facts_with(&[("pyproject.toml", app)]));
-        assert_eq!(commands, [application_install_command(None)]);
+        assert_eq!(commands, [application_install_command(&[])]);
         assert!(!commands[0].contains(PROJECT), "{}", commands[0]);
         assert!(commands[0].contains("project.get('dependencies', [])"));
 
@@ -770,7 +849,7 @@ mod tests {
             "pyproject.toml",
             &format!("{app}[project.optional-dependencies]\ntest = [\"pytest-asyncio\"]\n"),
         )]));
-        assert_eq!(commands, [application_install_command(Some("test"))]);
+        assert_eq!(commands, [application_install_command(&["test".to_string()])]);
         assert!(commands[0].contains("+ project.get('optional-dependencies', {}).get('test', [])"));
 
         // Packaged after all: uv's switch, or a setup.py beside it
@@ -988,6 +1067,86 @@ mod tests {
         }
     }
 
+    fn typecheck_commands(files: &[(&str, &str)]) -> Vec<String> {
+        let steps = PythonTypecheck.jobs(&facts_with(files)).remove(0).steps;
+        run_commands(steps.into_iter().skip(1).collect())
+    }
+
+    #[test]
+    fn test_typecheck_needs_a_configured_checker() {
+        let configured = format!("{PACKAGE}[tool.mypy]\n");
+        assert!(PythonTypecheck.detect(&facts_with(&[("pyproject.toml", &configured)])));
+        assert!(!PythonTypecheck.detect(&facts_with(&[("pyproject.toml", PACKAGE)])));
+        // Force-enabled without one
+        assert_eq!(
+            typecheck_commands(&[("pyproject.toml", PACKAGE)]),
+            ["pip install -e .", "pip install mypy", "mypy ."]
+        );
+    }
+
+    /// The checker, its plugins and the stubs often have a set of their own,
+    /// beside what the tests need
+    #[test]
+    fn test_typecheck_installs_what_lists_the_checker() {
+        const GROUPS: &str = "pip install --upgrade 'pip>=25.1' && pip install --group";
+        const POETRY: &str = "pip install poetry && POETRY_VIRTUALENVS_CREATE=false poetry install";
+        const MYPY: &str = "[tool.mypy]\nfiles = [\"src\"]\n";
+        let extras = "[project.optional-dependencies]\ntest = [\"pytest\"]\ntyping = [\"mypy\"]\n";
+        let groups = "[dependency-groups]\ntest = [\"pytest\"]\ntyping = [\"mypy\"]\n";
+        let uv = "[tool.uv.sources]\nlib = { path = \"lib\" }\n";
+        let poetry = "[tool.poetry.group.typing.dependencies]\nmypy = \"*\"\n";
+        let test = "[dependency-groups]\ntest = [\"pytest\", \"mypy\"]\n";
+        for (pyproject, install) in [
+            (format!("{PACKAGE}{extras}"), vec!["pip install -e '.[test,typing]'".to_string()]),
+            (
+                format!("{PACKAGE}{groups}"),
+                vec!["pip install -e .".to_string(), format!("{GROUPS} test --group typing")],
+            ),
+            (format!("{PACKAGE}{test}"), vec!["pip install -e .".to_string(), format!("{GROUPS} test")]),
+            (format!("{PACKAGE}{groups}{uv}"), vec![format!("{UV_SYNC} --group test --group typing")]),
+            (format!("{PACKAGE}{poetry}"), vec![format!("{POETRY} --with typing")]),
+            (
+                format!("[project]\nname = \"app\"\n{extras}"),
+                vec![application_install_command(&["test".to_string(), "typing".to_string()])],
+            ),
+        ] {
+            let mut expected = install;
+            expected.extend(["pip install mypy".to_string(), "mypy".to_string()]);
+            let pyproject = format!("{pyproject}{MYPY}");
+            assert_eq!(typecheck_commands(&[("pyproject.toml", &pyproject)]), expected, "{pyproject}");
+
+            // The tests do without the checker
+            let facts = facts_with(&[("pyproject.toml", &pyproject)]);
+            assert!(!install_commands(&facts).concat().contains("typing"), "{pyproject}");
+        }
+
+        let files = [
+            ("requirements.txt", "requests\n"),
+            ("requirements-test.txt", "pytest\n"),
+            ("requirements-mypy.txt", "mypy==1.8\n"),
+            ("mypy.ini", "[mypy]\n"),
+        ];
+        assert_eq!(
+            typecheck_commands(&files),
+            [
+                REQUIREMENTS,
+                "pip install -r requirements-test.txt",
+                "pip install -r requirements-mypy.txt",
+                "pip install mypy",
+                "mypy ."
+            ]
+        );
+    }
+
+    #[test]
+    fn test_pyright_gets_the_node_it_runs_on() {
+        let pyproject = format!("{PACKAGE}[tool.pyright]\n");
+        let files = [("pyproject.toml", pyproject.as_str())];
+        assert_eq!(typecheck_commands(&files), ["pip install -e .", "pip install pyright", "pyright"]);
+        let shell = PythonTypecheck.jobs(&facts_with(&files)).remove(0).shell.unwrap();
+        assert_eq!(shell.packages, ["python312", "nodejs"]);
+    }
+
     /// Force-enabling the rule on a project with no Python at all leaves the
     /// install out rather than naming a file that isn't there
     #[test]
@@ -1108,10 +1267,11 @@ mod tests {
             "pyproject.toml",
             "[project]\nname = \"p\"\nrequires-python = \">=3.13\"\n",
         )]);
-        let rules: [&dyn Rule; 4] = [
+        let rules: [&dyn Rule; 5] = [
             &PythonTest::default(),
             &PythonLint,
             &PythonFmt,
+            &PythonTypecheck,
             &PythonRelease,
         ];
         for rule in rules {
@@ -1133,7 +1293,7 @@ mod tests {
     #[test]
     fn test_pip_jobs_install_into_a_virtualenv() {
         let facts = facts_with(&[("pyproject.toml", PACKAGE), ("test_p.py", "")]);
-        let pip_rules: [&dyn Rule; 2] = [&PythonTest::default(), &PythonRelease];
+        let pip_rules: [&dyn Rule; 3] = [&PythonTest::default(), &PythonTypecheck, &PythonRelease];
         for rule in pip_rules {
             let job = &rule.jobs(&facts)[0];
             assert!(

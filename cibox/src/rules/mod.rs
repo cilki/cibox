@@ -32,7 +32,7 @@ pub use docker::{DockerBuild, DockerImage, DockerRelease};
 pub use gitleaks::Gitleaks;
 pub use go::{GoAudit, GoBuild, GoLint, GoTest};
 pub use node::{NodeFmt, NodeLint, NodeTest, NodeTypecheck};
-pub use python::{PythonFmt, PythonLint, PythonRelease, PythonTest};
+pub use python::{PythonFmt, PythonLint, PythonRelease, PythonTest, PythonTypecheck};
 pub use rust::{
     RustAudit, RustBuild, RustClippy, RustDoc, RustFmt, RustFeatureCombos, RustMinimalVersions,
     RustMsrv, RustRelease, RustTest,
@@ -329,6 +329,7 @@ pub fn resolve(facts: &ProjectFacts, config: &CiboxConfig) -> Vec<ResolvedRule> 
         }),
         Box::new(PythonLint),
         Box::new(PythonFmt),
+        Box::new(PythonTypecheck),
         Box::new(PythonRelease),
         Box::new(GoTest {
             versions: clean_list(config.go_test.versions.iter().flatten()),

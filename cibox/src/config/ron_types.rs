@@ -57,6 +57,11 @@ pub struct CiboxConfig {
     /// Check code formatting with ruff
     #[serde(skip_serializing_if = "is_default")]
     pub python_fmt: RuleToggle,
+    /// Type-check with mypy or pyright. Detected when the project configures
+    /// one of them, and run at the version its test requirements, or the extra
+    /// or dependency group that lists it, ask for.
+    #[serde(skip_serializing_if = "is_default")]
+    pub python_typecheck: RuleToggle,
     /// Build and upload to PyPI on version tags (requires TWINE_PASSWORD). A
     /// package with a compiled extension gets wheels built by cibuildwheel, for
     /// Linux and, on GitHub, macOS and Windows. Configure them in pyproject.toml's
@@ -407,6 +412,7 @@ rule_overrides! {
         python_test,
         python_lint,
         python_fmt,
+        python_typecheck,
         python_release,
         go_test,
         go_build,
