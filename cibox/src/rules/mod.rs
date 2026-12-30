@@ -158,12 +158,11 @@ fn apply_nix(jobs: &mut [Job], facts: &ProjectFacts, config: &CiboxConfig) {
         let detected = facts.dev_shell.filter(|_| !job.source_only);
         let base = shell.or(detected.map(DevShell::expr));
         for shell in job.shells_mut() {
-            for package in &packages {
-                if !shell.packages.contains(package) {
-                    shell.packages.push(package.clone());
-                }
-            }
-            shell.base = base.map(str::to_string);
+            shell.merge(Shell {
+                packages: packages.clone(),
+                base: base.map(str::to_string),
+                ..Shell::default()
+            });
         }
     }
 }

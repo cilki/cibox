@@ -86,9 +86,6 @@ fn pinned_channel(facts: &ProjectFacts) -> Option<&str> {
 /// previous run's copy back. An edit to the config would never reach CI.
 pub(crate) const CARGO_HOME: &str = ".cargo-home";
 
-/// [`CARGO_HOME`] as a cache path
-const CARGO_HOME_CACHE: &str = ".cargo-home/";
-
 fn is_rust(facts: &ProjectFacts) -> bool {
     facts.rust.is_some()
 }
@@ -102,15 +99,20 @@ fn cargo_all_members(facts: &ProjectFacts, subcommand: &str) -> String {
     format!("cargo {subcommand}{flag}")
 }
 
-/// Cache `paths` under `key` and relocate CARGO_HOME, so the cargo home entry
-/// among them is the directory cargo actually writes to.
-fn with_cargo_cache(job: Job, key: &str, paths: &[&str]) -> Job {
-    debug_assert!(
-        paths.contains(&CARGO_HOME_CACHE),
-        "{key}: only jobs caching cargo's home need CARGO_HOME moved"
-    );
-    job.with_env("CARGO_HOME", CARGO_HOME)
-        .with_cache(key, paths.iter().map(|p| p.to_string()).collect())
+/// Base job of a rule that compiles the project: on the default toolchain,
+/// with the build and cargo's downloads cached under `cache_key`
+fn build_job(
+    rule: &dyn Rule,
+    facts: &ProjectFacts,
+    stage: Stage,
+    timeout: u32,
+    cache_key: &str,
+) -> Job {
+    Job::new(rule.id(), rule.name(), stage)
+        .with_shell(build_shell(facts, DEFAULT_TOOLCHAIN))
+        .with_timeout(timeout)
+        .with_env("CARGO_HOME", CARGO_HOME)
+        .with_cache(cache_key, vec!["target/".to_string(), format!("{CARGO_HOME}/")])
 }
 
 /// The image providing a toolchain version to android-build
@@ -154,14 +156,7 @@ impl Rule for RustTest {
         } else {
             install_toolchain(&[])
         };
-        let job = with_cargo_cache(
-            Job::new(self.id(), self.name(), Stage::Test)
-                .with_shell(build_shell(facts, DEFAULT_TOOLCHAIN))
-                .with_timeout(30),
-            "rust-cache",
-            &["target/", CARGO_HOME_CACHE],
-        )
-        .with_steps(vec![
+        let job = build_job(self, facts, Stage::Test, 30, "rust-cache").with_steps(vec![
             Step::checkout(),
             install,
             Step::run(
@@ -227,14 +222,7 @@ impl Rule for RustClippy {
     }
 
     fn jobs(&self, facts: &ProjectFacts) -> Vec<Job> {
-        vec![with_cargo_cache(
-            Job::new(self.id(), self.name(), Stage::Lint)
-                .with_shell(build_shell(facts, DEFAULT_TOOLCHAIN))
-                .with_timeout(15),
-            "rust-cache",
-            &["target/", CARGO_HOME_CACHE],
-        )
-        .with_steps(vec![
+        vec![build_job(self, facts, Stage::Lint, 15, "rust-cache").with_steps(vec![
             Step::checkout(),
             install_toolchain(&["clippy"]),
             Step::run(
@@ -312,25 +300,19 @@ impl Rule for RustDoc {
             Some(channel) if !channel.starts_with("nightly") => override_toolchain(),
             _ => install_toolchain(&[]),
         };
-        vec![with_cargo_cache(
-            Job::new(self.id(), self.name(), Stage::Lint)
-                // docsrs cfg (e.g. doc_cfg annotations) needs a nightly
-                // toolchain
-                .with_shell(build_shell(facts, "nightly"))
-                .with_timeout(15)
-                .with_env("RUSTDOCFLAGS", "--cfg docsrs"),
-            // Nightly artifacts don't mix with the shared stable rust-cache
-            "rust-doc-cache",
-            &["target/", CARGO_HOME_CACHE],
-        )
-        .with_steps(vec![
-            Step::checkout(),
-            install,
-            Step::run(
-                "Build docs",
-                format!("{} --no-deps --all-features", cargo_all_members(facts, "doc")),
-            ),
-        ])]
+        // Nightly artifacts don't mix with the shared stable rust-cache
+        vec![build_job(self, facts, Stage::Lint, 15, "rust-doc-cache")
+            // docsrs cfg (e.g. doc_cfg annotations) needs a nightly toolchain
+            .with_shell(build_shell(facts, "nightly"))
+            .with_env("RUSTDOCFLAGS", "--cfg docsrs")
+            .with_steps(vec![
+                Step::checkout(),
+                install,
+                Step::run(
+                    "Build docs",
+                    format!("{} --no-deps --all-features", cargo_all_members(facts, "doc")),
+                ),
+            ])]
     }
 }
 
@@ -397,14 +379,7 @@ impl Rule for RustMsrv {
                 ),
             ],
         };
-        vec![with_cargo_cache(
-            Job::new(self.id(), self.name(), Stage::Lint)
-                .with_shell(build_shell(facts, DEFAULT_TOOLCHAIN))
-                .with_timeout(15),
-            "rust-msrv-cache",
-            &["target/", CARGO_HOME_CACHE],
-        )
-        .with_steps(steps)]
+        vec![build_job(self, facts, Stage::Lint, 15, "rust-msrv-cache").with_steps(steps)]
     }
 }
 
@@ -437,18 +412,13 @@ impl Rule for RustFeatureCombos {
         // cargo-hack comes built from nixpkgs
         let mut shell = build_shell(facts, DEFAULT_TOOLCHAIN);
         shell.packages.push("cargo-hack".to_string());
-        vec![with_cargo_cache(
-            Job::new(self.id(), self.name(), Stage::Lint)
-                .with_shell(shell)
-                .with_timeout(30),
-            "rust-cache",
-            &["target/", CARGO_HOME_CACHE],
-        )
-        .with_steps(vec![
-            Step::checkout(),
-            install_toolchain(&[]),
-            Step::run("Check feature powerset", "cargo hack --feature-powerset check"),
-        ])]
+        vec![build_job(self, facts, Stage::Lint, 30, "rust-cache")
+            .with_shell(shell)
+            .with_steps(vec![
+                Step::checkout(),
+                install_toolchain(&[]),
+                Step::run("Check feature powerset", "cargo hack --feature-powerset check"),
+            ])]
     }
 }
 
@@ -478,14 +448,7 @@ impl Rule for RustMinimalVersions {
     }
 
     fn jobs(&self, facts: &ProjectFacts) -> Vec<Job> {
-        vec![with_cargo_cache(
-            Job::new(self.id(), self.name(), Stage::Test)
-                .with_shell(build_shell(facts, DEFAULT_TOOLCHAIN))
-                .with_timeout(30),
-            "rust-minimal-cache",
-            &["target/", CARGO_HOME_CACHE],
-        )
-        .with_steps(vec![
+        vec![build_job(self, facts, Stage::Test, 30, "rust-minimal-cache").with_steps(vec![
             Step::checkout(),
             install_toolchain(&[]),
             Step::run(
@@ -540,31 +503,25 @@ impl Rule for RustBuild {
     }
 
     fn jobs(&self, facts: &ProjectFacts) -> Vec<Job> {
-        vec![with_cargo_cache(
-            Job::new(self.id(), self.name(), Stage::Build)
-                .with_shell(build_shell(facts, DEFAULT_TOOLCHAIN))
-                .with_timeout(30),
-            // Release artifacts don't mix with the debug-profile rust-cache
-            "rust-build-cache",
-            &["target/", CARGO_HOME_CACHE],
-        )
-        .with_artifacts(vec!["artifacts/".to_string()])
-        .with_steps(vec![
-            Step::checkout(),
-            install_toolchain(&[]),
-            // The cached target/ still has the executables of earlier runs,
-            // under names and targets the project may have dropped since.
-            // cargo puts the current ones back without compiling them again
-            Step::run(
-                "Clear cached executables",
-                format!("mkdir -p target && {FIND_EXECUTABLES} -delete"),
-            ),
-            Step::run("Build", "cargo build --release"),
-            Step::run(
-                "Collect artifacts",
-                format!("mkdir -p artifacts && {FIND_EXECUTABLES} -exec cp {{}} artifacts/ \\;"),
-            ),
-        ])]
+        // Release artifacts don't mix with the debug-profile rust-cache
+        vec![build_job(self, facts, Stage::Build, 30, "rust-build-cache")
+            .with_artifacts(vec!["artifacts/".to_string()])
+            .with_steps(vec![
+                Step::checkout(),
+                install_toolchain(&[]),
+                // The cached target/ still has the executables of earlier runs,
+                // under names and targets the project may have dropped since.
+                // cargo puts the current ones back without compiling them again
+                Step::run(
+                    "Clear cached executables",
+                    format!("mkdir -p target && {FIND_EXECUTABLES} -delete"),
+                ),
+                Step::run("Build", "cargo build --release"),
+                Step::run(
+                    "Collect artifacts",
+                    format!("mkdir -p artifacts && {FIND_EXECUTABLES} -exec cp {{}} artifacts/ \\;"),
+                ),
+            ])]
     }
 }
 
@@ -1016,7 +973,7 @@ mod tests {
             let caches_cargo_home = job
                 .cache
                 .as_ref()
-                .is_some_and(|c| c.paths.iter().any(|p| p == CARGO_HOME_CACHE));
+                .is_some_and(|c| c.paths.iter().any(|p| p == ".cargo-home/"));
             let moves_cargo_home = job
                 .env
                 .iter()

@@ -1,4 +1,4 @@
-use super::{python, rust, GoBuild, Rule, RustBuild, ZigBuild};
+use super::{python, GoBuild, Rule, RustBuild, ZigBuild};
 use crate::detection::{Installer, ProjectFacts};
 use crate::ir::{Job, Shell, Stage, Step};
 
@@ -115,10 +115,7 @@ impl Rule for Vhs {
 
         for (rule, bin_dir) in BUILDS.iter().filter(|(rule, _)| rule.detect(facts)) {
             for build in rule.jobs(facts) {
-                let build_shell = build.shell.unwrap_or_default();
-                shell.packages.extend(build_shell.packages);
-                shell.env.extend(build_shell.env);
-                shell.unoptimized_c |= build_shell.unoptimized_c;
+                shell.merge(build.shell.unwrap_or_default());
                 job.env.extend(build.env);
                 steps.extend(
                     build
@@ -130,15 +127,11 @@ impl Rule for Vhs {
             bin_dirs.push(*bin_dir);
         }
         if let Some(py) = facts.python.as_ref().filter(|py| py.installable) {
-            let python = python::install_shell(facts, python::package(facts));
-            // rust-build has brought the same toolchain already
-            if python::has_rust_extension(facts) && !RustBuild.detect(facts) {
-                shell.env.extend(python.env);
-                steps.push(rust::install_toolchain(&[]));
+            shell.merge(python::install_shell(facts, python::package(facts)));
+            // rust-build has installed the same toolchain already
+            if !RustBuild.detect(facts) {
+                steps.extend(python::install_rust(facts));
             }
-            shell.packages.extend(python.packages);
-            shell.hook = python.hook;
-            shell.prebuilt_libs = python.prebuilt_libs;
             // Activating the virtualenv would put its name in the prompt
             shell = shell.with_env("VIRTUAL_ENV_DISABLE_PROMPT", "1");
             let uv = py.installer == Some(Installer::Uv);
@@ -249,9 +242,11 @@ mod tests {
             let job = &Vhs.jobs(&facts(files))[0];
             let installs = job.commands().iter().filter(|c| c.contains("rustup default")).count();
             assert_eq!(installs, 1, "{files:?}");
-            let env = &job.shell.as_ref().unwrap().env;
-            let toolchains = env.iter().filter(|(k, _)| k == "CIBOX_RUST_TOOLCHAIN").count();
+            let shell = job.shell.as_ref().unwrap();
+            let toolchains = shell.env.iter().filter(|(k, _)| k == "CIBOX_RUST_TOOLCHAIN").count();
             assert_eq!(toolchains, 1, "{files:?}");
+            assert_eq!(shell.packages.iter().filter(|p| *p == "rustup").count(), 1, "{files:?}");
+            assert!(shell.unoptimized_c, "{files:?}");
         }
     }
 

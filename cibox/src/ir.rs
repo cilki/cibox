@@ -142,6 +142,26 @@ impl Shell {
         self
     }
 
+    /// Add everything `other` brings that this shell doesn't have yet. Of two
+    /// hooks, this shell's stays.
+    pub fn merge(&mut self, other: Shell) {
+        for package in other.packages {
+            if !self.packages.contains(&package) {
+                self.packages.push(package);
+            }
+        }
+        for variable in other.env {
+            if !self.env.contains(&variable) {
+                self.env.push(variable);
+            }
+        }
+        self.hook = self.hook.take().or(other.hook);
+        self.base = self.base.take().or(other.base);
+        self.prebuilt_libs |= other.prebuilt_libs;
+        self.fonts |= other.fonts;
+        self.unoptimized_c |= other.unoptimized_c;
+    }
+
     /// The nix expression of this shell, evaluated by `cibox-env` with
     /// nixpkgs in scope
     pub fn expr(&self) -> String {

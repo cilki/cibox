@@ -45,27 +45,21 @@ fn installer(facts: &ProjectFacts) -> Option<Installer> {
 }
 
 /// Whether installing or building the project compiles Rust
-pub(crate) fn has_rust_extension(facts: &ProjectFacts) -> bool {
+fn has_rust_extension(facts: &ProjectFacts) -> bool {
     facts.python.as_ref().is_some_and(|py| py.has_rust_extension)
 }
 
 /// [`shell`] for a job that builds the project's distribution
 fn build_shell(facts: &ProjectFacts, package: &str) -> Shell {
-    let python = shell(package);
-    if !has_rust_extension(facts) {
-        return python;
+    let mut shell = shell(package);
+    if has_rust_extension(facts) {
+        shell.merge(rust::shell(rust::DEFAULT_TOOLCHAIN));
     }
-    let rust = rust::shell(rust::DEFAULT_TOOLCHAIN);
-    Shell {
-        packages: [python.packages, rust.packages].concat(),
-        hook: python.hook,
-        prebuilt_libs: python.prebuilt_libs,
-        ..rust
-    }
+    shell
 }
 
 /// The step that readies the Rust toolchain of a [`build_shell`], if it has one
-fn install_rust(facts: &ProjectFacts) -> Option<Step> {
+pub(crate) fn install_rust(facts: &ProjectFacts) -> Option<Step> {
     has_rust_extension(facts).then(|| rust::install_toolchain(&[]))
 }
 
