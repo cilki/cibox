@@ -98,11 +98,7 @@ fn pinned_major(path: &Path) -> Option<u64> {
             return Some(24);
         }
         let version = version.strip_prefix('v').unwrap_or(&version);
-        let parts = version
-            .split('.')
-            .map(|part| part.parse().ok())
-            .collect::<Option<Vec<u64>>>()?;
-        (parts.len() <= 3).then(|| parts[0])
+        super::release_numbers(version)?.first().copied()
     })
 }
 

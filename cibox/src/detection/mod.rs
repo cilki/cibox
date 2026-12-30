@@ -28,7 +28,7 @@ pub use docker::DockerFacts;
 pub use go::GoFacts;
 pub use nix::DevShell;
 pub use node::{NodeFacts, NodePackageManager};
-pub use python::{Installer, PythonFacts, SetKind, TypeChecker};
+pub use python::{Installer, PythonFacts, RequirementSet, SetKind, TypeChecker};
 pub use rust::RustFacts;
 pub use shell::ShellFacts;
 pub use zig::ZigFacts;
@@ -140,6 +140,13 @@ fn pinned_version(file: &Path) -> Option<String> {
         .map(|line| line.split('#').next().unwrap_or_default().trim())
         .find(|line| !line.is_empty())
         .map(str::to_string)
+}
+
+/// The numbers of a release written as `X`, `X.Y` or `X.Y.Z`, `None` for
+/// anything else
+fn release_numbers(version: &str) -> Option<Vec<u64>> {
+    let numbers: Option<Vec<u64>> = version.split('.').map(|part| part.parse().ok()).collect();
+    numbers.filter(|numbers| numbers.len() <= 3)
 }
 
 /// Platforms that already have CI configuration in the repository

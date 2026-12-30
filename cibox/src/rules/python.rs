@@ -1,5 +1,5 @@
 use super::{docker, nearest_package, rust, with_versions, Rule};
-use crate::detection::{Installer, ProjectFacts, SetKind, TypeChecker};
+use crate::detection::{Installer, ProjectFacts, RequirementSet, SetKind, TypeChecker};
 use crate::ir::{Job, RunnerOs, Shell, Stage, Step};
 use pep440_rs::{release_specifiers_to_ranges, VersionSpecifier, VersionSpecifiers};
 
@@ -235,7 +235,7 @@ fn poetry_clause(clause: &str) -> Option<String> {
 /// file. `tomllib` arrived in Python 3.11; an older interpreter gets its
 /// backport, `tomli`, which the environment marker skips everywhere else. The
 /// detector only names extras that are safe to put in the command as is.
-fn application_install_command(extras: &[String]) -> String {
+fn application_install_command(extras: &[&str]) -> String {
     let extra: String = extras
         .iter()
         .map(|extra| format!(" + project.get('optional-dependencies', {{}}).get('{extra}', [])"))
@@ -283,18 +283,17 @@ fn install_steps(facts: &ProjectFacts, type_check: bool) -> Vec<Step> {
     let Some(py) = &facts.python else {
         return Vec::new();
     };
-    let listed = py.type_checking.as_ref().filter(|_| type_check);
-    let listed = listed.and_then(|typing| typing.requirements.as_ref());
-    // The names of the test requirements of one kind, then the checker's
-    let sets = |test: &Option<String>, kind: SetKind| -> Vec<String> {
-        let listed = listed.filter(|set| set.kind == kind).map(|set| &set.name);
-        let listed = listed.filter(|name| test.as_ref() != Some(*name));
-        test.iter().chain(listed).cloned().collect()
+    // The test requirements, then the checker's
+    let mut sets: Vec<&RequirementSet> = py.test_sets.iter().collect();
+    if let Some(typing) = py.type_checking.as_ref().filter(|_| type_check) {
+        sets.extend(typing.requirements.iter().filter(|set| !py.test_sets.contains(set)));
+    }
+    let named = |kind: SetKind| -> Vec<&str> {
+        sets.iter().filter(|set| set.kind == kind).map(|set| set.name.as_str()).collect()
     };
-    let extras = sets(&py.test_extra, SetKind::Extra);
-    let groups = sets(&py.test_group, SetKind::Group);
-    let poetry_groups = sets(&py.poetry_test_group, SetKind::PoetryGroup);
-    let files = sets(&py.test_requirements, SetKind::File);
+    let extras = named(SetKind::Extra);
+    let groups = named(SetKind::Group);
+    let poetry_groups = named(SetKind::PoetryGroup);
     // Nothing else installs a Poetry group
     let installer = if poetry_groups.is_empty() { py.installer } else { Some(Installer::Poetry) };
 
@@ -305,17 +304,17 @@ fn install_steps(facts: &ProjectFacts, type_check: bool) -> Vec<Step> {
             "pip install -r requirements.txt",
         ));
     }
-    for file in &files {
+    for file in sets.iter().filter(|set| set.kind == SetKind::File) {
         // Named by the detector from a fixed list, so safe to put in a shell
         // command as is
-        let name = if Some(file) == py.test_requirements.as_ref() {
+        let name = if py.test_sets.contains(file) {
             "Install test requirements"
         } else {
             "Install type checking requirements"
         };
-        steps.push(Step::run(name, format!("pip install -r {file}")));
+        steps.push(Step::run(name, format!("pip install -r {}", file.name)));
     }
-    let options = |flag: &str, values: &[String]| -> String {
+    let options = |flag: &str, values: &[&str]| -> String {
         values.iter().map(|value| format!(" {flag} {value}")).collect()
     };
     if let Some(installer) = installer {
@@ -849,7 +848,7 @@ mod tests {
             "pyproject.toml",
             &format!("{app}[project.optional-dependencies]\ntest = [\"pytest-asyncio\"]\n"),
         )]));
-        assert_eq!(commands, [application_install_command(&["test".to_string()])]);
+        assert_eq!(commands, [application_install_command(&["test"])]);
         assert!(commands[0].contains("+ project.get('optional-dependencies', {}).get('test', [])"));
 
         // Packaged after all: uv's switch, or a setup.py beside it
@@ -1107,7 +1106,7 @@ mod tests {
             (format!("{PACKAGE}{poetry}"), vec![format!("{POETRY} --with typing")]),
             (
                 format!("[project]\nname = \"app\"\n{extras}"),
-                vec![application_install_command(&["test".to_string(), "typing".to_string()])],
+                vec![application_install_command(&["test", "typing"])],
             ),
         ] {
             let mut expected = install;

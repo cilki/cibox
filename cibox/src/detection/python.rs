@@ -50,12 +50,17 @@ impl TypeChecker {
 /// Where a project can declare requirements apart from its own
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SetKind {
+    /// A `[project.optional-dependencies]` extra, or one in setup.cfg's
+    /// `[options.extras_require]`
     Extra,
     /// A PEP 735 `[dependency-groups]` group
     Group,
-    /// A `[tool.poetry.group.<name>]`
+    /// A `[tool.poetry.group.<name>]`, or `dev` for the pre-1.2
+    /// `[tool.poetry.dev-dependencies]` table Poetry still reads as one. Only
+    /// Poetry can install these: pip knows nothing of them.
     PoetryGroup,
-    /// A requirements file, named by its path relative to the project root
+    /// A requirements file, named by its path relative to the project root,
+    /// see [`requirements_files`]
     File,
 }
 
@@ -123,24 +128,9 @@ pub struct PythonFacts {
     /// pins (wheels built for that interpreter, packages since dropped from
     /// the standard library) may not install on any other.
     pub pinned_minor: Option<u64>,
-    /// The `[project.optional-dependencies]` extra, or the one in setup.cfg's
-    /// `[options.extras_require]`, holding the test requirements (pytest
-    /// plugins and the like), see [`TEST_SETS`]
-    pub test_extra: Option<String>,
-    /// The PEP 735 `[dependency-groups]` group holding the test requirements,
-    /// see [`TEST_SETS`]
-    pub test_group: Option<String>,
-    /// The Poetry group holding the test requirements, see [`TEST_SETS`]:
-    /// a `[tool.poetry.group.<name>]`, or `dev` for the pre-1.2
-    /// `[tool.poetry.dev-dependencies]` table Poetry still reads as one.
-    /// Only Poetry can install these — pip knows nothing of them.
-    pub poetry_test_group: Option<String>,
-    /// The requirements file holding the test requirements, relative to the
-    /// project root (`requirements-dev.txt`, `test-requirements.txt`,
-    /// `requirements/test.txt`, …), see [`requirements_files`]. The
-    /// usual home for pytest plugins in a project that keeps its
-    /// dependencies in requirements files rather than in pyproject.toml.
-    pub test_requirements: Option<String>,
+    /// Where the test requirements are (pytest plugins and the like), see
+    /// [`TEST_SETS`]: at most one set of each kind
+    pub test_sets: Vec<RequirementSet>,
     /// pytest has something to run: the project configures pytest, or has a
     /// file pytest collects by default. Without either, `pytest` collects
     /// nothing and exits 5, failing the job on a project that has no tests.
@@ -231,18 +221,10 @@ fn has_test_file(path: &Path) -> bool {
 }
 
 /// The names a project's test requirements go by, most specific first: the
-/// first one a project declares is what the test job installs. `dev` comes
-/// last since it is the catch-all that usually carries pytest when nothing
-/// narrower exists.
+/// first one of each kind is what the test job installs. `dev` comes last
+/// since it is the catch-all that usually carries pytest when nothing narrower
+/// exists.
 const TEST_SETS: [&str; 4] = ["test", "tests", "testing", "dev"];
-
-/// The first of [`TEST_SETS`] that is `declared`
-fn test_set(declared: impl Fn(&str) -> bool) -> Option<String> {
-    TEST_SETS
-        .iter()
-        .find(|name| declared(name))
-        .map(|name| name.to_string())
-}
 
 /// The sections of an ini file
 type Sections = HashMap<String, HashMap<String, Option<String>>>;
@@ -290,18 +272,8 @@ fn requirements_files<'a>(
 /// CPython release the jobs could run on and is ignored.
 fn pinned_minor(path: &Path) -> Option<u64> {
     let version = super::pinned_version(&path.join(".python-version"))?;
-    let mut parts = version.split('.');
-    let numeric = |part: Option<&str>| {
-        part.filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-            .and_then(|p| p.parse::<u64>().ok())
-    };
-    if numeric(parts.next())? != 3 {
-        return None;
-    }
-    let minor = numeric(parts.next())?;
-    match (parts.next(), parts.next()) {
-        (None, None) => Some(minor),
-        (patch @ Some(_), None) => numeric(patch).map(|_| minor),
+    match super::release_numbers(&version)?[..] {
+        [3, minor, ..] => Some(minor),
         _ => None,
     }
 }
@@ -473,9 +445,8 @@ fn requirement_sets(
         add(SetKind::PoetryGroup, "dev", packages(dev));
     }
     for (name, group) in table("/tool/poetry/group").into_iter().flatten() {
-        if let Some(dependencies) = group.get("dependencies").and_then(Value::as_object) {
-            add(SetKind::PoetryGroup, name, packages(dependencies));
-        }
+        let dependencies = group.get("dependencies").and_then(Value::as_object);
+        add(SetKind::PoetryGroup, name, dependencies.map(packages).unwrap_or_default());
     }
     for file in requirements_files(path, &[&TEST_SETS[..], &TYPING_SETS].concat()) {
         let contents = fs::read_to_string(path.join(&file)).unwrap_or_default();
@@ -498,7 +469,7 @@ fn requirement_sets(
 fn type_checking(
     path: &Path,
     pyproject: &Value,
-    setup_cfg: &Sections,
+    sets: &[(RequirementSet, Vec<String>)],
 ) -> Option<TypeChecking> {
     let mypy = mypy_targets(path, pyproject);
     let pyright = path.join("pyrightconfig.json").is_file()
@@ -507,7 +478,6 @@ fn type_checking(
         return None;
     }
 
-    let sets = requirement_sets(path, pyproject, setup_cfg);
     let listed_in = |checker: TypeChecker| {
         let mut listing = sets.iter().filter(|(_, names)| names.iter().any(|n| n == checker.name()));
         listing.next().map(|(set, _)| set.clone())
@@ -550,7 +520,6 @@ pub(super) fn gather(path: &Path) -> Option<PythonFacts> {
     let has = |key: &str| pyproject.pointer(key).is_some();
     let flag = |key: &str| pyproject.pointer(key).and_then(Value::as_bool);
     let text = |key: &str| pyproject.pointer(key).and_then(Value::as_str);
-    let test_set_in = |table: &str| test_set(|name| has(&format!("{table}/{name}")));
 
     // `[project]` alone describes an application as often as a library:
     // `uv init` writes one with no `[build-system]`, and uv (like PDM)
@@ -595,12 +564,17 @@ pub(super) fn gather(path: &Path) -> Option<PythonFacts> {
         .map(str::to_string)
         .or_else(|| setup_cfg.get("options")?.get("python_requires")?.clone());
 
-    let test_extra = test_set_in("/project/optional-dependencies").or_else(|| {
-        let extras = setup_cfg.get("options.extras_require")?;
-        test_set(|name| extras.contains_key(name))
-    });
-    let poetry_test_group = test_set_in("/tool/poetry/group")
-        .or_else(|| has("/tool/poetry/dev-dependencies").then(|| "dev".to_string()));
+    let sets = requirement_sets(path, &pyproject, &setup_cfg);
+    let test_set = |kind| {
+        let mut sets = sets.iter().map(|(set, _)| set);
+        sets.find(|set| set.kind == kind && TEST_SETS.contains(&set.name.as_str())).cloned()
+    };
+    let test_file = requirements_files(path, &TEST_SETS).next();
+    let test_sets: Vec<RequirementSet> = [SetKind::Extra, SetKind::Group, SetKind::PoetryGroup]
+        .into_iter()
+        .filter_map(test_set)
+        .chain(test_file.map(|name| RequirementSet { kind: SetKind::File, name }))
+        .collect();
     let buildable = has_setup_py || unparsed_pyproject || has("/project") || has("/build-system");
     let application = has("/project") && !package && !has_setup_py;
     let installable = buildable && package_mode && !application;
@@ -609,7 +583,7 @@ pub(super) fn gather(path: &Path) -> Option<PythonFacts> {
         && (has("/tool/uv/workspace")
             || has("/project") && (has("/tool/uv/sources") || has("/tool/uv/index")));
     let installer = if !package_mode
-        || poetry_test_group.is_some()
+        || test_sets.iter().any(|set| set.kind == SetKind::PoetryGroup)
         || has("/tool/poetry/name") && !buildable
     {
         Some(Installer::Poetry)
@@ -629,16 +603,13 @@ pub(super) fn gather(path: &Path) -> Option<PythonFacts> {
         requires_python,
         poetry_python: text("/tool/poetry/dependencies/python").map(str::to_string),
         pinned_minor: pinned_minor(path),
-        test_extra,
-        test_group: test_set_in("/dependency-groups"),
-        poetry_test_group,
-        test_requirements: requirements_files(path, &TEST_SETS).next(),
+        test_sets,
         has_tests: has_tests(path, &pyproject),
         version_from_git: version_from_git(path, &pyproject),
         has_rust_extension: build_requires(&pyproject, &RUST_BUILDERS),
         has_extension: has_extension(path, &pyproject),
         cibuildwheel_options: cibuildwheel_options(&pyproject),
-        type_checking: type_checking(path, &pyproject, &setup_cfg),
+        type_checking: type_checking(path, &pyproject, &sets),
     })
 }
 
@@ -855,6 +826,11 @@ mod tests {
         assert_eq!(gather(dir.path()).unwrap().requires_python, None);
     }
 
+    /// The name of the set of one kind the test job installs
+    fn test_set(facts: &PythonFacts, kind: SetKind) -> Option<&str> {
+        facts.test_sets.iter().find(|set| set.kind == kind).map(|set| set.name.as_str())
+    }
+
     fn pyproject_facts(contents: &str) -> PythonFacts {
         let dir = tempdir().unwrap();
         fs::write(dir.path().join("pyproject.toml"), contents).unwrap();
@@ -895,18 +871,18 @@ mod tests {
             "[project]\nname = \"p\"\n[project.optional-dependencies]\n\
              docs = [\"sphinx\"]\ndev = [\"black\"]\ntests = [\"pytest-asyncio\"]\n",
         );
-        assert_eq!(facts.test_extra.as_deref(), Some("tests"), "narrowest name wins");
-        assert_eq!(facts.test_group, None);
+        assert_eq!(test_set(&facts, SetKind::Extra), Some("tests"), "narrowest name wins");
+        assert_eq!(test_set(&facts, SetKind::Group), None);
 
         let facts = pyproject_facts("[dependency-groups]\ndev = [\"pytest\"]\n");
-        assert_eq!(facts.test_group.as_deref(), Some("dev"));
-        assert_eq!(facts.test_extra, None);
+        assert_eq!(test_set(&facts, SetKind::Group), Some("dev"));
+        assert_eq!(test_set(&facts, SetKind::Extra), None);
 
         // Extras nobody would run the tests with are left alone
         let facts = pyproject_facts(
             "[project]\nname = \"p\"\n[project.optional-dependencies]\ndocs = [\"sphinx\"]\n",
         );
-        assert_eq!(facts.test_extra, None);
+        assert_eq!(test_set(&facts, SetKind::Extra), None);
     }
 
     const SETUP_CFG: &str = "[metadata]\nname = p\n\n\
@@ -921,7 +897,8 @@ mod tests {
             fs::write(dir.path().join(name), contents).unwrap();
         }
         let facts = gather(dir.path()).unwrap();
-        (facts.requires_python, facts.test_extra)
+        let extra = test_set(&facts, SetKind::Extra).map(str::to_string);
+        (facts.requires_python, extra)
     }
 
     /// setuptools reads the interpreters and extras from setup.cfg. `test`
@@ -957,22 +934,22 @@ mod tests {
              [tool.poetry.group.test.dependencies]\npytest-asyncio = \"*\"\n",
         );
         assert_eq!(
-            facts.poetry_test_group.as_deref(),
+            test_set(&facts, SetKind::PoetryGroup),
             Some("test"),
             "narrowest name wins"
         );
-        assert_eq!(facts.test_group, None);
+        assert_eq!(test_set(&facts, SetKind::Group), None);
 
         // The pre-1.2 table is the `dev` group to Poetry
         let facts = pyproject_facts(
             "[tool.poetry]\nname = \"p\"\n[tool.poetry.dev-dependencies]\npytest = \"*\"\n",
         );
-        assert_eq!(facts.poetry_test_group.as_deref(), Some("dev"));
+        assert_eq!(test_set(&facts, SetKind::PoetryGroup), Some("dev"));
 
         let facts = pyproject_facts(
             "[tool.poetry]\nname = \"p\"\n[tool.poetry.group.docs.dependencies]\nsphinx = \"*\"\n",
         );
-        assert_eq!(facts.poetry_test_group, None);
+        assert_eq!(test_set(&facts, SetKind::PoetryGroup), None);
     }
 
     fn test_requirements_with(files: &[&str]) -> Option<String> {
@@ -983,7 +960,7 @@ mod tests {
             fs::create_dir_all(file.parent().unwrap()).unwrap();
             fs::write(file, "pytest-mock\n").unwrap();
         }
-        gather(dir.path()).unwrap().test_requirements
+        test_set(&gather(dir.path()).unwrap(), SetKind::File).map(str::to_string)
     }
 
     #[test]
