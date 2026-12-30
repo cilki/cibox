@@ -563,24 +563,36 @@ impl Rule for PythonTypecheck {
         let typing = facts.python.as_ref().and_then(|py| py.type_checking.as_ref());
         let checker = typing.map_or(TypeChecker::Mypy, |typing| typing.checker);
         let name = checker.name();
-        let command = if typing.is_some_and(|typing| typing.has_targets) {
-            name.to_string()
-        } else {
-            format!("{name} .")
-        };
 
-        let mut shell = install_shell(facts, package(facts));
+        let (mut shell, steps) = if let Some(stage) = typing.and_then(|typing| typing.hook_stage) {
+            // pre-commit installs the version and the stubs the hook names
+            // into an environment of its own, and the hook has the files and
+            // the arguments. Only this checks what the developers check.
+            let mut command = format!("pre-commit run {name} --all-files");
+            if stage != "pre-commit" {
+                command += &format!(" --hook-stage {stage}");
+            }
+            let steps = vec![
+                Step::checkout(),
+                Step::run("Install pre-commit", "pip install pre-commit"),
+                Step::run("Type-check", command),
+            ];
+            (shell(package(facts)), steps)
+        } else {
+            // A checker without the project's dependencies reports every import
+            let mut steps = vec![test_checkout(facts)];
+            steps.extend(install_steps(facts, true));
+            // Leaves the version alone that the project's requirements installed
+            steps.push(Step::run(format!("Install {name}"), format!("pip install {name}")));
+            let targets = if typing.is_some_and(|typing| typing.has_targets) { "" } else { " ." };
+            steps.push(Step::run("Type-check", format!("{name}{targets}")));
+            (install_shell(facts, package(facts)), steps)
+        };
         if checker == TypeChecker::Pyright {
             // The package on PyPI is a wrapper that runs on Node.js. Its older
             // versions also fetch pyright with npm, which the image doesn't have.
             shell.packages.push("nodejs".to_string());
         }
-        // A checker without the project's dependencies reports every import
-        let mut steps = vec![test_checkout(facts)];
-        steps.extend(install_steps(facts, true));
-        // Leaves the version alone that the project's requirements installed
-        steps.push(Step::run(format!("Install {name}"), format!("pip install {name}")));
-        steps.push(Step::run("Type-check", command));
         vec![Job::new(self.id(), self.name(), Stage::Lint)
             .with_shell(shell)
             .with_timeout(30)
@@ -1199,6 +1211,33 @@ mod tests {
         assert_eq!(typecheck_commands(&files), ["pip install -e .", "pip install pyright", "pyright"]);
         let shell = PythonTypecheck.jobs(&facts_with(&files)).remove(0).shell.unwrap();
         assert_eq!(shell.packages, ["python312", "nodejs"]);
+    }
+
+    #[test]
+    fn test_typecheck_runs_the_projects_own_hook() {
+        // Lists mypy and compiles Rust, neither of which the hook needs
+        let pyproject = "[project]\nname = \"app\"\n\
+                         [build-system]\nrequires = [\"maturin\"]\n\
+                         [dependency-groups]\ndev = [\"mypy\"]\n\
+                         [tool.mypy]\n";
+        for (repo, id, options, command, packages) in [
+            ("pre-commit/mirrors-mypy", "mypy", "", "pre-commit run mypy --all-files", vec!["python312"]),
+            (
+                "RobertCraigie/pyright-python",
+                "pyright",
+                ", stages: [manual]",
+                "pre-commit run pyright --all-files --hook-stage manual",
+                vec!["python312", "nodejs"],
+            ),
+        ] {
+            let hook = format!(
+                "repos:\n- repo: https://github.com/{repo}\n  rev: v1\n  hooks:\n  - {{id: {id}{options}}}\n"
+            );
+            let files = [("pyproject.toml", pyproject), (".pre-commit-config.yaml", hook.as_str())];
+            assert_eq!(typecheck_commands(&files), ["pip install pre-commit", command]);
+            let shell = PythonTypecheck.jobs(&facts_with(&files)).remove(0).shell.unwrap();
+            assert_eq!(shell.packages, packages);
+        }
     }
 
     /// Force-enabling the rule on a project with no Python at all leaves the

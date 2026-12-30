@@ -1,3 +1,4 @@
+use super::pre_commit::Hook;
 use configparser::ini::Ini;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
@@ -81,6 +82,9 @@ pub struct TypeChecking {
     /// Where the project lists the checker, usually beside its plugins and
     /// the stubs the code is checked against
     pub requirements: Option<RequirementSet>,
+    /// The stage of the project's pre-commit hook that runs the checker, see
+    /// [`hook_stage`]
+    pub hook_stage: Option<&'static str>,
 }
 
 /// Facts about a Python project
@@ -465,9 +469,35 @@ fn requirement_sets(
     sets
 }
 
-/// The type checker the project at `path` configures. With a configuration
-/// for both, it is the one the project lists among its requirements, or else
-/// mypy.
+/// The stage of the pre-commit hook that runs `checker`, or `None` without a
+/// hook that works on a CI runner. The ones published for mypy and pyright
+/// bring the checker along. A local hook starts whatever the developer has
+/// installed, and one that names a Python version fails where only another is.
+fn hook_stage(hooks: &[Hook], checker: TypeChecker) -> Option<&'static str> {
+    let published = match checker {
+        TypeChecker::Mypy => "/mirrors-mypy",
+        TypeChecker::Pyright => "/pyright-python",
+    };
+    let hook = hooks.iter().find(|hook| {
+        hook.id == checker.name()
+            && hook.repo.trim_end_matches('/').trim_end_matches(".git").ends_with(published)
+            && hook.language.as_deref().is_none_or(|language| language == "python")
+            && hook.python.as_deref().is_none_or(|python| ["python", "python3"].contains(&python))
+    })?;
+    let runs_in = |names: &[&str]| hook.stages.iter().any(|stage| names.contains(&stage.as_str()));
+    // `commit` and `push` are what pre-commit called them before 3.2
+    if hook.stages.is_empty() || runs_in(&["pre-commit", "commit"]) {
+        Some("pre-commit")
+    } else if runs_in(&["manual"]) {
+        Some("manual")
+    } else {
+        runs_in(&["pre-push", "push"]).then_some("pre-push")
+    }
+}
+
+/// The type checker the project at `path` configures, in a file of its own or
+/// as a pre-commit hook. With both checkers, it is the one with a hook, then
+/// the one the project lists among its requirements, or else mypy.
 fn type_checking(
     path: &Path,
     pyproject: &Value,
@@ -476,28 +506,25 @@ fn type_checking(
     let mypy = mypy_targets(path, pyproject);
     let pyright = path.join("pyrightconfig.json").is_file()
         || pyproject.pointer("/tool/pyright").is_some();
-    if mypy.is_none() && !pyright {
-        return None;
-    }
+    let hooks = super::pre_commit::hooks(path);
 
-    let listed_in = |checker: TypeChecker| {
-        let mut listing = sets.iter().filter(|(_, names)| names.iter().any(|n| n == checker.name()));
-        listing.next().map(|(set, _)| set.clone())
-    };
-    let checker = if mypy.is_none()
-        || pyright
-            && listed_in(TypeChecker::Mypy).is_none()
-            && listed_in(TypeChecker::Pyright).is_some()
-    {
-        TypeChecker::Pyright
-    } else {
-        TypeChecker::Mypy
-    };
-    Some(TypeChecking {
-        checker,
-        has_targets: checker == TypeChecker::Pyright || mypy == Some(true),
-        requirements: listed_in(checker),
-    })
+    let configured = [(TypeChecker::Mypy, mypy.is_some()), (TypeChecker::Pyright, pyright)]
+        .into_iter()
+        .map(|(checker, has_config)| {
+            let mut listing =
+                sets.iter().filter(|(_, names)| names.iter().any(|n| n == checker.name()));
+            let typing = TypeChecking {
+                checker,
+                has_targets: checker == TypeChecker::Pyright || mypy == Some(true),
+                requirements: listing.next().map(|(set, _)| set.clone()),
+                hook_stage: hook_stage(&hooks, checker),
+            };
+            (typing, has_config)
+        })
+        .filter(|(typing, has_config)| *has_config || typing.hook_stage.is_some())
+        .map(|(typing, _)| typing);
+    // The first of equals, so mypy
+    configured.min_by_key(|typing| (typing.hook_stage.is_none(), typing.requirements.is_none()))
 }
 
 pub(super) fn gather(path: &Path) -> Option<PythonFacts> {
@@ -1119,7 +1146,7 @@ mod tests {
             ("pyproject.toml", "[tool.pyright]\n", TypeChecker::Pyright, true),
             ("pyrightconfig.json", "{}", TypeChecker::Pyright, true),
         ] {
-            let expected = TypeChecking { checker, has_targets, requirements: None };
+            let expected = TypeChecking { checker, has_targets, requirements: None, hook_stage: None };
             assert_eq!(type_checking_with(&[(file, contents)]), Some(expected), "{file}: {contents}");
         }
         assert_eq!(type_checking_with(&[]), None);
@@ -1172,6 +1199,58 @@ mod tests {
             let facts = pyproject_facts(&format!("{config}[dependency-groups]\n{groups}"));
             assert_eq!(facts.type_checking.unwrap().checker, expected, "{groups}");
         }
+    }
+
+    #[test]
+    fn test_type_checker_is_found_by_its_pre_commit_hook() {
+        const MYPY: &str = "https://github.com/pre-commit/mirrors-mypy";
+        const PYRIGHT: &str = "https://github.com/RobertCraigie/pyright-python";
+        let found = |config: &str, repos: &[(&str, &str)]| {
+            let hooks: String = repos
+                .iter()
+                .map(|(repo, hook)| format!("- repo: {repo}\n  hooks:\n  - {{{hook}}}\n"))
+                .collect();
+            let config = format!("{config}repos:\n{hooks}");
+            let typing = type_checking_with(&[(".pre-commit-config.yaml", &config)])?;
+            Some((typing.checker, typing.hook_stage.unwrap()))
+        };
+
+        // Without a configuration of the checker's own
+        for (hook, stage) in [
+            ("id: mypy", Some("pre-commit")),
+            ("id: mypy, language: python, language_version: python3", Some("pre-commit")),
+            ("id: mypy, stages: [manual, pre-commit]", Some("pre-commit")),
+            ("id: mypy, stages: [commit]", Some("pre-commit")),
+            ("id: mypy, stages: [manual]", Some("manual")),
+            ("id: mypy, stages: [push]", Some("pre-push")),
+            ("id: mypy, stages: [commit-msg]", None),
+            // Whatever mypy or Python the developer has
+            ("id: mypy, language: system", None),
+            ("id: mypy, language_version: python3.9", None),
+            ("id: other", None),
+        ] {
+            assert_eq!(found("", &[(MYPY, hook)]), stage.map(|s| (TypeChecker::Mypy, s)), "{hook}");
+        }
+        let git = format!("{MYPY}.git");
+        assert!(found("", &[(&git, "id: mypy")]).is_some());
+        assert_eq!(found("", &[("local", "id: mypy, language: system")]), None);
+
+        // The defaults hold for a hook that says nothing else
+        let manual = "default_stages: [manual]\n";
+        assert_eq!(found(manual, &[(MYPY, "id: mypy")]), Some((TypeChecker::Mypy, "manual")));
+        let pinned = "default_language_version: {python: python3.9}\n";
+        assert_eq!(found(pinned, &[(MYPY, "id: mypy")]), None);
+
+        let pyright = (PYRIGHT, "id: pyright");
+        assert_eq!(found("", &[pyright]), Some((TypeChecker::Pyright, "pre-commit")));
+        assert_eq!(
+            found("", &[pyright, (MYPY, "id: mypy")]),
+            Some((TypeChecker::Mypy, "pre-commit"))
+        );
+        // The checker with a hook goes before the one that is only configured
+        let hook = format!("repos:\n- repo: {PYRIGHT}\n  hooks:\n  - id: pyright\n");
+        let files = [("mypy.ini", "[mypy]\n"), (".pre-commit-config.yaml", &hook)];
+        assert_eq!(type_checking_with(&files).unwrap().checker, TypeChecker::Pyright);
     }
 
     /// pytest exits 5 when it collects nothing, so a project without tests

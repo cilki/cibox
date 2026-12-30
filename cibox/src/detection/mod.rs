@@ -12,6 +12,7 @@ mod git;
 mod go;
 mod nix;
 mod node;
+mod pre_commit;
 mod python;
 mod rust;
 mod search;

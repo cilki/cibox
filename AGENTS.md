@@ -188,18 +188,29 @@ or `setup.py`.
 - mypy: `mypy.ini`, `.mypy.ini`, `[tool.mypy]`, or a `[mypy]` section in
   `setup.cfg`.
 - pyright: `pyrightconfig.json` or `[tool.pyright]`.
+- Either: the hook published for it (`mirrors-mypy`, `pyright-python`) in
+  `.pre-commit-config.yaml`.
 
-With both, it is the one listed among the project's requirements, or else mypy.
-A project that configures neither gets no job, since code nobody has
-type-checked yet would fail on every push.
+With both, it is the one with a hook, then the one listed among the project's
+requirements, or else mypy. A project that configures neither gets no job,
+since code nobody has type-checked yet would fail on every push.
 
-A checker reports every import it can't resolve, so the job installs what
-`python-test` does. It adds the extra, dependency group, Poetry group or
-requirements file that lists the checker, if that is another one: the stubs and
-plugins are usually there too, and so is the version. A project that lists the
-checker nowhere gets the newest. The project itself is installed with `pip
-install -e`, because setuptools leaves a copy of it in `build/` otherwise and
-mypy fails on a module it finds twice.
+A project with a hook has it run, with `pre-commit run mypy --all-files`: the
+hook names the version, the stubs, the arguments and the files the project
+passes with. pre-commit installs all of that apart from the project, which the
+job then doesn't install. A hook only in the `manual` or `pre-push` stage is
+run in that stage. One with a `language` other than Python, or a
+`language_version` that names a release, needs what a developer's machine has
+and is ignored, as is a `local` one.
+
+Without a hook, the job runs the checker itself. A checker reports every import
+it can't resolve, so the job installs what `python-test` does. It adds the
+extra, dependency group, Poetry group or requirements file that lists the
+checker, if that is another one: the stubs and plugins are usually there too,
+and so is the version. A project that lists the checker nowhere gets the
+newest. The project itself is installed with `pip install -e`, because
+setuptools leaves a copy of it in `build/` otherwise and mypy fails on a module
+it finds twice.
 
 mypy gets the targets its configuration names (`files`, `packages` or
 `modules`), or `.` without any. Submodules are checked like the rest of the

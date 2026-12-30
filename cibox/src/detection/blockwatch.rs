@@ -1,4 +1,3 @@
-use std::fs;
 use std::path::Path;
 
 /// Whether the project says it uses blockwatch: a `blockwatch.toml` at the
@@ -6,33 +5,20 @@ use std::path::Path;
 ///
 /// Tags in comments are all blockwatch needs, but they don't count. Finding
 /// them means reading every file, and `<block` is also just markup.
+///
+/// The hook may come from blockwatch's own repository or be a local one. The
+/// ids are `blockwatch` and `blockwatch-commit-msg`.
 pub(super) fn is_used(path: &Path) -> bool {
     path.join("blockwatch.toml").is_file()
-        || fs::read_to_string(path.join(".pre-commit-config.yaml"))
-            .is_ok_and(|config| has_hook(&config))
-}
-
-/// Whether a pre-commit configuration runs blockwatch, from its own
-/// repository or as a local hook. The ids are `blockwatch` and
-/// `blockwatch-commit-msg`.
-fn has_hook(config: &str) -> bool {
-    let Ok(config) = serde_yaml::from_str::<serde_yaml::Value>(config) else {
-        return false;
-    };
-    let items = |value: &serde_yaml::Value, key: &str| {
-        let items = value.get(key).and_then(|v| v.as_sequence());
-        items.cloned().unwrap_or_default()
-    };
-    items(&config, "repos")
-        .iter()
-        .flat_map(|repo| items(repo, "hooks"))
-        .filter_map(|hook| hook.get("id")?.as_str().map(str::to_string))
-        .any(|id| id == "blockwatch" || id == "blockwatch-commit-msg")
+        || super::pre_commit::hooks(path)
+            .iter()
+            .any(|hook| hook.id == "blockwatch" || hook.id == "blockwatch-commit-msg")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use tempfile::tempdir;
 
     #[test]
