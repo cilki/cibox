@@ -141,6 +141,10 @@ pub(crate) fn with_versions(job: Job, versions: &[String], shell_for: impl Fn(&s
 /// job runs in the configured image. A job that builds no shell is left as
 /// the rule made it.
 ///
+/// A job that builds the project also gets pkg-config with the packages. The
+/// compiler finds their headers and libraries by itself, but many builds ask
+/// pkg-config for the flags and give up when the command is missing.
+///
 /// Without a configured shell, the jobs build on the one detected in the
 /// project, except those that only read the source: they would download all of
 /// it for nothing, and fail whenever it doesn't build.
@@ -157,6 +161,10 @@ fn apply_nix(jobs: &mut [Job], facts: &ProjectFacts, config: &CiboxConfig) {
         }
         let detected = facts.dev_shell.filter(|_| !job.source_only);
         let base = shell.or(detected.map(DevShell::expr));
+        let mut packages = packages.clone();
+        if !packages.is_empty() && !job.source_only {
+            packages.push("pkg-config".to_string());
+        }
         for shell in job.shells_mut() {
             shell.merge(Shell {
                 packages: packages.clone(),
@@ -499,6 +507,26 @@ mod tests {
             assert_eq!(job, plain, "{}", job.id);
         }
         assert!(jobs.iter().any(|job| !job.uses_shell()));
+    }
+
+    /// The libraries of `nix.packages` are no use to a build that looks them
+    /// up with pkg-config and doesn't find the command
+    #[test]
+    fn test_packages_bring_pkg_config_to_the_jobs_that_build() {
+        let facts = ProjectFacts::default();
+        let mut config = CiboxConfig::default();
+        config.go_test.versions = Some(vec!["1.26".to_string(), "1.27".to_string()]);
+        let plain = all_jobs(&facts, &config);
+        config.nix.packages = Some(vec!["openssl".to_string()]);
+        let has = |shell: &Shell| shell.packages.iter().any(|p| p == "pkg-config");
+        for (mut job, mut plain) in all_jobs(&facts, &config).into_iter().zip(plain) {
+            let (id, builds) = (job.id.clone(), !job.source_only);
+            for (shell, plain) in job.shells_mut().zip(plain.shells_mut()) {
+                // The Rust jobs have it either way
+                let expected = has(plain) || builds;
+                assert_eq!(has(shell), expected, "{id}: {:?}", shell.packages);
+            }
+        }
     }
 
     #[test]

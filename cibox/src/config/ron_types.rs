@@ -167,7 +167,8 @@ pub struct CiboxConfig {
 pub struct NixConfig {
     /// Extra nixpkgs packages for every job's shell, e.g. ["openssl",
     /// "protobuf"]: the native dependencies a build links against or runs.
-    /// Headers and pkg-config files come along.
+    /// Headers and pkg-config files come along, and so does pkg-config itself
+    /// in the jobs that build the project.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub packages: Option<Vec<String>>,
     /// A dev shell of your own for every job to build on, as a nix

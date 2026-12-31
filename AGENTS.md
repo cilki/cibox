@@ -497,10 +497,12 @@ The `nix` section of `cibox.ron` applies to every dev shell:
 
 `packages` adds nixpkgs attributes to every shell: the native libraries a
 build links against, since a shell holds nothing beyond a C toolchain that
-its job didn't name. `shell` is a dev shell of the project's own, as a nix expression,
-that every job builds on, in place of the detected one (see below). `image`
-replaces the cibox image with a mirror or a build of one's own, and may pin it
-to a digest
+its job didn't name. With them comes `pkg-config`, in every job but the
+`Job::source_only` ones: many builds look a library up with it and fail
+without the command. `shell` is a dev shell of the project's own, as a nix
+expression, that every job builds on, in place of the detected one (see
+below). `image` replaces the cibox image with a mirror or a build of one's
+own, and may pin it to a digest
 (`cilki/cibox:1@sha256:<64 hex digits>`), which every platform pulls by.
 Unlike the docker rules' `images`, which are build targets, it is never
 passed to `docker build -t`. `cibox validate` rejects a package
