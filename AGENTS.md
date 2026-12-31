@@ -38,8 +38,8 @@ auto-enabled by detection and individually overridable in `cibox.ron`.
   are conformed, re-added when missing, or pruned when their rule is off;
   everything the user added is preserved. A commented-out managed job stays
   commented but gets its content regenerated ("disabled") —
-  `generator::disabled` finds those blocks by uncommenting candidate comment
-  runs and parsing them. Missing/empty files and `--force` get the full
+  `generator::disabled` finds each of those jobs by its key in a run of
+  comments, and parses it with the comment lines indented below. Missing/empty files and `--force` get the full
   `generator::render_file` output. What happens to each file is decided by
   `generator::pending_updates`, which writes nothing.
 - The editor TUI (`cibox/src/editor/`) only ever writes `cibox.ron`, and

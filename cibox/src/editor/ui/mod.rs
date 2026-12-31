@@ -1,5 +1,5 @@
 use crate::editor::state::{EditorState, Focus, Row, RuleRow};
-use crate::generator::{FileChange, FileUpdate};
+use crate::generator::{header_key, uncomment_line, FileChange, FileUpdate};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Margin, Rect},
     style::{Color, Modifier, Style},
@@ -294,35 +294,11 @@ fn job_owners(text: &str, owner: &JobOwner) -> Vec<Option<&'static str>> {
 /// A line's effective indent and its content, comment marker stripped;
 /// `None` for a line with no content, comment or otherwise
 fn measure_line(line: &str) -> Option<(usize, &str)> {
-    let trimmed = line.trim_start();
-    let indent = line.len() - trimmed.len();
-    let (indent, body) = match trimmed.strip_prefix('#') {
-        Some(comment) => {
-            let comment = comment.strip_prefix(' ').unwrap_or(comment);
-            let body = comment.trim_start();
-            (indent + comment.len() - body.len(), body)
-        }
-        None => (indent, trimmed),
+    let (indent, body) = match uncomment_line(line) {
+        Some((hash, depth, body)) => (hash + depth, body),
+        None => (line.len() - line.trim_start().len(), line.trim_start()),
     };
     (!body.is_empty()).then_some((indent, body))
-}
-
-/// The key a `key:` line opens, quotes removed; `None` for anything else
-fn header_key(body: &str) -> Option<&str> {
-    if body.starts_with('-') {
-        return None;
-    }
-    let (key, rest) = body.split_once(':')?;
-    if !(rest.is_empty() || rest.starts_with(char::is_whitespace)) {
-        return None;
-    }
-    let key = key.trim();
-    let key = key
-        .strip_prefix('"')
-        .and_then(|k| k.strip_suffix('"'))
-        .or_else(|| key.strip_prefix('\'').and_then(|k| k.strip_suffix('\'')))
-        .unwrap_or(key);
-    (!key.is_empty()).then_some(key)
 }
 
 /// The sizes the two scrolling panels were drawn at, which is what their

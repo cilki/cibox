@@ -3,10 +3,9 @@
 //! Users disable a cibox job by commenting its block out; `cibox update`
 //! keeps regenerating the commented content so it is current when
 //! uncommented. This module finds those blocks and converts between the
-//! commented and plain forms. No YAML is interpreted by hand: a candidate
-//! comment run is uncommented textually and handed to `serde_yaml` — it is a
-//! disabled job only if the result parses to mappings whose keys are all
-//! cibox-managed job ids.
+//! commented and plain forms. A block starts at the key of a managed job and
+//! runs over the comment lines indented below it, and `serde_yaml` has the
+//! last word: it is a disabled job only if it parses to one once uncommented.
 
 use crate::config::Platform;
 use crate::generator::JobFilter;
@@ -14,15 +13,14 @@ use serde_yaml::Value;
 use std::ops::Range;
 use yaml_edit::{AsYaml, SyntaxKind, YamlFile};
 
-/// Contiguous comment lines defining disabled jobs.
-pub(crate) struct DisabledBlock {
-    /// The job ids the block defines, in order
-    pub ids: Vec<String>,
-    /// The uncommented content: job id → job body
-    pub jobs: serde_yaml::Mapping,
-    /// Byte range of the whole lines the block occupies in the source text
+/// A commented-out job
+pub(crate) struct DisabledJob {
+    pub id: String,
+    /// The uncommented job body
+    pub body: Value,
+    /// Byte range of the whole lines the job occupies in the source text
     pub span: Range<usize>,
-    /// Column the job keys sit at once uncommented (re-emit indentation)
+    /// Column the job's key sits at once uncommented (re-emit indentation)
     pub indent: usize,
 }
 
@@ -39,7 +37,7 @@ pub(crate) struct DisabledEntries {
 
 #[derive(Default)]
 pub(crate) struct Scan {
-    pub blocks: Vec<DisabledBlock>,
+    pub jobs: Vec<DisabledJob>,
     pub entries: Vec<DisabledEntries>,
 }
 
@@ -168,7 +166,8 @@ pub(crate) fn scan(platform: Platform, text: &str, file: &YamlFile, filter: &Job
         let span = line_span(text, &run);
         match region {
             Region::Jobs => {
-                scan.blocks.extend(parse_blocks(text, span, filter));
+                let jobs = job_spans(text, span, filter).into_iter();
+                scan.jobs.extend(jobs.filter_map(|job| parse_job(text, job)));
             }
             Region::Workflow(name) => {
                 if let Some(entries) = parse_entries(text, span, filter, name) {
@@ -202,156 +201,100 @@ pub(crate) fn line_span(text: &str, range: &Range<usize>) -> Range<usize> {
     start..end
 }
 
-/// Strip the comment marker from one line: drop the leading whitespace, the
-/// `#`, and at most one following space. `None` if the line is blank.
-/// Returns the column the `#` sat at and the remaining content.
-fn uncomment_line(line: &str) -> Option<(usize, &str)> {
+/// Strip the comment marker, the `#` and at most one space, from a comment
+/// line: the column of the `#`, how deep what follows is indented behind the
+/// marker, and that content, which may be empty. `None` for any other line.
+pub(crate) fn uncomment_line(line: &str) -> Option<(usize, usize, &str)> {
     let trimmed = line.trim_start();
-    if trimmed.is_empty() {
+    let comment = trimmed.strip_prefix('#')?;
+    let comment = comment.strip_prefix(' ').unwrap_or(comment);
+    let body = comment.trim_start();
+    Some((line.len() - trimmed.len(), comment.len() - body.len(), body))
+}
+
+/// The key a `key:` line opens, quotes removed; `None` for anything else
+pub(crate) fn header_key(body: &str) -> Option<&str> {
+    if body.starts_with('-') {
         return None;
     }
-    let indent = line.len() - trimmed.len();
-    let content = trimmed.strip_prefix('#')?;
-    Some((indent, content.strip_prefix(' ').unwrap_or(content)))
+    let (key, rest) = body.split_once(':')?;
+    if !(rest.is_empty() || rest.starts_with(char::is_whitespace)) {
+        return None;
+    }
+    let key = key.trim();
+    let key = key
+        .strip_prefix('"')
+        .and_then(|k| k.strip_suffix('"'))
+        .or_else(|| key.strip_prefix('\'').and_then(|k| k.strip_suffix('\'')))
+        .unwrap_or(key);
+    (!key.is_empty()).then_some(key)
 }
 
-/// Uncomment the lines of `text[span]` into a column-0 YAML fragment.
-/// Returns the fragment and the effective indent of its first line in the
-/// original document (hash column + content indentation).
-fn uncomment_span(text: &str, span: &Range<usize>) -> Option<(String, usize)> {
-    let mut lines = Vec::new();
-    for line in text[span.clone()].lines() {
-        match uncomment_line(line) {
-            Some((indent, content)) => lines.push((indent, content)),
-            None if line.trim().is_empty() => lines.push((0, "")),
-            None => return None,
+/// Uncomment whole lines into a YAML fragment at column 0, and tell the column
+/// its first line was at. `None` if one of the lines isn't a comment.
+fn uncomment(text: &str) -> Option<(String, usize)> {
+    let mut first = None;
+    let mut fragment = String::new();
+    for line in text.lines() {
+        if !line.trim().is_empty() {
+            let (hash, depth, body) = uncomment_line(line)?;
+            if !body.is_empty() {
+                let (dedent, _) = *first.get_or_insert((depth, hash + depth));
+                fragment.push_str(&" ".repeat(depth.saturating_sub(dedent)));
+                fragment.push_str(body);
+            }
         }
+        fragment.push('\n');
     }
-    let (first_hash, first_content) = lines.iter().find(|(_, c)| !c.is_empty())?;
-    let dedent = first_content.len() - first_content.trim_start().len();
-    let indent = first_hash + dedent;
-    let fragment: String = lines
-        .iter()
-        .map(|(_, content)| {
-            let content = if content.len() >= dedent && content[..dedent].trim().is_empty() {
-                &content[dedent..]
-            } else {
-                content.trim_start()
-            };
-            format!("{content}\n")
-        })
-        .collect();
-    Some((fragment, indent))
-}
-
-/// Read the blocks of disabled jobs out of a comment run. Mostly the run is
-/// one: its uncommented text parses to a mapping whose keys are all managed
-/// job ids with mapping bodies — and [`opens_managed_key`] can already tell
-/// when it doesn't, without parsing. A run that fails has other comments next
-/// to the commented job, such as a note above it or the heading of the job
-/// below it, and is searched for the jobs one at a time ([`job_spans`]), so
-/// that the rest stays an ordinary comment.
-fn parse_blocks(text: &str, span: Range<usize>, filter: &JobFilter) -> Vec<DisabledBlock> {
-    if opens_managed_key(text, &span, filter) {
-        if let Some(block) = parse_block_exact(text, span.clone(), filter) {
-            return vec![block];
-        }
-    }
-    job_spans(text, span, filter)
-        .into_iter()
-        .filter_map(|job| parse_block_exact(text, job, filter))
-        .collect()
+    let (_, column) = first?;
+    Some((fragment, column))
 }
 
 /// The lines of a comment run that look like a commented-out job: one that
-/// uncomments to a bare managed `key:`, and those below it that are indented
-/// deeper. Blank lines in between belong to the job, those after it don't.
+/// uncomments to the key of a managed job, and those below it that are
+/// indented deeper. Blank lines and further comments in between belong to the
+/// job, those after it don't. The rest of the run, such as a note above the job
+/// or the heading of the one below it, stays an ordinary comment.
+///
+/// Depth is measured behind the `#`, whose own column can differ between the
+/// lines of one job: removing the job above on the syntax tree leaves the
+/// indentation of its key to the first comment below. The next job in the run
+/// may be commented out in another style, so its key is told by the column.
 fn job_spans(text: &str, run: Range<usize>, filter: &JobFilter) -> Vec<Range<usize>> {
     let mut spans: Vec<Range<usize>> = Vec::new();
-    // The column of the key whose body is being read
-    let mut open: Option<usize> = None;
+    // The column and depth of the key whose body is being read
+    let mut open: Option<(usize, usize)> = None;
     let mut offset = run.start;
     for line in text[run].split_inclusive('\n') {
         let start = offset;
         offset += line.len();
-        let (hash, content) = match uncomment_line(line) {
-            Some((hash, content)) if !content.trim().is_empty() => (hash, content),
-            Some(_) => continue,
-            None if line.trim().is_empty() => continue,
-            None => {
-                open = None;
-                continue;
-            }
-        };
-        let column = hash + content.len() - content.trim_start().len();
-        if open.is_some_and(|key| column > key) {
-            spans.last_mut().expect("an open job has a span").end = offset;
+        let Some((hash, depth, body)) = uncomment_line(line) else {
+            open = open.filter(|_| line.trim().is_empty());
             continue;
-        }
-        let key = content.trim().strip_suffix(':').unwrap_or("");
-        open = (!key.contains(char::is_whitespace) && filter.managed(key)).then_some(column);
-        if open.is_some() {
+        };
+        let column = hash + depth;
+        let managed = header_key(body).is_some_and(|key| filter.managed(key));
+        if managed && open.is_none_or(|(key, _)| column <= key) {
+            open = Some((column, depth));
             spans.push(start..offset);
+        } else if !body.is_empty() && open.is_some_and(|(_, key)| depth > key) {
+            spans.last_mut().expect("an open job has a span").end = offset;
+        } else if !body.is_empty() && !body.starts_with('#') {
+            open = None;
         }
     }
     spans
 }
 
-/// Whether [`parse_block_exact`] has any chance on this run, decided without
-/// parsing it.
-///
-/// Almost every comment in a pipeline is prose, and in a big one there are
-/// hundreds of them; handing each to `serde_yaml` to be told so is the bulk
-/// of what scanning for disabled jobs costs. A run can only read as a block
-/// of disabled jobs if its first content line opens a mapping whose first key
-/// is a managed job id, and when that key is a plain scalar — which is how
-/// cibox writes job keys, and so how a commented-out cibox job reads — the
-/// line says which id it is without being parsed.
-///
-/// `true` whenever the answer isn't certain: a key that is quoted, anchored,
-/// tagged, or inside a flow mapping still goes to the parser, as does a run
-/// with a non-comment line in it (which `uncomment_span` rejects anyway).
-fn opens_managed_key(text: &str, span: &Range<usize>, filter: &JobFilter) -> bool {
-    let first = text[span.clone()]
-        .lines()
-        .filter_map(uncomment_line)
-        .map(|(_, content)| content.trim())
-        .find(|content| !content.is_empty());
-    let Some(content) = first else {
-        return false; // nothing to parse
-    };
-    // A plain key ends at the first `:`; `a:b` with no space after the colon
-    // is one scalar and no mapping at all, but it is still not a managed key
-    let key = content
-        .split_once(':')
-        .map_or(content, |(key, _)| key)
-        .trim_end();
-    if !key.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
-        return true;
-    }
-    filter.managed(key)
-}
-
-fn parse_block_exact(text: &str, span: Range<usize>, filter: &JobFilter) -> Option<DisabledBlock> {
-    let (fragment, indent) = uncomment_span(text, &span)?;
-    let Ok(Value::Mapping(jobs)) = serde_yaml::from_str::<Value>(&fragment) else {
-        return None;
-    };
-    if jobs.is_empty() {
-        return None;
-    }
-    let mut ids = Vec::new();
-    for (key, value) in &jobs {
-        let id = key.as_str()?;
-        // A job body is a mapping; anything else is prose or a heading
-        if !filter.managed(id) || !value.is_mapping() {
-            return None;
-        }
-        ids.push(id.to_string());
-    }
-    Some(DisabledBlock {
-        ids,
-        jobs,
+/// Read one of [`job_spans`]. A job body is a mapping; anything else is prose
+/// or a heading.
+fn parse_job(text: &str, span: Range<usize>) -> Option<DisabledJob> {
+    let (fragment, indent) = uncomment(&text[span.clone()])?;
+    let job: serde_yaml::Mapping = serde_yaml::from_str(&fragment).ok()?;
+    let (id, body) = job.into_iter().next().filter(|(_, body)| body.is_mapping())?;
+    Some(DisabledJob {
+        id: id.as_str()?.to_string(),
+        body,
         span,
         indent,
     })
@@ -363,7 +306,7 @@ fn parse_entries(
     filter: &JobFilter,
     workflow: String,
 ) -> Option<DisabledEntries> {
-    let (fragment, indent) = uncomment_span(text, &span)?;
+    let (fragment, indent) = uncomment(&text[span.clone()])?;
     let Ok(Value::Sequence(entries)) = serde_yaml::from_str::<Value>(&fragment) else {
         return None;
     };
@@ -438,14 +381,15 @@ mod tests {
             "  # rust-test:\n  #   runs-on: ubuntu-latest\n",
             "  #rust-test:\n  #  runs-on: ubuntu-latest\n",
             "# rust-test:\n#   runs-on: ubuntu-latest\n",
+            // What removing the job above leaves of the style before
+            "  #   rust-test:\n#     runs-on: ubuntu-latest\n",
         ] {
             let text = format!("name: CI\non: [push]\njobs:\n{style}  other:\n    runs-on: x\n");
             let scan = scan_text(Platform::GitHub, &text);
-            assert_eq!(scan.blocks.len(), 1, "{style:?}");
-            assert_eq!(scan.blocks[0].ids, vec!["rust-test"], "{style:?}");
-            let body = scan.blocks[0].jobs.get("rust-test").unwrap();
+            assert_eq!(scan.jobs.len(), 1, "{style:?}");
+            assert_eq!(scan.jobs[0].id, "rust-test", "{style:?}");
             assert_eq!(
-                body.get("runs-on").and_then(Value::as_str),
+                scan.jobs[0].body.get("runs-on").and_then(Value::as_str),
                 Some("ubuntu-latest"),
                 "{style:?}"
             );
@@ -456,13 +400,12 @@ mod tests {
     fn test_scan_tolerates_interior_blank_and_prose_above() {
         let text = "name: CI\njobs:\n  # too flaky, revisit\n  # rust-test:\n  #   runs-on: x\n\n  #   steps:\n  #     - run: cargo test\n  other:\n    runs-on: x\n";
         let scan = scan_text(Platform::GitHub, text);
-        assert_eq!(scan.blocks.len(), 1);
-        let block = &scan.blocks[0];
-        assert_eq!(block.ids, vec!["rust-test"]);
+        assert_eq!(scan.jobs.len(), 1);
+        let job = &scan.jobs[0];
+        assert_eq!(job.id, "rust-test");
         // The prose line stays outside the block
-        assert!(!text[block.span.clone()].contains("flaky"));
-        let body = block.jobs.get("rust-test").unwrap();
-        assert!(body.get("steps").is_some());
+        assert!(!text[job.span.clone()].contains("flaky"));
+        assert!(job.body.get("steps").is_some());
     }
 
     /// A comment below a commented-out job, often the heading of the next job,
@@ -475,11 +418,11 @@ mod tests {
             "name: CI\njobs:\n  # note: flaky\n{first}\n  # why this one is off\n{second}  # My own job\n  other:\n    runs-on: x\n"
         );
         let scan = scan_text(Platform::GitHub, &text);
-        let blocks: Vec<&str> = scan.blocks.iter().map(|b| &text[b.span.clone()]).collect();
+        let blocks: Vec<&str> = scan.jobs.iter().map(|b| &text[b.span.clone()]).collect();
         assert_eq!(blocks, [first, second]);
-        assert_eq!(scan.blocks[0].ids, ["rust-test"]);
-        assert!(scan.blocks[0].jobs["rust-test"].get("steps").is_some());
-        assert_eq!(scan.blocks[1].ids, ["rust-fmt"]);
+        assert_eq!(scan.jobs[0].id, "rust-test");
+        assert!(scan.jobs[0].body.get("steps").is_some());
+        assert_eq!(scan.jobs[1].id, "rust-fmt");
     }
 
     /// Comments are collected one region at a time, so they have to be put
@@ -491,31 +434,31 @@ mod tests {
     fn test_scan_groups_runs_in_document_order() {
         let text = "name: CI\njobs:\n  # rust-test:\n  #   runs-on: x\n  #   steps:\n  #     - run: cargo test\n  other:\n    runs-on: x\n# a trailing note at the root\n";
         let scan = scan_text(Platform::GitHub, text);
-        assert_eq!(scan.blocks.len(), 1);
-        assert_eq!(scan.blocks[0].ids, vec!["rust-test"]);
-        assert!(!text[scan.blocks[0].span.clone()].contains("trailing"));
+        assert_eq!(scan.jobs.len(), 1);
+        assert_eq!(scan.jobs[0].id, "rust-test");
+        assert!(!text[scan.jobs[0].span.clone()].contains("trailing"));
     }
 
     #[test]
     fn test_scan_ignores_prose_headers_and_custom_jobs() {
         let text = "# Required CI variables: TOKEN\nstages: [test]\n# rust-test: runs the tests\n# my-own-job:\n#   stage: test\nreal:\n  stage: test\n";
         let scan = scan_text(Platform::GitLab, text);
-        assert!(scan.blocks.is_empty());
+        assert!(scan.jobs.is_empty());
     }
 
     #[test]
     fn test_scan_ignores_comments_inside_job_bodies() {
         let text = "name: CI\njobs:\n  real:\n    steps:\n      # rust-test:\n      #   nested: note\n      - run: hi\n";
         let scan = scan_text(Platform::GitHub, text);
-        assert!(scan.blocks.is_empty());
+        assert!(scan.jobs.is_empty());
     }
 
     #[test]
     fn test_scan_finds_gitlab_top_level_job() {
         let text = "stages: [test]\n# rust-test:\n#   stage: test\n#   script: [cargo test]\nreal:\n  stage: test\n";
         let scan = scan_text(Platform::GitLab, text);
-        assert_eq!(scan.blocks.len(), 1);
-        assert_eq!(scan.blocks[0].indent, 0);
+        assert_eq!(scan.jobs.len(), 1);
+        assert_eq!(scan.jobs[0].indent, 0);
     }
 
     #[test]
@@ -543,18 +486,15 @@ mod tests {
         // A bare `# rust-test:` heading is prose, not a disabled job
         let text = "name: CI\njobs:\n  # rust-test:\n  real:\n    runs-on: x\n";
         let scan = scan_text(Platform::GitHub, text);
-        assert!(scan.blocks.is_empty());
+        assert!(scan.jobs.is_empty());
     }
 
-    /// A run whose key cibox can't read off the line — quoted here — is the
-    /// case [`opens_managed_key`] has to give up on rather than rule out, so
-    /// the parser still gets to say it is a disabled job.
     #[test]
-    fn test_scan_finds_commented_job_behind_an_unreadable_key() {
+    fn test_scan_finds_commented_job_behind_a_quoted_key() {
         let text = "name: CI\njobs:\n  # \"rust-test\":\n  #   runs-on: x\n  other:\n    runs-on: x\n";
         let scan = scan_text(Platform::GitHub, text);
-        assert_eq!(scan.blocks.len(), 1);
-        assert_eq!(scan.blocks[0].ids, vec!["rust-test"]);
+        assert_eq!(scan.jobs.len(), 1);
+        assert_eq!(scan.jobs[0].id, "rust-test");
     }
 
     /// Prose that is shaped like a mapping is still prose. `rust-test` is a
@@ -570,7 +510,7 @@ mod tests {
         ] {
             let text = format!("name: CI\njobs:\n{prose}  other:\n    runs-on: x\n");
             let scan = scan_text(Platform::GitHub, &text);
-            assert!(scan.blocks.is_empty(), "{prose:?}");
+            assert!(scan.jobs.is_empty(), "{prose:?}");
         }
     }
 
@@ -578,8 +518,7 @@ mod tests {
     fn test_comment_out_round_trips_through_uncomment() {
         let fragment = "rust-test:\n  runs-on: ubuntu-latest\n  steps:\n    - run: cargo test\n";
         let commented = comment_out(fragment, 2);
-        let span = 0..commented.len();
-        let (back, indent) = uncomment_span(&commented, &span).unwrap();
+        let (back, indent) = uncomment(&commented).unwrap();
         assert_eq!(back, fragment);
         assert_eq!(indent, 2);
     }

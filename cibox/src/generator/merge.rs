@@ -15,7 +15,7 @@
 
 use crate::config::Platform;
 use crate::error::Result;
-use crate::generator::disabled::{self, DisabledBlock, DisabledEntries};
+use crate::generator::disabled::{self, DisabledEntries, DisabledJob};
 use crate::generator::{reconcile_required_variables, JobFilter, PlannedFile};
 use crate::ir::{Job, Stage};
 use crate::platforms::circleci::lower::lower_circleci;
@@ -119,7 +119,7 @@ fn merge_lf(
     }
 
     let region = JobsRegion::of(platform, &parse, &file.path)?;
-    let split = split_plan(&file.jobs, &region.keys, scan.blocks, filter);
+    let split = split_plan(&file.jobs, &region.keys, scan.jobs, filter);
     let current = parse.values()?;
     let canonical = match platform {
         Platform::GitHub | Platform::Gitea => serde_yaml::to_value(lower_github_gated(
@@ -322,7 +322,7 @@ impl Parse {
 /// exist on the same side of the merge.
 struct Split {
     /// Comment blocks that really do define disabled managed jobs
-    blocks: Vec<DisabledBlock>,
+    blocks: Vec<DisabledJob>,
     /// The ids `blocks` define, i.e. the jobs the user disabled
     disabled_ids: Vec<String>,
     /// Managed jobs that will be active in the file, in plan order
@@ -344,16 +344,16 @@ impl Split {
 fn split_plan(
     planned: &[Job],
     existing_keys: &[String],
-    blocks: Vec<DisabledBlock>,
+    blocks: Vec<DisabledJob>,
     filter: &JobFilter,
 ) -> Split {
     // An active key shadows a commented block of the same id: the block is
     // then an ordinary comment, not a disabled job.
-    let blocks: Vec<DisabledBlock> = blocks
+    let blocks: Vec<DisabledJob> = blocks
         .into_iter()
-        .filter(|b| !b.ids.iter().any(|id| existing_keys.contains(id)))
+        .filter(|block| !existing_keys.contains(&block.id))
         .collect();
-    let disabled_ids: Vec<String> = blocks.iter().flat_map(|b| b.ids.clone()).collect();
+    let disabled_ids: Vec<String> = blocks.iter().map(|block| block.id.clone()).collect();
 
     let (mut disabled, mut active): (Vec<Job>, Vec<Job>) = planned
         .iter()
@@ -542,35 +542,22 @@ fn apply_job_ops(region: &JobsRegion, ops: &JobOps, plan: &JobsPlan) -> Result<(
 /// content went stale (still commented), delete blocks whose jobs are no
 /// longer generated, leave up-to-date blocks exactly as the user wrote them.
 fn block_edits(
-    blocks: &[DisabledBlock],
+    blocks: &[DisabledJob],
     canonical_jobs: &serde_yaml::Mapping,
     counts: &mut Counts,
 ) -> Result<Vec<Edit>> {
     let mut edits = Vec::new();
     for block in blocks {
-        let kept: Vec<&String> = block
-            .ids
-            .iter()
-            .filter(|id| get(canonical_jobs, id).is_some())
-            .collect();
-        counts.removed += block.ids.len() - kept.len();
-        counts.disabled += kept.len();
-        let unchanged = kept.len() == block.ids.len()
-            && kept
-                .iter()
-                .all(|id| get(&block.jobs, id) == get(canonical_jobs, id));
-        if unchanged {
-            continue;
+        let canonical = get(canonical_jobs, &block.id);
+        match canonical {
+            Some(_) => counts.disabled += 1,
+            None => counts.removed += 1,
         }
-        let mut replacement = String::new();
-        for id in kept {
-            let canonical = get(canonical_jobs, id).expect("filtered above");
-            replacement.push_str(&disabled::comment_out(
-                &render_entry(id, canonical)?,
-                block.indent,
-            ));
+        if canonical != Some(&block.body) {
+            let entry = canonical.map(|job| render_entry(&block.id, job)).transpose()?;
+            let replacement = disabled::comment_out(&entry.unwrap_or_default(), block.indent);
+            edits.push((block.span.clone(), replacement));
         }
-        edits.push((block.span.clone(), replacement));
     }
     Ok(edits)
 }
@@ -2052,6 +2039,20 @@ my-job:
         for existing in [ours, theirs] {
             planned.assert_unchanged(&existing);
         }
+    }
+
+    /// Commented-out jobs that follow each other are still separate jobs:
+    /// bringing one back says nothing about the other
+    #[test]
+    fn test_github_commented_job_stays_off_when_its_neighbor_is_live() {
+        let planned = Planned::ci(Platform::GitHub, &full_facts(), &CiboxConfig::default());
+        let canonical = planned.canonical();
+        let off = comment_out_job(&comment_out_job(&canonical, "rust-test"), "rust-fmt");
+        let live = "jobs:\n  rust-test:\n    runs-on: x\n";
+
+        let (content, counts) = planned.merge(&off.replacen("jobs:\n", live, 1));
+        assert_eq!((counts.disabled, counts.conformed, counts.added), (1, 1, 0), "{}", content);
+        assert!(content.contains("# rust-fmt:"), "{}", content);
     }
 
     #[test]

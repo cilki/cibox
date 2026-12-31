@@ -3,6 +3,7 @@
 mod disabled;
 mod merge;
 
+pub(crate) use disabled::{header_key, uncomment_line};
 pub use merge::{merge_file, Counts, MergeOutcome};
 
 use crate::config::Platform;
