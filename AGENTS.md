@@ -457,11 +457,14 @@ What the shells hold:
   meson-python is compiled again whenever it is imported, so its build
   requirements are installed first and pip builds with those
   (`--no-build-isolation`), not in an environment it deletes afterwards.
-- A project whose `[tool.uv]` has a `workspace`, `sources` or an `index` also
-  gets `uv`, and `python-test`, `python-typecheck` and `vhs` install it with
-  `uv sync`, every member of the workspace included. pip doesn't read those
-  settings and would look for each dependency on PyPI. Any other uv project is
-  installed with pip.
+- A project with a `uv.lock` also gets `uv`, and `python-test`,
+  `python-typecheck` and `vhs` install it with `uv sync`, at the versions the
+  lockfile pins. pip would install the newest ones, and a release of mypy or
+  pytest could then fail the job without a change to the project. The same goes
+  for a project whose `[tool.uv]` has a `workspace` (every member is
+  installed), `sources` or an `index`, locked or not: pip doesn't read those
+  settings and would look for each dependency on PyPI. A meson-python project
+  is installed with pip unless it has one of the three.
 - Jobs that install with pip or run on `bun` also get libstdc++ and zlib on
   `LD_LIBRARY_PATH`. Prebuilt wheels (numpy) and Node-API addons (sharp)
   expect the system to have them, and nix-ld doesn't cover a library loaded

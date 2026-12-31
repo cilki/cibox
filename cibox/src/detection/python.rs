@@ -16,7 +16,9 @@ pub enum Installer {
     /// uv, because `[tool.uv]` says where dependencies come from: a
     /// workspace, `sources` or an `index`. pip reads none of it and looks for
     /// all of them on PyPI, where a workspace member's name is missing or
-    /// somebody else's package.
+    /// somebody else's package. Also uv for a project with a `uv.lock`: pip
+    /// would install the newest release of everything instead of the versions
+    /// the project is developed with, and fail the job over one of those.
     Uv,
     /// pip, for the dependencies alone. pyproject.toml's `[project]` describes
     /// an application rather than a package: there is no `[build-system]` (or
@@ -607,16 +609,21 @@ pub(super) fn gather(path: &Path) -> Option<PythonFacts> {
     let buildable = has_setup_py || unparsed_pyproject || has("/project") || has("/build-system");
     let application = has("/project") && !package && !has_setup_py;
     let installable = buildable && package_mode && !application;
+    let uses_meson = build_requires(&pyproject, &["meson-python"]);
+    // uv, like pip, deletes the environment it builds a project in, which a
+    // meson-python project installed in place still needs when it is imported.
+    // The steps for pip deal with that.
+    let locked = path.join("uv.lock").is_file() && !uses_meson;
     // uv needs a `[project]` to sync, or a workspace of them
-    let uv_sources = !has("/tool/poetry")
+    let uv = !has("/tool/poetry")
         && (has("/tool/uv/workspace")
-            || has("/project") && (has("/tool/uv/sources") || has("/tool/uv/index")));
+            || has("/project") && (has("/tool/uv/sources") || has("/tool/uv/index") || locked));
     let installer = if !package_mode
         || test_sets.iter().any(|set| set.kind == SetKind::PoetryGroup)
         || has("/tool/poetry/name") && !buildable
     {
         Some(Installer::Poetry)
-    } else if uv_sources {
+    } else if uv {
         Some(Installer::Uv)
     } else if application {
         Some(Installer::PipDependencies)
@@ -637,7 +644,7 @@ pub(super) fn gather(path: &Path) -> Option<PythonFacts> {
         version_from_git: version_from_git(path, &pyproject),
         has_rust_extension: build_requires(&pyproject, &RUST_BUILDERS),
         has_extension: has_extension(path, &pyproject),
-        uses_meson: build_requires(&pyproject, &["meson-python"]),
+        uses_meson,
         cibuildwheel_options: cibuildwheel_options(&pyproject),
         type_checking: type_checking(path, &pyproject, &sets),
     })
@@ -1049,6 +1056,30 @@ mod tests {
         // No project for uv to install, or one that is Poetry's
         assert!(!uv(SOURCES));
         assert!(!uv(&format!("{PROJECT}{SOURCES}[tool.poetry]\n")));
+    }
+
+    /// pip would install the newest releases instead of the locked ones
+    #[test]
+    fn test_uv_installs_a_project_with_a_uv_lock() {
+        let installer = |pyproject: &str| {
+            let dir = tempdir().unwrap();
+            fs::write(dir.path().join("pyproject.toml"), pyproject).unwrap();
+            fs::write(dir.path().join("uv.lock"), "version = 1\n").unwrap();
+            gather(dir.path()).unwrap().installer
+        };
+        const PROJECT: &str = "[project]\nname = \"p\"\n";
+        // An application and a package
+        assert_eq!(installer(PROJECT), Some(Installer::Uv));
+        assert_eq!(installer(&format!("{HATCHLING}{PROJECT}")), Some(Installer::Uv));
+
+        // Without its build requirements, meson-python's in-place install
+        // can't be imported
+        let meson = HATCHLING.replace("hatchling", "meson-python");
+        assert_eq!(installer(&format!("{meson}{PROJECT}")), Some(Installer::Pip));
+        // Nothing for uv to install, or a project of Poetry's
+        assert_eq!(installer("[tool.ruff]\n"), None);
+        let poetry = format!("{POETRY_CORE}{PROJECT}[tool.poetry]\n");
+        assert_eq!(installer(&poetry), Some(Installer::Pip));
     }
 
     #[test]
