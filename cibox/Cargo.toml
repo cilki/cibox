@@ -27,6 +27,7 @@ colored = "3.0.0"
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
 ratatui-image = { version = "11", default-features = false, features = ["crossterm"] }
 crossterm = "0.29.0"
+tui-input = { version = "0.15", default-features = false, features = ["crossterm"] }
 similar = "3.2"
 yaml-edit = "0.3.5"
 nodejs-semver = "8"

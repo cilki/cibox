@@ -1,5 +1,6 @@
 use crate::editor::state::{EditorState, Focus};
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use tui_input::backend::crossterm::EventHandler;
 
 pub fn handle_key_event(state: &mut EditorState, key: KeyEvent) {
     // Ignore release/repeat events; they would double-type in insert mode
@@ -18,11 +19,22 @@ pub fn handle_key_event(state: &mut EditorState, key: KeyEvent) {
         return;
     }
 
+    // A text knob is being edited: capture all input, chords included, since
+    // some of them edit text (Ctrl+W deletes a word)
+    if let Some(input) = &mut state.input {
+        match key.code {
+            KeyCode::Enter => state.commit_input(),
+            KeyCode::Esc => state.cancel_input(),
+            _ => {
+                input.handle_event(&Event::Key(key));
+            }
+        }
+        return;
+    }
+
     // crossterm reports a chord as its bare key plus a modifier, so without
-    // this every binding below answers to Ctrl/Alt + its letter as well:
-    // Ctrl+Q quit, and Ctrl/Alt + any letter was typed into the knob under
-    // edit and saved straight to cibox.ron. Shift is deliberately absent —
-    // `?` arrives carrying it.
+    // this every binding below answers to Ctrl/Alt + its letter as well, and
+    // Ctrl+Q quit. Shift is deliberately absent — `?` arrives carrying it.
     if key
         .modifiers
         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
@@ -35,20 +47,6 @@ pub fn handle_key_event(state: &mut EditorState, key: KeyEvent) {
     if state.help_open {
         if matches!(key.code, KeyCode::Char('?') | KeyCode::Esc) {
             state.help_open = false;
-        }
-        return;
-    }
-
-    // A text knob is being edited: capture all input
-    if state.input.is_some() {
-        match key.code {
-            KeyCode::Enter => state.commit_input(),
-            KeyCode::Esc => state.cancel_input(),
-            KeyCode::Backspace => state.input_backspace(),
-            KeyCode::Left => state.caret_left(),
-            KeyCode::Right => state.caret_right(),
-            KeyCode::Char(c) => state.input_push(c),
-            _ => {}
         }
         return;
     }
@@ -137,6 +135,11 @@ mod tests {
     fn state_for(dir: &std::path::Path) -> EditorState {
         let facts = crate::detection::gather_facts(dir);
         EditorState::new(facts, dir.to_path_buf()).unwrap()
+    }
+
+    /// The text of the edit in progress
+    fn typed(state: &EditorState) -> &str {
+        state.input.as_ref().expect("a knob is being edited").value()
     }
 
     fn press(state: &mut EditorState, code: KeyCode) {
@@ -350,15 +353,20 @@ mod tests {
         let dir = project_dir();
         let mut state = state_for(dir.path());
         start_editing_images(&mut state);
-        let buffer = state.input.clone().unwrap();
+        let buffer = typed(&state).to_string();
 
         chord(&mut state, KeyModifiers::CONTROL, 'x');
         chord(&mut state, KeyModifiers::ALT, 'y');
-        assert_eq!(state.input.as_deref(), Some(buffer.as_str()));
+        assert_eq!(typed(&state), buffer);
+        assert!(!state.should_quit);
 
         // A plain keystroke still types
         press(&mut state, KeyCode::Char('z'));
-        assert_eq!(state.input.as_deref(), Some(format!("{buffer}z").as_str()));
+        assert_eq!(typed(&state), format!("{buffer}z"));
+
+        // ...and a chord that edits text does so
+        chord(&mut state, KeyModifiers::CONTROL, 'u');
+        assert_eq!(typed(&state), "");
     }
 
     #[test]
@@ -367,7 +375,7 @@ mod tests {
         let mut state = state_for(dir.path());
         start_editing_images(&mut state);
         let row = state.cursor;
-        while state.input.as_deref() != Some("") {
+        while !typed(&state).is_empty() {
             press(&mut state, KeyCode::Backspace);
         }
         let type_text = |state: &mut EditorState, text: &str| {
@@ -380,10 +388,10 @@ mod tests {
         type_text(&mut state, "aéc");
         press(&mut state, KeyCode::Left);
         type_text(&mut state, "b");
-        assert_eq!(state.input.as_deref(), Some("aébc"));
+        assert_eq!(typed(&state), "aébc");
         press(&mut state, KeyCode::Left);
         press(&mut state, KeyCode::Backspace);
-        assert_eq!(state.input.as_deref(), Some("abc"));
+        assert_eq!(typed(&state), "abc");
 
         // The caret stops at both ends, where there is nothing to delete
         // before it or skip after it
@@ -396,7 +404,7 @@ mod tests {
             press(&mut state, KeyCode::Right);
         }
         type_text(&mut state, ">");
-        assert_eq!(state.input.as_deref(), Some("<abc>"));
+        assert_eq!(typed(&state), "<abc>");
 
         // The arrows didn't collapse the rule or leave the row
         assert_eq!(state.cursor, row);
@@ -405,7 +413,9 @@ mod tests {
         press(&mut state, KeyCode::Left);
         press(&mut state, KeyCode::Esc);
         press(&mut state, KeyCode::Enter);
-        assert_eq!(state.caret, state.input.as_ref().unwrap().len());
+        let prefilled = typed(&state).to_string();
+        type_text(&mut state, "!");
+        assert_eq!(typed(&state), format!("{prefilled}!"));
     }
 
     #[test]
@@ -465,10 +475,10 @@ mod tests {
         let dir = project_dir();
         let mut state = state_for(dir.path());
         start_editing_images(&mut state);
-        let buffer = state.input.clone().unwrap();
+        let buffer = typed(&state).to_string();
 
         press(&mut state, KeyCode::Char('?'));
         assert!(!state.help_open);
-        assert_eq!(state.input.as_deref(), Some(format!("{buffer}?").as_str()));
+        assert_eq!(typed(&state), format!("{buffer}?"));
     }
 }

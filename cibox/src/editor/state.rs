@@ -8,6 +8,7 @@ use crate::generator::JobFilter;
 use crate::rules::{clean_list, resolve, ResolvedRule};
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
+use tui_input::Input;
 
 pub use crate::config::Platform;
 
@@ -36,11 +37,8 @@ pub enum Row {
         /// The value in effect (facts-derived default when not overridden)
         effective: String,
     },
-    /// A checkbox for one of the boolean knobs
-    Checkbox {
-        knob: Checkbox,
-        value: bool,
-    },
+    /// docker-release's `sync_readme`, the one boolean knob, as a checkbox
+    SyncReadme(bool),
 }
 
 /// A string knob the checklist renders as an editable row. Naming the knob
@@ -135,31 +133,6 @@ impl TextKnob {
     }
 }
 
-/// A boolean knob the checklist renders as a checkbox. Flipping one is the
-/// whole of what activating its row does, so the row needs to name which.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Checkbox {
-    /// docker-release's `sync_readme`
-    SyncReadme,
-}
-
-impl Checkbox {
-    pub fn label(&self) -> &'static str {
-        match self {
-            Checkbox::SyncReadme => "sync_readme",
-        }
-    }
-
-    pub fn description(&self) -> String {
-        match self {
-            Checkbox::SyncReadme => "Sync README.md to the Docker Hub repository description on \
-                                     release; needs DOCKER_USERNAME/DOCKER_PASSWORD. Docker Hub \
-                                     only. Press Enter to toggle."
-                .to_string(),
-        }
-    }
-}
-
 /// What the platforms row shows, and accepts, for an empty `platforms`
 /// list: a plain build for the runner's own architecture
 const HOST_PLATFORMS: &str = "host";
@@ -209,10 +182,7 @@ pub struct EditorState {
     /// rebuild the rows until it is committed or cancelled. The row the
     /// buffer belongs to is therefore always `rows[cursor]`, and that row
     /// already says which knob it edits.
-    pub input: Option<String>,
-    /// Where in `input` the caret is, as a byte offset on a char boundary.
-    /// Only means something while an edit is in progress.
-    pub caret: usize,
+    pub input: Option<Input>,
 
     // UI state
     /// Which panel the arrow keys act on
@@ -260,7 +230,6 @@ impl EditorState {
             rules_scroll: 0,
             expanded: HashSet::new(),
             input: None,
-            caret: 0,
             focus: Focus::Rules,
             help_open: false,
             preview: PreviewDiff::default(),
@@ -465,10 +434,7 @@ impl EditorState {
             }
             "docker-release" => vec![
                 self.text_knob_row(TextKnob::DockerImages { release: true }),
-                Row::Checkbox {
-                    knob: Checkbox::SyncReadme,
-                    value: self.config.docker_release.sync_readme.unwrap_or(false),
-                },
+                Row::SyncReadme(self.config.docker_release.sync_readme.unwrap_or(false)),
                 self.text_knob_row(TextKnob::DockerPlatforms),
             ],
             _ => Vec::new(),
@@ -666,10 +632,8 @@ impl EditorState {
 
     /// The text being typed into the row at `index`, if that is the row the
     /// edit in progress belongs to — which is the one under the cursor.
-    pub fn editing(&self, index: usize) -> Option<&str> {
-        (index == self.cursor)
-            .then_some(self.input.as_deref())
-            .flatten()
+    pub fn editing(&self, index: usize) -> Option<&Input> {
+        self.input.as_ref().filter(|_| index == self.cursor)
     }
 
     /// Activate the row under the cursor: toggle a rule or a checkbox, or
@@ -678,16 +642,10 @@ impl EditorState {
         self.edit_error = None;
         match self.rows.get(self.cursor).cloned() {
             Some(Row::Rule(rule)) => self.toggle_rule(&rule),
-            Some(Row::Checkbox { knob, .. }) => self.toggle_checkbox(knob),
-            Some(Row::TextKnob { effective, .. }) => self.start_input(effective),
+            Some(Row::SyncReadme(on)) => self.set_sync_readme(!on),
+            Some(Row::TextKnob { effective, .. }) => self.input = Some(effective.into()),
             None => {}
         }
-    }
-
-    /// Start an edit from `value`, with the caret behind it
-    fn start_input(&mut self, value: String) {
-        self.caret = value.len();
-        self.input = Some(value);
     }
 
     /// Flip a rule's enabled state. An override matching detection is
@@ -700,22 +658,17 @@ impl EditorState {
         self.auto_save_ron();
     }
 
-    /// Flip one boolean knob. The off state matches the default, so it
-    /// collapses back to "unset" and cibox.ron stays delta-only.
-    pub fn toggle_checkbox(&mut self, knob: Checkbox) {
-        match knob {
-            Checkbox::SyncReadme => {
-                let new = !self.config.docker_release.sync_readme.unwrap_or(false);
-                self.config.docker_release.sync_readme = new.then_some(true);
-            }
-        }
+    /// Off matches the default, so it collapses back to "unset" and cibox.ron
+    /// stays delta-only
+    fn set_sync_readme(&mut self, on: bool) {
+        self.config.docker_release.sync_readme = on.then_some(true);
         self.refresh();
         self.auto_save_ron();
     }
 
     /// Commit the text being typed into the knob row under the cursor
     pub fn commit_input(&mut self) {
-        let Some(buffer) = self.input.take() else {
+        let Some(input) = self.input.take() else {
             return;
         };
         let Some(&Row::TextKnob { knob, .. }) = self.rows.get(self.cursor) else {
@@ -725,7 +678,7 @@ impl EditorState {
         // Images can each be fine and still not go together, e.g. when they
         // are on two registries
         let result = self
-            .set_knob(knob, buffer.trim())
+            .set_knob(knob, input.value().trim())
             .and_then(|()| crate::config::validate_docker_images(&self.config));
         if let Err(e) = result {
             self.config = before;
@@ -738,38 +691,6 @@ impl EditorState {
 
     pub fn cancel_input(&mut self) {
         self.input = None;
-    }
-
-    pub fn input_push(&mut self, c: char) {
-        if let Some(buffer) = &mut self.input {
-            buffer.insert(self.caret, c);
-            self.caret += c.len_utf8();
-        }
-    }
-
-    pub fn input_backspace(&mut self) {
-        if let Some(buffer) = &mut self.input {
-            if let Some(c) = buffer[..self.caret].chars().next_back() {
-                self.caret -= c.len_utf8();
-                buffer.remove(self.caret);
-            }
-        }
-    }
-
-    /// Move the caret one character left, stopping at the start
-    pub fn caret_left(&mut self) {
-        if let Some(buffer) = &self.input {
-            let before = buffer[..self.caret].chars().next_back();
-            self.caret -= before.map_or(0, char::len_utf8);
-        }
-    }
-
-    /// Move the caret one character right, stopping at the end
-    pub fn caret_right(&mut self) {
-        if let Some(buffer) = &self.input {
-            let after = buffer[self.caret..].chars().next();
-            self.caret += after.map_or(0, char::len_utf8);
-        }
     }
 
     /// Show the config options of the rule under the cursor.
@@ -823,7 +744,10 @@ impl EditorState {
         match self.current_row() {
             Some(Row::Rule(row)) => row.description.to_string(),
             Some(Row::TextKnob { knob, .. }) => knob.description(),
-            Some(Row::Checkbox { knob, .. }) => knob.description(),
+            Some(Row::SyncReadme(_)) => "Sync README.md to the Docker Hub repository description \
+                                         on release; needs DOCKER_USERNAME/DOCKER_PASSWORD. \
+                                         Docker Hub only. Press Enter to toggle."
+                .to_string(),
             None => String::new(),
         }
     }
@@ -955,11 +879,17 @@ mod tests {
             .unwrap()
     }
 
-    /// Backspace over the whole prefilled buffer of the edit in progress
-    fn clear_input(state: &mut EditorState) {
-        for _ in 0..state.input.as_deref().unwrap_or_default().len() {
-            state.input_backspace();
-        }
+    /// Edit the row under the cursor, replacing its text with `text`
+    fn commit_text(state: &mut EditorState, text: &str) {
+        state.activate_current();
+        assert!(state.input.is_some(), "{:?}", state.current_row());
+        state.input = Some(text.into());
+        state.commit_input();
+    }
+
+    /// The text of the edit in progress on the row at `index`
+    fn editing(state: &EditorState, index: usize) -> Option<&str> {
+        state.editing(index).map(Input::value)
     }
 
     fn rule_index(state: &EditorState, id: &str) -> usize {
@@ -1191,13 +1121,7 @@ mod tests {
                 ..
             }
         ));
-        assert!(matches!(
-            state.rows[idx + 2],
-            Row::Checkbox {
-                knob: Checkbox::SyncReadme,
-                ..
-            }
-        ));
+        assert!(matches!(state.rows[idx + 2], Row::SyncReadme(_)));
         assert!(matches!(
             state.rows[idx + 3],
             Row::TextKnob {
@@ -1255,24 +1179,12 @@ mod tests {
         state.cursor = rule_index(&state, "docker-release");
         state.expand_current();
         let idx = rule_index(&state, "docker-release");
-        assert!(matches!(
-            state.rows[idx + 2],
-            Row::Checkbox {
-                knob: Checkbox::SyncReadme,
-                value: false
-            }
-        ));
+        assert!(matches!(state.rows[idx + 2], Row::SyncReadme(false)));
 
         state.cursor = idx + 2;
         state.activate_current();
         assert_eq!(state.config.docker_release.sync_readme, Some(true));
-        assert!(matches!(
-            state.rows[idx + 2],
-            Row::Checkbox {
-                knob: Checkbox::SyncReadme,
-                value: true
-            }
-        ));
+        assert!(matches!(state.rows[idx + 2], Row::SyncReadme(true)));
         let ron_str = fs::read_to_string(dir.path().join("cibox.ron")).unwrap();
         assert!(ron_str.contains("sync_readme"), "{ron_str}");
         assert!(
@@ -1296,22 +1208,13 @@ mod tests {
         // Nothing is configured, and the information bar names what runs then
         assert!(state.current_description().contains("the default, stable"));
         state.activate_current();
-        assert_eq!(state.editing(state.cursor), Some(""));
+        assert_eq!(editing(&state, state.cursor), Some(""));
         state.cancel_input();
-
-        let commit = |state: &mut EditorState, typed: &str| {
-            state.activate_current();
-            clear_input(state);
-            for c in typed.chars() {
-                state.input_push(c);
-            }
-            state.commit_input();
-        };
 
         // Duplicates collapse, and a version that names no toolchain is
         // dropped rather than saved into a cibox.ron that `cibox update`
         // would refuse to read
-        commit(&mut state, "1.85, nightly, 1.85-alpine, 1.85,");
+        commit_text(&mut state, "1.85, nightly, 1.85-alpine, 1.85,");
         assert_eq!(
             state.config.rust_test.versions,
             Some(vec!["1.85".to_string(), "nightly".to_string()])
@@ -1323,9 +1226,9 @@ mod tests {
         // The next edit starts from the list, and emptying it removes the
         // override
         state.activate_current();
-        assert_eq!(state.editing(state.cursor), Some("1.85, nightly"));
+        assert_eq!(editing(&state, state.cursor), Some("1.85, nightly"));
         state.cancel_input();
-        commit(&mut state, "");
+        commit_text(&mut state, "");
         assert!(state.config.is_default());
     }
 
@@ -1351,19 +1254,14 @@ mod tests {
             .unwrap();
         let commit = |state: &mut EditorState, typed: &str| {
             state.cursor = row;
-            state.activate_current();
-            clear_input(state);
-            for c in typed.chars() {
-                state.input_push(c);
-            }
-            state.commit_input();
+            commit_text(state, typed);
         };
 
         // The row starts out showing the default
         state.cursor = row;
         state.activate_current();
         assert_eq!(
-            state.editing(row),
+            editing(&state, row),
             Some("linux/amd64, linux/arm64")
         );
         state.cancel_input();
@@ -1391,7 +1289,7 @@ mod tests {
         assert!(!generated(&state).contains("buildx"), "{}", generated(&state));
         state.cursor = row;
         state.activate_current();
-        assert_eq!(state.editing(row), Some("host"));
+        assert_eq!(editing(&state, row), Some("host"));
         state.cancel_input();
 
         // The default, or nothing usable, removes the key entirely
@@ -1414,21 +1312,16 @@ mod tests {
 
         // Enter starts editing prefilled with the effective value
         state.activate_current();
-        assert_eq!(state.editing(state.cursor), Some(default.as_str()));
+        assert_eq!(editing(&state, state.cursor), Some(default.as_str()));
         // ...and only on that row
-        assert_eq!(state.editing(state.cursor + 1), None);
+        assert_eq!(editing(&state, state.cursor + 1), None);
 
         // Esc cancels without touching the config
         state.cancel_input();
         assert!(state.config.is_default());
 
         // Typing a custom name stores the override
-        state.activate_current();
-        clear_input(&mut state);
-        for c in "fossable/cibox".chars() {
-            state.input_push(c);
-        }
-        state.commit_input();
+        commit_text(&mut state, "fossable/cibox");
         assert_eq!(
             state.config.docker_build.images,
             Some(DockerImages::LastStage("fossable/cibox".to_string()))
@@ -1437,12 +1330,7 @@ mod tests {
 
         // Committing the facts default clears the override
         state.cursor = rule_index(&state, "docker-build") + 1;
-        state.activate_current();
-        clear_input(&mut state);
-        for c in default.chars() {
-            state.input_push(c);
-        }
-        state.commit_input();
+        commit_text(&mut state, &default);
         assert!(state.config.is_default());
     }
 
@@ -1468,12 +1356,7 @@ mod tests {
         // Typed names are coerced, split on commas, and deduped so the saved
         // file is something the config parser accepts back
         state.cursor = idx + 1;
-        state.activate_current();
-        clear_input(&mut state);
-        for c in "foo, Bar baz, foo,".chars() {
-            state.input_push(c);
-        }
-        state.commit_input();
+        commit_text(&mut state, "foo, Bar baz, foo,");
         assert_eq!(
             state.config.aur_release.packages,
             Some(vec!["foo".to_string(), "bar-baz".to_string()])
@@ -1489,12 +1372,7 @@ mod tests {
         // Committing the facts default (or nothing) clears the override
         let default = state.default_aur_packages().join(", ");
         state.cursor = rule_index(&state, "aur-release") + 1;
-        state.activate_current();
-        clear_input(&mut state);
-        for c in default.chars() {
-            state.input_push(c);
-        }
-        state.commit_input();
+        commit_text(&mut state, &default);
         assert_eq!(state.config.aur_release.packages, None);
     }
 
@@ -1520,11 +1398,9 @@ mod tests {
         // duplicates collapse
         state.cursor = idx + 1;
         state.activate_current();
-        assert_eq!(state.editing(state.cursor), Some(""));
-        for c in "2086, sc1091, SC2086 --severity=error, SC2086".chars() {
-            state.input_push(c);
-        }
-        state.commit_input();
+        assert_eq!(editing(&state, state.cursor), Some(""));
+        state.cancel_input();
+        commit_text(&mut state, "2086, sc1091, SC2086 --severity=error, SC2086");
         assert_eq!(
             state.config.shellcheck.exclude,
             Some(vec!["SC2086".to_string(), "SC1091".to_string()])
@@ -1539,9 +1415,7 @@ mod tests {
 
         // Clearing the row removes the override
         state.cursor = rule_index(&state, "shellcheck") + 1;
-        state.activate_current();
-        clear_input(&mut state);
-        state.commit_input();
+        commit_text(&mut state, "");
         assert_eq!(state.config.shellcheck.exclude, None);
     }
 
@@ -1583,28 +1457,18 @@ mod tests {
         // stores no override
         state.cursor = idx + 1;
         state.activate_current();
-        assert_eq!(state.editing(state.cursor), Some("mobile/android"));
+        assert_eq!(editing(&state, state.cursor), Some("mobile/android"));
         state.commit_input();
         assert_eq!(state.config.android_build.dir, None);
 
         // An invalid dir clears the override rather than saving something
         // the config parser would reject
-        state.activate_current();
-        clear_input(&mut state);
-        for c in "x; curl evil.sh".chars() {
-            state.input_push(c);
-        }
-        state.commit_input();
+        commit_text(&mut state, "x; curl evil.sh");
         assert_eq!(state.config.android_build.dir, None);
 
         // Typed packages are normalized, filtered, and deduped
         state.cursor = rule_index(&state, "android-build") + 2;
-        state.activate_current();
-        clear_input(&mut state);
-        for c in "LLVM, libasound2-dev, pkg$(id), llvm,".chars() {
-            state.input_push(c);
-        }
-        state.commit_input();
+        commit_text(&mut state, "LLVM, libasound2-dev, pkg$(id), llvm,");
         assert_eq!(
             state.config.android_build.apt_packages,
             Some(vec!["llvm".to_string(), "libasound2-dev".to_string()])
@@ -1612,12 +1476,7 @@ mod tests {
 
         // The toolchain accepts the known shapes and drops the default
         state.cursor = rule_index(&state, "android-build") + 3;
-        state.activate_current();
-        clear_input(&mut state);
-        for c in "nightly".chars() {
-            state.input_push(c);
-        }
-        state.commit_input();
+        commit_text(&mut state, "nightly");
         assert_eq!(
             state.config.android_build.rust_toolchain.as_deref(),
             Some("nightly")
@@ -1735,12 +1594,7 @@ mod tests {
                 },
             };
             state.cursor = index;
-            state.activate_current();
-            clear_input(&mut state);
-            for c in typed.chars() {
-                state.input_push(c);
-            }
-            state.commit_input();
+            commit_text(&mut state, typed);
         }
 
         assert_eq!(
@@ -1798,12 +1652,7 @@ mod tests {
                 state.cursor += 1;
 
                 for (typed, expected) in [("me/typed", "me/typed"), ("", default.as_str())] {
-                    state.activate_current();
-                    clear_input(&mut state);
-                    for c in typed.chars() {
-                        state.input_push(c);
-                    }
-                    state.commit_input();
+                    commit_text(&mut state, typed);
 
                     let case = format!("{typed:?} on {id} with ({ron})");
                     let Some(Row::TextKnob {
@@ -1852,12 +1701,7 @@ mod tests {
         state.cursor = rule_index(&state, "docker-build");
         state.expand_current();
         state.cursor = rule_index(&state, "docker-build") + 1;
-        state.activate_current();
-        clear_input(&mut state);
-        for c in "Owner/App; id".chars() {
-            state.input_push(c);
-        }
-        state.commit_input();
+        commit_text(&mut state, "Owner/App; id");
 
         assert_eq!(
             state.config.docker_build.images,
@@ -1874,12 +1718,7 @@ mod tests {
         state.cursor = rule_index(state, id);
         state.expand_current();
         state.cursor += 1;
-        state.activate_current();
-        clear_input(state);
-        for c in typed.chars() {
-            state.input_push(c);
-        }
-        state.commit_input();
+        commit_text(state, typed);
     }
 
     #[test]

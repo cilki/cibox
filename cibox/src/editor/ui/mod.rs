@@ -12,6 +12,7 @@ use ratatui::{
 };
 use ratatui_image::{protocol::StatefulProtocol, StatefulImage};
 use similar::{ChangeTag, TextDiff};
+use tui_input::Input;
 
 /// Lines of context kept around each change, as in `diff -U3`
 const DIFF_CONTEXT: usize = 3;
@@ -434,13 +435,13 @@ fn render_rules_panel(f: &mut Frame, area: Rect, state: &EditorState) -> u16 {
 
         let line = match (row, state.editing(i)) {
             // The knob under edit: its own prefix, then the buffer and caret
-            (Row::TextKnob { .. }, Some(buffer)) => {
+            (Row::TextKnob { .. }, Some(input)) => {
                 let prefix = knob_prefix(row);
                 let room = usize::from(width).saturating_sub(prefix.chars().count());
                 Line::from(vec![
                     dim(prefix),
                     Span::styled(
-                        with_caret(buffer, state.caret, room),
+                        with_caret(input, room),
                         Style::default().fg(Color::Yellow),
                     ),
                 ])
@@ -464,18 +465,18 @@ fn render_rules_panel(f: &mut Frame, area: Rect, state: &EditorState) -> u16 {
                     ),
                 ])
             }
-            (Row::Checkbox { knob, value }, _) => Line::from(vec![
+            (Row::SyncReadme(on), _) => Line::from(vec![
                 Span::styled(
-                    format!("       {} ", if *value { "[✓]" } else { "[ ]" }),
-                    Style::default().fg(if *value {
+                    format!("       {} ", if *on { "[✓]" } else { "[ ]" }),
+                    Style::default().fg(if *on {
                         Color::Green
                     } else {
                         Color::DarkGray
                     }),
                 ),
                 Span::styled(
-                    knob.label(),
-                    Style::default().fg(knob_value_color(is_selected, *value)),
+                    "sync_readme",
+                    Style::default().fg(knob_value_color(is_selected, *on)),
                 ),
             ]),
         };
@@ -528,18 +529,15 @@ fn render_rules_panel(f: &mut Frame, area: Rect, state: &EditorState) -> u16 {
     height
 }
 
-/// The text under edit with the caret drawn at byte offset `caret`. The panel
-/// cuts off what doesn't fit, so when the caret would be past the `room`
-/// columns there are, the text is scrolled left until it is in the last one.
-fn with_caret(buffer: &str, caret: usize, room: usize) -> String {
-    let (before, after) = buffer.split_at(caret);
-    let hidden = (before.chars().count() + 1).saturating_sub(room);
-    before
-        .chars()
-        .skip(hidden)
-        .chain(['▏'])
-        .chain(after.chars())
-        .collect()
+/// The text under edit with the caret drawn in it. The panel cuts off what
+/// doesn't fit, so when the caret would be past the `room` columns there are,
+/// the text is scrolled left until it is in the last one.
+fn with_caret(input: &Input, room: usize) -> String {
+    let caret = input.cursor();
+    let hidden = caret.saturating_sub(room.saturating_sub(1));
+    let mut text: Vec<char> = input.value().chars().collect();
+    text.insert(caret, '▏');
+    text[hidden..].iter().collect()
 }
 
 /// The dim label a knob row draws before its value, which doubles as the
@@ -548,7 +546,7 @@ fn with_caret(buffer: &str, caret: usize, room: usize) -> String {
 fn knob_prefix(row: &Row) -> String {
     match row {
         Row::TextKnob { knob, .. } => format!("       {}: ", knob.label()),
-        Row::Rule(_) | Row::Checkbox { .. } => String::new(),
+        Row::Rule(_) | Row::SyncReadme(_) => String::new(),
     }
 }
 
@@ -865,21 +863,14 @@ mod tests {
             })
             .unwrap();
         state.activate_current();
-        // The buffer starts from the effective image name
-        for _ in 0..state.editing(state.cursor).unwrap().len() {
-            state.input_backspace();
-        }
-        for c in "edited".chars() {
-            state.input_push(c);
-        }
+        state.input = Some("edited".into());
 
         let lines = rendered_panel(&state);
         let drawn: Vec<&String> = lines.iter().filter(|line| line.contains('▏')).collect();
         assert_eq!(drawn.len(), 1, "{}", lines.join("\n"));
         assert!(drawn[0].contains("images: edited▏"), "{:?}", drawn[0]);
 
-        state.caret_left();
-        state.caret_left();
+        state.input = Some(Input::from("edited").with_cursor(4));
         let screen = rendered_panel(&state).join("\n");
         assert!(screen.contains("images: edit▏ed"), "{screen}");
     }
@@ -887,12 +878,12 @@ mod tests {
     /// A value longer than the panel scrolls to keep the caret in view
     #[test]
     fn test_caret_stays_in_view_in_a_long_value() {
-        assert_eq!(with_caret("abcdef", 6, 7), "abcdef▏");
-        assert_eq!(with_caret("abcdef", 6, 4), "def▏");
-        assert_eq!(with_caret("abcdef", 4, 4), "bcd▏ef");
-        assert_eq!(with_caret("abcdef", 0, 4), "▏abcdef");
-        assert_eq!(with_caret("aéc", 3, 2), "é▏c");
-        assert_eq!(with_caret("abc", 3, 0), "▏");
+        assert_eq!(with_caret(&Input::from("abcdef").with_cursor(6), 7), "abcdef▏");
+        assert_eq!(with_caret(&Input::from("abcdef").with_cursor(6), 4), "def▏");
+        assert_eq!(with_caret(&Input::from("abcdef").with_cursor(4), 4), "bcd▏ef");
+        assert_eq!(with_caret(&Input::from("abcdef").with_cursor(0), 4), "▏abcdef");
+        assert_eq!(with_caret(&Input::from("aéc").with_cursor(2), 2), "é▏c");
+        assert_eq!(with_caret(&Input::from("abc").with_cursor(3), 0), "▏");
     }
 
     /// The whole editor drawn at `width` x `height`, without an emblem, one
@@ -929,7 +920,7 @@ mod tests {
     fn row_label(state: &EditorState, index: usize) -> String {
         match &state.rows[index] {
             Row::Rule(rule) => format!("{}  {}", rule.id, rule.name),
-            Row::Checkbox { knob, .. } => knob.label().to_string(),
+            Row::SyncReadme(_) => "sync_readme".to_string(),
             row => knob_prefix(row),
         }
     }

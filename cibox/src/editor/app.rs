@@ -3,18 +3,13 @@ use crate::editor::events::handle_key_event;
 use crate::editor::state::EditorState;
 use crate::editor::ui::{render_ui, Viewports};
 use crate::error::Result;
-use crossterm::{
-    event::{self, Event},
-    execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
-};
-use ratatui::{backend::CrosstermBackend, Terminal};
+use crossterm::event::{self, Event};
+use ratatui::DefaultTerminal;
 use ratatui_image::{
     picker::{Picker, ProtocolType},
     protocol::StatefulProtocol,
     FontSize,
 };
-use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -35,30 +30,15 @@ impl EditorApp {
     }
 
     pub fn run(mut self) -> Result<()> {
-        // Setup terminal
-        enable_raw_mode()?;
-        let mut stdout = io::stdout();
-        execute!(stdout, EnterAlternateScreen)?;
-        let backend = CrosstermBackend::new(stdout);
-        let mut terminal = Terminal::new(backend)?;
-
+        // Also has a panic restore the terminal
+        let mut terminal = ratatui::try_init()?;
         self.help_image = build_help_image();
-
-        // Run the event loop
         let result = self.event_loop(&mut terminal);
-
-        // Cleanup
-        disable_raw_mode()?;
-        execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-        terminal.show_cursor()?;
-
+        ratatui::try_restore()?;
         result
     }
 
-    fn event_loop<B: ratatui::backend::Backend>(&mut self, terminal: &mut Terminal<B>) -> Result<()>
-    where
-        B::Error: Send + Sync + 'static,
-    {
+    fn event_loop(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
         loop {
             // Render, recording the panels' sizes for scrolling
             let mut viewports = Viewports::default();
