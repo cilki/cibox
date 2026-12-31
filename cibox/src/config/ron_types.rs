@@ -34,7 +34,7 @@ pub struct CiboxConfig {
     /// Check the build with the rust-version declared in Cargo.toml
     #[serde(skip_serializing_if = "is_default")]
     pub rust_msrv: RuleToggle,
-    /// Check all feature combinations are additive with cargo-hack
+    /// Check each feature and each pair of features with cargo-hack
     #[serde(skip_serializing_if = "is_default")]
     pub rust_feature_combos: RuleToggle,
     /// Test with the minimal dependency versions Cargo.toml permits

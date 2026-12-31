@@ -383,7 +383,10 @@ impl Rule for RustMsrv {
     }
 }
 
-/// Check every feature combination with cargo-hack
+/// Check that the crate builds with each feature and each pair of features.
+///
+/// Not with every combination: their number doubles with each feature, and
+/// `log` has 258,000. The clippy and test jobs cover all features together.
 pub struct RustFeatureCombos;
 
 impl Rule for RustFeatureCombos {
@@ -396,7 +399,7 @@ impl Rule for RustFeatureCombos {
     }
 
     fn description(&self) -> &'static str {
-        "Check all feature combinations are additive with cargo-hack"
+        "Check each feature and each pair of features with cargo-hack"
     }
 
     fn detect(&self, facts: &ProjectFacts) -> bool {
@@ -417,7 +420,10 @@ impl Rule for RustFeatureCombos {
             .with_steps(vec![
                 Step::checkout(),
                 install_toolchain(&[]),
-                Step::run("Check feature powerset", "cargo hack --feature-powerset check"),
+                Step::run(
+                    "Check feature combinations",
+                    "cargo hack --feature-powerset --depth 2 check",
+                ),
             ])]
     }
 }
@@ -878,7 +884,7 @@ mod tests {
 
         let jobs = RustFeatureCombos.jobs(&with_features);
         assert_eq!(jobs[0].id, "rust-feature-combos");
-        assert!(jobs[0].commands().contains(&"cargo hack --feature-powerset check"));
+        assert!(jobs[0].commands().contains(&"cargo hack --feature-powerset --depth 2 check"));
     }
 
     #[test]
@@ -1239,7 +1245,7 @@ mod tests {
             (
                 RustFeatureCombos.jobs(&facts).remove(0),
                 "cargo-hack",
-                "cargo hack --feature-powerset check",
+                "cargo hack --feature-powerset --depth 2 check",
             ),
         ] {
             assert_eq!(

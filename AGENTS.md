@@ -116,6 +116,11 @@ out, so the jobs pass `--workspace` there. A workspace that sets
 `default-members` gets those members only: that is how a project keeps one that
 can't build in CI out of the jobs.
 
+`rust-feature-combos` checks a library with each of its features and each pair
+of them (`cargo hack --feature-powerset --depth 2`). It doesn't check every
+combination, because their number doubles with each feature: `uuid` has 86,000,
+but 183 up to pairs.
+
 ### Linked blocks
 
 `blockwatch` runs [blockwatch](https://blockwatch.sh) on every push. It checks
