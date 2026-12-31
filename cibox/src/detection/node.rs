@@ -35,11 +35,21 @@ pub struct NodeFacts {
     pub has_lockfile: bool,
     pub has_test_script: bool,
     pub has_lint_script: bool,
+    /// The package.json script that type-checks the project, see
+    /// [`typecheck_script`]
+    pub typecheck_script: Option<&'static str>,
     pub has_tsconfig: bool,
+    /// tsconfig.json lists no files, only `references` to the configurations
+    /// that do, as in a new Vite or Vue project. `tsc` checks nothing then and
+    /// succeeds, unless it is asked to build the references.
+    pub tsconfig_only_references: bool,
     pub has_prettier_config: bool,
     /// `typescript` is a declared dependency, so the install step puts `tsc`
     /// in `node_modules/.bin` at the version the lockfile pins
     pub has_typescript_dep: bool,
+    /// `vue-tsc` is a declared dependency: `tsc` for a project whose code
+    /// imports `.vue` files, which `tsc` itself can't resolve
+    pub has_vue_tsc_dep: bool,
     /// `prettier` is a declared dependency, as above
     pub has_prettier_dep: bool,
     /// `engines.node` from package.json, verbatim: the Node versions the
@@ -74,9 +84,12 @@ pub(super) fn gather(path: &Path) -> Option<NodeFacts> {
         has_lockfile,
         has_test_script,
         has_lint_script: text("/scripts/lint").is_some(),
+        typecheck_script: typecheck_script(&manifest),
         has_tsconfig: path.join("tsconfig.json").is_file(),
+        tsconfig_only_references: tsconfig_only_references(path),
         has_prettier_config: has_prettier_config(path, &manifest),
         has_typescript_dep: has_dependency(&manifest, "typescript"),
+        has_vue_tsc_dep: has_dependency(&manifest, "vue-tsc"),
         has_prettier_dep: has_dependency(&manifest, "prettier"),
         engines_node: text("/engines/node").map(str::to_string),
         pinned_major: pinned_major(path),
@@ -85,6 +98,30 @@ pub(super) fn gather(path: &Path) -> Option<NodeFacts> {
             .flatten(),
         uses_node_gyp: uses_node_gyp(path, &manifest),
     })
+}
+
+/// The package.json script that type-checks the project, by the names projects
+/// use for it. Svelte's templates call theirs `check`, which elsewhere may be
+/// anything.
+fn typecheck_script(manifest: &Value) -> Option<&'static str> {
+    let script = |name: &str| manifest.get("scripts")?.get(name)?.as_str();
+    ["typecheck", "type-check", "check-types", "types:check", "check:types"]
+        .into_iter()
+        .find(|name| script(name).is_some())
+        .or_else(|| script("check")?.contains("svelte-check").then_some("check"))
+}
+
+/// See [`NodeFacts::tsconfig_only_references`]
+fn tsconfig_only_references(path: &Path) -> bool {
+    // JSON with comments and trailing commas, which JSON5 has too
+    let tsconfig: Value = fs::read_to_string(path.join("tsconfig.json"))
+        .ok()
+        .and_then(|contents| json5::from_str(&contents).ok())
+        .unwrap_or_default();
+    let list = |key: &str| tsconfig.get(key).and_then(Value::as_array);
+    list("files").is_some_and(|files| files.is_empty())
+        && list("references").is_some_and(|references| !references.is_empty())
+        && list("include").is_none()
 }
 
 /// The Node major the project at `path` pins, see [`NodeFacts::pinned_major`].
@@ -303,6 +340,35 @@ mod tests {
         assert!(facts.has_lint_script);
         assert!(!facts.has_tsconfig);
         assert!(!facts.has_prettier_config);
+    }
+
+    #[test]
+    fn test_typecheck_script_is_found_by_its_usual_names() {
+        let script = |scripts: &str| {
+            typecheck_script(&serde_json::from_str(&format!(r#"{{"scripts": {scripts}}}"#)).unwrap())
+        };
+        assert_eq!(script(r#"{"type-check": "vue-tsc --build"}"#), Some("type-check"));
+        assert_eq!(script(r#"{"check": "svelte-kit sync && svelte-check"}"#), Some("check"));
+        assert_eq!(script(r#"{"check": "biome check"}"#), None);
+        assert_eq!(script(r#"{"typecheck:docs": "tsc -p docs"}"#), None);
+    }
+
+    #[test]
+    fn test_tsconfig_that_only_references_others() {
+        let only_references = |tsconfig: &str| {
+            let dir = tempdir().unwrap();
+            fs::write(dir.path().join("tsconfig.json"), tsconfig).unwrap();
+            tsconfig_only_references(dir.path())
+        };
+        // With the comments and trailing commas tsc accepts
+        assert!(only_references(
+            "{\n  // the app\n  \"files\": [],\n  \"references\": [{ \"path\": \"./tsconfig.app.json\" },],\n}"
+        ));
+        // Without `files`, tsc takes everything below the directory
+        assert!(!only_references(r#"{"references": [{"path": "./tsconfig.node.json"}]}"#));
+        assert!(!only_references(r#"{"files": [], "include": ["src"], "references": [{"path": "a"}]}"#));
+        assert!(!only_references(r#"{"files": []}"#));
+        assert!(!only_references("not json"));
     }
 
     #[test]

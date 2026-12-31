@@ -89,7 +89,8 @@ pub struct CiboxConfig {
     /// Run the package.json lint script
     #[serde(skip_serializing_if = "is_default")]
     pub node_lint: RuleToggle,
-    /// Type-check TypeScript with tsc --noEmit. Needs `typescript` among the
+    /// Type-check with the package.json script for it (`typecheck`,
+    /// `type-check`...), or else with tsc. That needs `typescript` among the
     /// project's dependencies: the compiler is run from node_modules/.bin,
     /// never downloaded.
     #[serde(skip_serializing_if = "is_default")]

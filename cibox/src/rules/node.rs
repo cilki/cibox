@@ -297,7 +297,20 @@ impl Rule for NodeLint {
     }
 }
 
-/// Type-check TypeScript with tsc
+/// The command that type-checks the project: its own script, which knows about
+/// file types and packages `tsc` alone doesn't, or else the compiler.
+fn typecheck_command(n: &NodeFacts) -> String {
+    if let Some(script) = n.typecheck_script {
+        return run_script(n, script);
+    }
+    let compiler = if n.has_vue_tsc_dep { "vue-tsc" } else { "tsc" };
+    // TypeScript before 5.6 refuses `--noEmit` with `--build`. What it writes
+    // instead goes away with the job.
+    let mode = if n.tsconfig_only_references { "--build" } else { "--noEmit" };
+    tool(n, &format!("{compiler} {mode}"))
+}
+
+/// Type-check with the project's script or with tsc
 pub struct NodeTypecheck;
 
 impl Rule for NodeTypecheck {
@@ -310,7 +323,7 @@ impl Rule for NodeTypecheck {
     }
 
     fn description(&self) -> &'static str {
-        "Type-check TypeScript with tsc --noEmit (requires a typescript dependency)"
+        "Run the package.json type-check script, or tsc (requires a typescript dependency)"
     }
 
     fn detect(&self, facts: &ProjectFacts) -> bool {
@@ -318,10 +331,9 @@ impl Rule for NodeTypecheck {
         // compiler — plenty are committed only for an editor, or for a
         // bundler that carries its own. Running `tsc` anyway would mean
         // fetching one, so leave the rule to be force-enabled instead.
-        facts
-            .node
-            .as_ref()
-            .is_some_and(|n| n.has_tsconfig && n.has_typescript_dep)
+        facts.node.as_ref().is_some_and(|n| {
+            n.typecheck_script.is_some() || n.has_tsconfig && n.has_typescript_dep
+        })
     }
 
     fn jobs(&self, facts: &ProjectFacts) -> Vec<Job> {
@@ -329,7 +341,7 @@ impl Rule for NodeTypecheck {
         vec![
             base_job(self.id(), self.name(), Stage::Lint, 15, &n).with_steps(steps_with_install(
                 &n,
-                Step::run("Type-check", tool(&n, "tsc --noEmit")),
+                Step::run("Type-check", typecheck_command(&n)),
             )),
         ]
     }
@@ -449,6 +461,32 @@ mod tests {
         ]);
         assert!(NodeTypecheck.detect(&facts));
         assert!(NodeFmt.detect(&facts));
+    }
+
+    #[test]
+    fn test_typecheck_checks_what_the_project_checks() {
+        const REFERENCES: &str = r#"{"files": [], "references": [{"path": "./tsconfig.app.json"}]}"#;
+        const DEPS: &str = r#""devDependencies": {"typescript": "^5""#;
+        let bin = |command: &str| format!("./node_modules/.bin/{command}");
+        for (package, tsconfig, command) in [
+            (format!("{{{DEPS}}}}}"), "{}", bin("tsc --noEmit")),
+            (format!("{{{DEPS}}}}}"), REFERENCES, bin("tsc --build")),
+            (format!("{{{DEPS}, \"vue-tsc\": \"^3\"}}}}"), "{}", bin("vue-tsc --noEmit")),
+            (format!("{{{DEPS}, \"vue-tsc\": \"^3\"}}}}"), REFERENCES, bin("vue-tsc --build")),
+            (
+                format!("{{{DEPS}}}, \"scripts\": {{\"type-check\": \"vue-tsc -b\"}}}}"),
+                REFERENCES,
+                "npm run type-check".to_string(),
+            ),
+        ] {
+            let facts = facts_with(&[("package.json", &package), ("tsconfig.json", tsconfig)]);
+            assert!(NodeTypecheck.detect(&facts), "{package}");
+            assert_eq!(NodeTypecheck.jobs(&facts)[0].command("Type-check"), command);
+        }
+
+        // The packages of a monorepo have the compiler and the configuration
+        let monorepo = r#"{"scripts": {"typecheck": "turbo run typecheck"}}"#;
+        assert!(NodeTypecheck.detect(&facts_with(&[("package.json", monorepo)])));
     }
 
     #[test]

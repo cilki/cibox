@@ -452,6 +452,7 @@ dependencies = [
  "configparser",
  "crossterm",
  "glob",
+ "json5",
  "libc",
  "nodejs-semver",
  "pep440_rs",
@@ -1646,6 +1647,16 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "json5"
+version = "1.3.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0d1672679379015593bb4adffc62d139851f65db627fafc8eb140efef83cfab6"
+dependencies = [
+ "serde",
+ "ucd-trie",
 ]
 
 [[package]]

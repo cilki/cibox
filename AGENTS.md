@@ -221,6 +221,19 @@ mypy gets the targets its configuration names (`files`, `packages` or
 `modules`), or `.` without any. Submodules are checked like the rest of the
 tree unless the project's configuration excludes them.
 
+### TypeScript type checks
+
+`node-typecheck` runs the package.json script for it: `typecheck`,
+`type-check`, `check-types`, `types:check`, `check:types`, or a `check` that
+runs `svelte-check`. The script knows what `tsc` alone doesn't: `.svelte` and
+`.astro` files, or the packages of a monorepo.
+
+Without one, a project with a `tsconfig.json` and a `typescript` dependency is
+checked with `tsc --noEmit`, or with `vue-tsc` if it depends on that. A
+`tsconfig.json` with nothing but `references`, as new Vite and Vue projects
+have, needs `--build` instead: `tsc` checks no files there otherwise, and
+succeeds.
+
 ### PyPI releases
 
 `python-release` builds a pure Python package with `python -m build` and
