@@ -1,5 +1,7 @@
+use regex::Regex;
 use std::fs;
 use std::path::Path;
+use std::sync::LazyLock;
 
 /// Facts about a C/C++ project built with CMake (CMakeLists.txt)
 #[derive(Debug, Clone, Default)]
@@ -21,80 +23,20 @@ pub(super) fn gather(path: &Path) -> Option<CmakeFacts> {
 /// Whether a CMakeLists.txt calls `enable_testing()` or `include(CTest)`.
 ///
 /// CMake command names are case-insensitive (`ENABLE_TESTING()` is as valid
-/// as `enable_testing()`, and common in older projects), and a call that is
-/// commented out registers nothing, so the source is matched with its
-/// comments removed and lowercased.
+/// as `enable_testing()`, and common in older projects). A call in a comment
+/// or in a string registers nothing, so those are blanked out first.
 fn registers_tests(contents: &str) -> bool {
-    let code = strip_comments(contents).to_ascii_lowercase();
-    let calls = |name: &str| -> Vec<&str> {
-        code.match_indices(name)
-            .filter(|(at, _)| {
-                !code[..*at]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
-            })
-            .filter_map(|(at, _)| code[at + name.len()..].trim_start().strip_prefix('('))
-            .collect()
-    };
-    !calls("enable_testing").is_empty()
-        || calls("include").into_iter().any(|args| {
-            args.trim_start()
-                .strip_prefix("ctest")
-                .is_some_and(|rest| rest.starts_with(|c: char| c == ')' || c.is_whitespace()))
-        })
-}
-
-/// `contents` with its `#` line comments and `#[[ ]]` bracket comments
-/// blanked out, leaving quoted arguments alone.
-fn strip_comments(contents: &str) -> String {
-    let mut out = String::with_capacity(contents.len());
-    let mut rest = contents;
-    while let Some(c) = rest.chars().next() {
-        match c {
-            '"' => {
-                // A quoted argument runs to the next unescaped quote.
-                let mut end = rest.len();
-                let mut escaped = false;
-                for (i, c) in rest.char_indices().skip(1) {
-                    match c {
-                        _ if escaped => escaped = false,
-                        '\\' => escaped = true,
-                        '"' => {
-                            end = i + 1;
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
-                out.push_str(&rest[..end]);
-                rest = &rest[end..];
-            }
-            '#' => {
-                let after = &rest[1..];
-                let equals = after
-                    .strip_prefix('[')
-                    .map(|s| s.len() - s.trim_start_matches('=').len());
-                let bracket = equals.filter(|&n| after[1 + n..].starts_with('['));
-                let end = match bracket {
-                    Some(n) => {
-                        let close = format!("]{}]", "=".repeat(n));
-                        after[2 + n..]
-                            .find(&close)
-                            .map_or(rest.len(), |i| 1 + 2 + n + i + close.len())
-                    }
-                    None => rest.find('\n').unwrap_or(rest.len()),
-                };
-                out.push(' ');
-                rest = &rest[end..];
-            }
-            _ => {
-                out.push(c);
-                rest = &rest[c.len_utf8()..];
-            }
-        }
-    }
-    out
+    // An escape, a quoted argument, a bracket argument or comment (`[[ ]]`,
+    // `#[==[ ]==]`) or a line comment, whichever starts first: each may
+    // contain what opens another
+    static NOT_CODE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r##"(?s)\\.|"(?:[^"\\]|\\.)*"?|#?\[\[.*?\]\]|#?\[=+\[.*?\]=+\]|#[^\n]*"##)
+            .unwrap()
+    });
+    static CALL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i-u)\b(?:enable_testing\s*\(|include\s*\(\s*ctest[\s)])").unwrap()
+    });
+    CALL.is_match(&NOT_CODE.replace_all(contents, " "))
 }
 
 #[cfg(test)]
@@ -165,6 +107,13 @@ mod tests {
         assert!(registers_tests(
             "message(\"build #1 \\\" done\")\nenable_testing()\n"
         ));
+        // An escaped quote outside one doesn't open it.
+        assert!(registers_tests(
+            "add_definitions(-DVERSION=\\\"1\\\")\nenable_testing()\nset(A \"b\")\n"
+        ));
+        // A call in a string is text.
+        assert!(!registers_tests("message(\"no enable_testing() here\")\n"));
+        assert!(!registers_tests("file(WRITE a [=[\ninclude(CTest)\n]=])\n"));
     }
 
     #[test]
