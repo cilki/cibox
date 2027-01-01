@@ -35,8 +35,60 @@ pub struct RustFacts {
     /// The channel the project's rust-toolchain.toml pins, verbatim, see
     /// [`pinned_channel`]
     pub pinned_channel: Option<String>,
+    /// The project's rustfmt.toml only takes full effect on a nightly, see
+    /// [`formats_on_nightly`]
+    pub formats_on_nightly: bool,
     /// The project builds against Python, see [`uses_pyo3`]
     pub uses_pyo3: bool,
+}
+
+/// The options a stable rustfmt takes (`rustfmt --help=config`, 1.12)
+const STABLE_RUSTFMT_OPTIONS: [&str; 30] = [
+    "array_width",
+    "attr_fn_like_width",
+    "chain_width",
+    "disable_all_formatting",
+    "edition",
+    "fn_args_layout",
+    "fn_call_width",
+    "fn_params_layout",
+    "force_explicit_abi",
+    "hard_tabs",
+    "hex_literal_case",
+    "match_arm_leading_pipes",
+    "match_block_trailing_comma",
+    "max_width",
+    "merge_derives",
+    "newline_style",
+    "print_misformatted_file_names",
+    "remove_nested_parens",
+    "reorder_imports",
+    "reorder_modules",
+    "short_array_element_width_threshold",
+    "single_line_if_else_max_width",
+    "single_line_let_else_max_width",
+    "struct_lit_width",
+    "struct_variant_width",
+    "style_edition",
+    "tab_spaces",
+    "use_field_init_shorthand",
+    "use_small_heuristics",
+    "use_try_shorthand",
+];
+
+/// Whether the project's rustfmt configuration sets an option that isn't
+/// stable, like `imports_granularity`. A stable rustfmt warns about those,
+/// formats without them, and so rejects what a nightly one wrote. An option
+/// stabilized since still counts: a nightly takes it as well.
+fn formats_on_nightly(path: &Path) -> bool {
+    // rustfmt reads the first of the two it finds
+    [".rustfmt.toml", "rustfmt.toml"]
+        .iter()
+        .find_map(|name| fs::read_to_string(path.join(name)).ok())
+        .and_then(|config| config.parse::<toml::Table>().ok())
+        .is_some_and(|config| {
+            config.keys().any(|key| !STABLE_RUSTFMT_OPTIONS.contains(&key.as_str()))
+        })
 }
 
 /// The toolchain channel ("1.88", "nightly-2026-01-01") pinned by the
@@ -223,6 +275,7 @@ pub(super) fn gather(path: &Path) -> Option<RustFacts> {
         is_library: manifest.lib.is_some() || path.join("src/lib.rs").is_file(),
         has_binaries,
         pinned_channel: pinned_channel(path),
+        formats_on_nightly: formats_on_nightly(path),
         uses_pyo3: uses_pyo3(path, &manifest),
     })
 }
@@ -265,6 +318,30 @@ mod tests {
         };
         assert!(lock("pyo3-build-config"));
         assert!(!lock("serde"));
+    }
+
+    #[test]
+    fn test_unstable_rustfmt_options_need_a_nightly() {
+        let needs_nightly = |files: &[(&str, &str)]| {
+            let dir = tempdir().unwrap();
+            fs::write(dir.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+            for (name, contents) in files {
+                fs::write(dir.path().join(name), contents).unwrap();
+            }
+            gather(dir.path()).unwrap().formats_on_nightly
+        };
+        const STABLE: &str = "edition = \"2024\"\nmax_width = 100\nuse_try_shorthand = true\n\
+                              # imports_granularity = \"Crate\"\n";
+        const UNSTABLE: &str = "max_width = 100\ngroup_imports = \"StdExternalCrate\"\n";
+        assert!(!needs_nightly(&[]));
+        assert!(!needs_nightly(&[("rustfmt.toml", "")]));
+        assert!(!needs_nightly(&[("rustfmt.toml", STABLE)]));
+        assert!(needs_nightly(&[("rustfmt.toml", UNSTABLE)]));
+        assert!(needs_nightly(&[(".rustfmt.toml", UNSTABLE)]));
+        // rustfmt never looks at the second one
+        assert!(!needs_nightly(&[(".rustfmt.toml", STABLE), ("rustfmt.toml", UNSTABLE)]));
+        // rustfmt fails on it, whichever toolchain it comes from
+        assert!(!needs_nightly(&[("rustfmt.toml", "group_imports =\n")]));
     }
 
     #[test]

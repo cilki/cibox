@@ -48,25 +48,36 @@ fn build_shell(facts: &ProjectFacts, toolchain: &str) -> Shell {
 /// still gets that one: rustup installs it when cargo first runs, and the
 /// components are added to whichever toolchain is in effect.
 pub(crate) fn install_toolchain(components: &[&str]) -> Step {
-    let components: String = components
-        .iter()
-        .map(|component| format!(" && rustup component add {component}"))
-        .collect();
-    Step::run(
-        "Install Rust",
-        format!("rustup set profile minimal && rustup default \"${TOOLCHAIN_VAR}\"{components}"),
-    )
+    toolchain_step("default", components)
 }
 
 /// Like [`install_toolchain`], for a job that has to run on the toolchain its
 /// shell names even though the project's rust-toolchain.toml pins another.
 /// rustup ranks a directory override above that file, and downloads the
 /// toolchain when it is set.
-fn override_toolchain() -> Step {
+fn override_toolchain(components: &[&str]) -> Step {
+    toolchain_step("override set", components)
+}
+
+fn toolchain_step(command: &str, components: &[&str]) -> Step {
+    let components: String = components
+        .iter()
+        .map(|component| format!(" && rustup component add {component}"))
+        .collect();
     Step::run(
         "Install Rust",
-        format!("rustup set profile minimal && rustup override set \"${TOOLCHAIN_VAR}\""),
+        format!("rustup set profile minimal && rustup {command} \"${TOOLCHAIN_VAR}\"{components}"),
     )
+}
+
+/// The install step of a job that only works on a nightly, which its shell
+/// has to name. A nightly the project pins does as well as the newest, and
+/// comes with the targets and components its toolchain file lists.
+fn install_nightly(facts: &ProjectFacts, components: &[&str]) -> Step {
+    match pinned_channel(facts) {
+        Some(channel) if !channel.starts_with("nightly") => override_toolchain(components),
+        _ => install_toolchain(components),
+    }
 }
 
 /// The channel the project's rust-toolchain.toml pins, if any
@@ -152,7 +163,7 @@ impl Rule for RustTest {
         // With a pinned toolchain in effect, every configured version would
         // test on that one
         let install = if !self.versions.is_empty() && pinned_channel(facts).is_some() {
-            override_toolchain()
+            override_toolchain(&[])
         } else {
             install_toolchain(&[])
         };
@@ -188,14 +199,24 @@ impl Rule for RustFmt {
         is_rust(facts)
     }
 
-    fn jobs(&self, _facts: &ProjectFacts) -> Vec<Job> {
+    fn jobs(&self, facts: &ProjectFacts) -> Vec<Job> {
+        // A project that pins a release formats with that one as often as
+        // not, and its unstable options then do nothing
+        let pins_release = pinned_channel(facts)
+            .is_some_and(|channel| channel.starts_with(|c: char| c.is_ascii_digit()));
+        let unstable_options = facts.rust.as_ref().is_some_and(|r| r.formats_on_nightly);
+        let (toolchain, install) = if unstable_options && !pins_release {
+            ("nightly", install_nightly(facts, &["rustfmt"]))
+        } else {
+            (DEFAULT_TOOLCHAIN, install_toolchain(&["rustfmt"]))
+        };
         vec![Job::new(self.id(), self.name(), Stage::Lint)
             .source_only()
-            .with_shell(shell(DEFAULT_TOOLCHAIN))
+            .with_shell(shell(toolchain))
             .with_timeout(10)
             .with_steps(vec![
                 Step::checkout(),
-                install_toolchain(&["rustfmt"]),
+                install,
                 Step::run("Check formatting", "cargo fmt -- --check"),
             ])]
     }
@@ -294,12 +315,6 @@ impl Rule for RustDoc {
     }
 
     fn jobs(&self, facts: &ProjectFacts) -> Vec<Job> {
-        // A nightly the project pins does as well as the newest, and comes
-        // with the targets and components its toolchain file lists
-        let install = match pinned_channel(facts) {
-            Some(channel) if !channel.starts_with("nightly") => override_toolchain(),
-            _ => install_toolchain(&[]),
-        };
         // Nightly artifacts don't mix with the shared stable rust-cache
         vec![build_job(self, facts, Stage::Lint, 15, "rust-doc-cache")
             // docsrs cfg (e.g. doc_cfg annotations) needs a nightly toolchain
@@ -307,7 +322,7 @@ impl Rule for RustDoc {
             .with_env("RUSTDOCFLAGS", "--cfg docsrs")
             .with_steps(vec![
                 Step::checkout(),
-                install,
+                install_nightly(facts, &[]),
                 Step::run(
                     "Build docs",
                     format!("{} --no-deps --all-features", cargo_all_members(facts, "doc")),
@@ -1232,6 +1247,37 @@ mod tests {
             assert_eq!(&versions.jobs(&facts)[0].steps[1], matrix, "{channel:?}");
             assert_eq!(RustTest::default().jobs(&facts)[0].steps[1], default, "{channel:?}");
             assert_eq!(RustBuild.jobs(&facts)[0].steps[1], default, "{channel:?}");
+        }
+    }
+
+    /// Only a nightly rustfmt takes unstable options. A project that pins a
+    /// release keeps formatting with it, options or not
+    #[test]
+    fn test_fmt_runs_on_nightly_for_unstable_options() {
+        for (channel, toolchain, command) in [
+            (None, "nightly", "default"),
+            (Some("stable"), "nightly", "override set"),
+            (Some("nightly-2026-01-01"), "nightly", "default"),
+            (Some("1.88"), "stable", "default"),
+        ] {
+            let mut rust = crate::detection::RustFacts {
+                pinned_channel: channel.map(str::to_string),
+                ..Default::default()
+            };
+            let fmt = |rust: &crate::detection::RustFacts| {
+                let facts = ProjectFacts { rust: Some(rust.clone()), ..Default::default() };
+                RustFmt.jobs(&facts).remove(0)
+            };
+            assert_eq!(fmt(&rust).shell, Some(shell("stable")), "{channel:?}");
+            assert_eq!(fmt(&rust).steps[1], install_toolchain(&["rustfmt"]), "{channel:?}");
+
+            rust.formats_on_nightly = true;
+            assert_eq!(fmt(&rust).shell, Some(shell(toolchain)), "{channel:?}");
+            assert_eq!(
+                fmt(&rust).steps[1],
+                toolchain_step(command, &["rustfmt"]),
+                "{channel:?}"
+            );
         }
     }
 

@@ -431,9 +431,14 @@ What the shells hold:
 - Rust jobs get `rustup`, not a rustc from nixpkgs, which lags stable. The
   "Install Rust" step makes the shell's toolchain rustup's default. It is a
   default, not an override, so a project's `rust-toolchain.toml` still wins.
-  Two jobs override a channel pinned there (`rustup override set`), because
+  Three jobs override a channel pinned there (`rustup override set`), because
   they name a toolchain of their own: `rust-test` with `versions` configured,
-  and `rust-doc`, which needs a nightly, unless the pinned one is a nightly.
+  and, unless the pinned one is a nightly, `rust-doc` and `rust-fmt` when they
+  need a nightly. `rust-doc` always does. `rust-fmt` does when the project's
+  `rustfmt.toml` sets an option that isn't stable (`imports_granularity`,
+  `wrap_comments`): a stable rustfmt ignores it with a warning and then rejects
+  code a nightly one formatted. A project that pins a release (`1.88`, not
+  `stable`) is formatted with that release all the same.
 - Rust jobs and `cmake-test` turn off one of nixpkgs' hardening flags,
   `fortify`. Its compilers define `_FORTIFY_SOURCE` and pass `-O2` by
   themselves, and glibc warns about the macro in a debug build that asks for
