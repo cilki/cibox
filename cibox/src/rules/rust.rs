@@ -41,6 +41,13 @@ fn build_shell(facts: &ProjectFacts, toolchain: &str) -> Shell {
     shell
 }
 
+/// [`build_shell`] with cargo-hack, which comes built from nixpkgs
+fn hack_shell(facts: &ProjectFacts) -> Shell {
+    let mut shell = build_shell(facts, DEFAULT_TOOLCHAIN);
+    shell.packages.push("cargo-hack".to_string());
+    shell
+}
+
 /// Download the toolchain the job's shell names and make it rustup's
 /// default, with the `components` the job uses beyond rustc and cargo.
 ///
@@ -344,8 +351,14 @@ impl Rule for RustDoc {
 /// lockfile is written in the newest format that rust-version reads. That is
 /// the dependency set a downstream user on the MSRV gets, which is what the
 /// check is for; the committed lockfile is only replaced inside the job.
-const MSRV_LOCKFILE: &str =
-    "CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo generate-lockfile";
+///
+/// `cargo check` builds no dev-dependencies, but a lockfile covers them, and
+/// they often need a newer Rust than the crate does. An old cargo then fails on
+/// the lockfile: before Rust 1.60 it skips every release whose features use
+/// `dep:x`, and before 1.71 it rejects one that uses `dep:x` beside `x/feature`.
+/// So cargo-hack takes them out of the job's copy of the manifests first.
+const MSRV_LOCKFILE: &str = "CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback \
+     cargo hack --remove-dev-deps generate-lockfile";
 
 /// Check the build with the minimum supported rust version
 pub struct RustMsrv;
@@ -394,7 +407,9 @@ impl Rule for RustMsrv {
                 ),
             ],
         };
-        vec![build_job(self, facts, Stage::Lint, 15, "rust-msrv-cache").with_steps(steps)]
+        vec![build_job(self, facts, Stage::Lint, 15, "rust-msrv-cache")
+            .with_shell(hack_shell(facts))
+            .with_steps(steps)]
     }
 }
 
@@ -427,11 +442,8 @@ impl Rule for RustFeatureCombos {
     }
 
     fn jobs(&self, facts: &ProjectFacts) -> Vec<Job> {
-        // cargo-hack comes built from nixpkgs
-        let mut shell = build_shell(facts, DEFAULT_TOOLCHAIN);
-        shell.packages.push("cargo-hack".to_string());
         vec![build_job(self, facts, Stage::Lint, 30, "rust-cache")
-            .with_shell(shell)
+            .with_shell(hack_shell(facts))
             .with_steps(vec![
                 Step::checkout(),
                 install_toolchain(&[]),
@@ -828,12 +840,14 @@ mod tests {
             "[package]\nname = \"a\"\nversion = \"0.1.0\"\nrust-version = \"1.70\"\n",
         );
         let jobs = RustMsrv.jobs(&with_msrv);
-        assert_eq!(jobs[0].shell, Some(shell("stable")));
+        assert_eq!(jobs[0].shell, Some(hack_shell(&with_msrv)));
         assert_eq!(
             jobs[0].commands(),
             [
                 "rustup set profile minimal && rustup default \"$CIBOX_RUST_TOOLCHAIN\"",
-                "CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo generate-lockfile",
+                // Without the dev-dependencies, which may need a newer Rust
+                "CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback \
+                 cargo hack --remove-dev-deps generate-lockfile",
                 "rustup toolchain install 1.70 --profile minimal",
                 "cargo +1.70 check",
             ]

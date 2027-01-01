@@ -121,6 +121,12 @@ of them (`cargo hack --feature-powerset --depth 2`). It doesn't check every
 combination, because their number doubles with each feature: `uuid` has 86,000,
 but 183 up to pairs.
 
+`rust-msrv` runs `cargo check` on the `rust-version` Cargo.toml declares, with
+the newest dependencies that version can build, not those of a committed
+Cargo.lock. The dev-dependencies are taken out of the manifests first
+(`cargo hack --remove-dev-deps`). The check doesn't build them, but an old cargo
+fails on a lockfile with releases that are too new for it.
+
 ### Linked blocks
 
 `blockwatch` runs [blockwatch](https://blockwatch.sh) on every push. It checks
