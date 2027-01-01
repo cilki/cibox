@@ -218,9 +218,10 @@ impl Shell {
     fn extend(&self, base: &str) -> String {
         let mut attrs = Vec::new();
         if !self.packages.is_empty() {
+            let packages: Vec<String> = self.packages.iter().map(|p| beside_another(p)).collect();
             attrs.push(format!(
                 "nativeBuildInputs = [ {} ] ++ old.nativeBuildInputs or [ ];",
-                self.packages.join(" ")
+                packages.join(" ")
             ));
         }
         if self.unoptimized_c {
@@ -252,6 +253,18 @@ impl Shell {
             ));
         }
         format!("({base}).overrideAttrs (old: {{ {} }})", attrs.join(" "))
+    }
+}
+
+/// The nix expression for `package` in a shell that may already hold another
+/// version of it. The setup hook of nixpkgs' zig declares readonly variables,
+/// so a shell with two zigs fails to build. The job's goes without its hook,
+/// which only serves nix builds.
+fn beside_another(package: &str) -> String {
+    if package == "zig" || package.starts_with("zig_") {
+        format!(r#"(runCommand "zig" {{ }} "mkdir $out && ln -s ${{{package}}}/bin $out/bin")"#)
+    } else {
+        package.to_string()
     }
 }
 
@@ -638,6 +651,18 @@ mod tests {
              nativeBuildInputs = [ python313 ] ++ old.nativeBuildInputs or [ ]; \
              RUSTUP_TOOLCHAIN = \"1.85\"; ciboxHook = \"echo \\\"\\${HOME}\\\\n\\\"\"; \
              postHook = old.postHook or \"\" + \"\\nshellHook+=\\\"\\n$ciboxHook\\\"\"; })"
+        );
+
+        // Two zigs with their setup hooks can't share a shell. Alone it keeps
+        // the hook.
+        let mut shell = Shell::new(&["zig_0_17", "pkg-config"]);
+        assert_eq!(shell.expr(), "mkShell { packages = [ zig_0_17 pkg-config ]; }");
+        shell.base = Some("import ./shell.nix { }".to_string());
+        assert_eq!(
+            shell.expr(),
+            "(import ./shell.nix { }).overrideAttrs (old: { nativeBuildInputs = [ \
+             (runCommand \"zig\" { } \"mkdir $out && ln -s ${zig_0_17}/bin $out/bin\") pkg-config \
+             ] ++ old.nativeBuildInputs or [ ]; })"
         );
     }
 

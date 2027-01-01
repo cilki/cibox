@@ -557,7 +557,8 @@ The job's shell is the project's with `overrideAttrs` applied:
   `venvShellHook` installs when the shell has none.
 - The job's tools come first on PATH, so a `cargo` or `python` in the project's
   shell doesn't replace the one the job was generated for (stable, the MSRV,
-  a leg of `versions`).
+  a leg of `versions`). zig goes in without its setup hook: the hook declares
+  readonly variables, so a shell with a second zig would fail to build.
 - The C compiler is the project's. A `mkShellNoCC` shell has none, and a job
   that links needs `nix.packages: ["gcc"]` then.
 - The shell has to be a derivation with `overrideAttrs`, which everything made
