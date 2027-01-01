@@ -1,4 +1,4 @@
-use super::search::find_file;
+use super::search::{find_file, Dir};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -16,8 +16,8 @@ pub struct ShellFacts {
 /// Whether the repository has a shell script within reach: a `.sh` or
 /// `.bash` file, or an extensionless file with a sh/bash/dash/ksh shebang —
 /// the same files the shellcheck job lints.
-pub(super) fn gather(path: &Path) -> Option<ShellFacts> {
-    find_file(path, is_script).map(|first_script| ShellFacts { first_script })
+pub(super) fn gather(dirs: &[Dir]) -> Option<ShellFacts> {
+    find_file(dirs, is_script).map(|first_script| ShellFacts { first_script })
 }
 
 /// Whether the file `name` at `path` is a shell script shellcheck can lint
@@ -63,9 +63,14 @@ fn is_shell_shebang(line: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::search::directories;
     use super::*;
     use std::fs;
     use tempfile::tempdir;
+
+    fn gather(root: &Path) -> Option<ShellFacts> {
+        super::gather(&directories(root))
+    }
 
     fn write(root: &Path, rel: &str, contents: &str) {
         let path = root.join(rel);

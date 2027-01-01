@@ -109,6 +109,7 @@ pub fn gather_facts(path: &Path) -> ProjectFacts {
 
     let git = git::gather(path);
     let submodules = git::submodules(path);
+    let dirs = search::directories(path);
 
     ProjectFacts {
         rust: rust::gather(path),
@@ -118,9 +119,9 @@ pub fn gather_facts(path: &Path) -> ProjectFacts {
         zig: zig::gather(path),
         cmake: cmake::gather(path),
         docker: docker::gather(path, &submodules),
-        android: android::gather(path),
-        shell: shell::gather(path),
-        first_tape: vhs::first_tape(path),
+        android: android::gather(&dirs),
+        shell: shell::gather(&dirs),
+        first_tape: vhs::first_tape(&dirs),
         dev_shell: nix::dev_shell(path),
         uses_blockwatch: blockwatch::is_used(path),
         is_git_repo: git.is_repo,

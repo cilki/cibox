@@ -1,32 +1,18 @@
-use crate::config::android::is_safe_path_component;
+use super::search::Dir;
+use crate::config::android::{is_safe_path_component, is_valid_project_dir};
 use cargo_toml::Manifest;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-/// How deep below the project root the walk looks for a Gradle root.
+/// How deep below the project root a Gradle root may be
 const MAX_DEPTH: usize = 3;
-
-/// Upper bound on directories visited, so detection stays fast even in a
-/// pathologically wide tree
-const MAX_DIRS: usize = 512;
-
-/// How wide a level of the walk has to be before it is read on more than one
-/// thread.
-const PARALLEL_LEVEL_FROM: usize = 48;
-
-/// Upper bound on the threads a level is spread over. The walk waits on the
-/// kernel rather than on a CPU, but every thread still has to be started,
-/// and past a handful that costs more than the listings they take over.
-const MAX_THREADS: usize = 4;
 
 /// Facts about a Gradle Android project, possibly nested in the repository
 #[derive(Debug, Clone, Default)]
 pub struct AndroidFacts {
     /// The Gradle root (the directory holding `gradlew`), relative to the
-    /// project root; `.` for the root itself. Shell-safe by construction:
-    /// the walk never enters a directory whose name could not be
-    /// interpolated into a command, so a project in an unsafe path simply
-    /// yields no facts.
+    /// project root; `.` for the root itself. Shell-safe: a project in a path
+    /// that could not be interpolated into a command yields no facts.
     pub dir: String,
     /// The module containing `src/main/AndroidManifest.xml`, relative to
     /// `dir`; usually `app`
@@ -40,189 +26,31 @@ pub struct AndroidFacts {
     pub min_sdk: Option<u32>,
 }
 
-/// One directory of the walk: where it is, and its path relative to the
-/// project root
-type Visit = (PathBuf, String);
+/// The Gradle root of the repository nearest its own root, among the
+/// directories of the project
+pub(super) fn gather(dirs: &[Dir]) -> Option<AndroidFacts> {
+    dirs.iter()
+        .filter(|dir| dir.depth <= MAX_DEPTH && dir.files.iter().any(|name| name == "gradlew"))
+        .find_map(gather_at)
+}
 
-/// The Gradle root of the repository, if there is one within reach.
-///
-/// The walk is breadth-first, a level at a time, so the shallowest Gradle
-/// root wins. Every repository pays for it — a project with no Gradle
-/// anywhere is only known to have none once the walk has come up empty — so
-/// a level costs one `read_dir` per directory and nothing else, and a wide
-/// one is read on several threads.
-pub(super) fn gather(path: &Path) -> Option<AndroidFacts> {
-    let mut frontier: Vec<Visit> = vec![(path.to_path_buf(), String::new())];
-    let mut budget = MAX_DIRS;
-
-    for depth in 0..=MAX_DEPTH {
-        if frontier.is_empty() {
-            return None;
-        }
-        // Visiting all of this level would take the walk past the bound, so
-        // it gives up after the part that fits — exactly the prefix a queue
-        // would have reached before the bound stopped it
-        let exhausted = frontier.len() >= budget;
-        frontier.truncate(budget);
-        budget -= frontier.len();
-
-        // The deepest level has no children to collect, so the two markers
-        // are all it is asked for
-        let listings = list_level(&frontier, depth < MAX_DEPTH);
-        for ((dir, rel), listing) in frontier.iter().zip(&listings) {
-            if listing.gradle_root {
-                if let Some(facts) = gather_at(dir, rel) {
-                    return Some(facts);
-                }
-            }
-        }
-        if exhausted {
-            return None;
-        }
-        frontier = listings
-            .into_iter()
-            .flat_map(|listing| listing.children)
-            .collect();
+/// The facts of a directory with a `gradlew`, if it is a Gradle root with an
+/// Android application module
+fn gather_at(Dir { path, rel, .. }: &Dir) -> Option<AndroidFacts> {
+    let has = |file: &str| path.join(file).is_file();
+    if !has("gradlew") || !(has("settings.gradle") || has("settings.gradle.kts")) {
+        return None;
     }
-    None
-}
-
-/// Read every directory of one level of the walk, in frontier order.
-///
-/// The walk is almost all kernel time — a `read_dir` is a handful of
-/// syscalls returning next to no data — so a wide level goes faster on
-/// several threads than on one. A narrow one doesn't: starting a thread
-/// costs more than listing a few directories, and the usual repository has
-/// a few.
-fn list_level(frontier: &[Visit], descend: bool) -> Vec<Listing> {
-    let read = |(dir, rel): &Visit| Listing::read(dir, rel, descend);
-    // Asking how many threads are available is itself worth avoiding: on
-    // Linux it reads the process's cgroup limits, which costs more than the
-    // whole walk does in a repository of a dozen directories
-    if frontier.len() < PARALLEL_LEVEL_FROM {
-        return frontier.iter().map(read).collect();
+    let dir = if rel.is_empty() { "." } else { rel };
+    if !is_valid_project_dir(dir) {
+        return None;
     }
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(MAX_THREADS);
-    if threads < 2 {
-        return frontier.iter().map(read).collect();
-    }
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = frontier
-            .chunks(frontier.len().div_ceil(threads))
-            .map(|chunk| scope.spawn(move || chunk.iter().map(read).collect::<Vec<Listing>>()))
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(|handle| {
-                // A panic in the walk is cibox's bug to report, with its own
-                // backtrace, rather than a level of missing facts
-                handle
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-            })
-            .collect()
-    })
-}
-
-/// What one `read_dir` of a visited directory tells the walk: whether the
-/// directory is a Gradle root, and which of its children the walk descends
-/// into.
-///
-/// Both answers come out of the same listing. Asking the filesystem for the
-/// Gradle markers separately — `gradlew`, then `settings.gradle`, then
-/// `settings.gradle.kts` — costs a `stat` per marker per directory visited,
-/// and the walk visits up to [`MAX_DIRS`] of them in a repository that has
-/// no Gradle project at all.
-#[derive(Default)]
-struct Listing {
-    gradle_root: bool,
-    children: Vec<Visit>,
-}
-
-impl Listing {
-    /// Read `dir`, whose path relative to the project root is `rel`. With
-    /// `descend` false only the Gradle markers are wanted (the walk is at
-    /// its depth limit, so the children are of no interest) and the two
-    /// `stat`s that answer that are cheaper than listing the directory.
-    fn read(dir: &Path, rel: &str, descend: bool) -> Self {
-        if !descend {
-            return Self {
-                gradle_root: is_gradle_root(dir),
-                children: Vec::new(),
-            };
-        }
-        let Ok(entries) = fs::read_dir(dir) else {
-            // A directory that can't be listed may still be one its contents
-            // can be reached through, and that is all the markers need
-            return Self {
-                gradle_root: is_gradle_root(dir),
-                children: Vec::new(),
-            };
-        };
-        let mut listing = Self::default();
-        let mut has_launcher = false;
-        let mut has_settings = false;
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
-            if file_type.is_dir() {
-                // Skip build output and dependency trees, and anything whose
-                // name could never be safely interpolated into a shell command
-                // (which also covers hidden directories)
-                if matches!(name, "target" | "node_modules" | "build")
-                    || !is_safe_path_component(name)
-                {
-                    continue;
-                }
-                let child_rel = if rel.is_empty() {
-                    name.to_string()
-                } else {
-                    format!("{rel}/{name}")
-                };
-                listing.children.push((entry.path(), child_rel));
-                continue;
-            }
-            // A symlink's own type says nothing about its target, so the
-            // markers fall back to the stat `Path::is_file` would have done
-            let is_file =
-                || file_type.is_file() || (file_type.is_symlink() && entry.path().is_file());
-            match name {
-                "gradlew" => has_launcher |= is_file(),
-                "settings.gradle" | "settings.gradle.kts" => has_settings |= is_file(),
-                _ => {}
-            }
-        }
-        listing.gradle_root = has_launcher && has_settings;
-        listing
-    }
-}
-
-/// Whether `dir` holds the two files every Gradle root has
-fn is_gradle_root(dir: &Path) -> bool {
-    dir.join("gradlew").is_file()
-        && (dir.join("settings.gradle").is_file() || dir.join("settings.gradle.kts").is_file())
-}
-
-/// The facts of `dir` (at `rel` below the project root), a Gradle root with
-/// an Android application module
-fn gather_at(dir: &Path, rel: &str) -> Option<AndroidFacts> {
-    let app_module = find_app_module(dir)?;
+    let app_module = find_app_module(path)?;
 
     Some(AndroidFacts {
-        dir: if rel.is_empty() {
-            ".".into()
-        } else {
-            rel.into()
-        },
-        min_sdk: min_sdk(&dir.join(&app_module)),
-        rust_dir: rust_dir(dir, rel),
+        dir: dir.to_string(),
+        min_sdk: min_sdk(&path.join(&app_module)),
+        rust_dir: rust_dir(path, rel),
         app_module,
     })
 }
@@ -291,6 +119,7 @@ fn rust_dir(dir: &Path, rel: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::search::{directories, MAX_DIRS};
     use super::*;
     use tempfile::{tempdir, TempDir};
 
@@ -311,6 +140,10 @@ mod tests {
         for i in 0..count {
             fs::create_dir_all(root.join(format!("pkg{i}"))).unwrap();
         }
+    }
+
+    fn gather(root: &Path) -> Option<AndroidFacts> {
+        super::gather(&directories(root))
     }
 
     fn project() -> TempDir {
@@ -343,8 +176,8 @@ mod tests {
         assert_eq!(facts.dir, "a/b/android");
     }
 
-    /// The walk is breadth-first, so the root nearest the project root wins
-    /// however the directories are ordered on disk
+    /// The directories come breadth-first, so the root nearest the project
+    /// root wins however they are ordered on disk
     #[test]
     fn test_shallowest_gradle_root_wins() {
         let dir = project();
@@ -362,7 +195,7 @@ mod tests {
 
     #[test]
     fn test_build_output_and_dependency_trees_are_not_searched() {
-        for skipped in ["build", "target", "node_modules", ".hidden"] {
+        for skipped in ["build", "target", "node_modules", "vendor", ".hidden"] {
             let dir = project();
             gradle_root(dir.path(), &format!("{skipped}/android"));
             assert!(
@@ -372,10 +205,10 @@ mod tests {
         }
     }
 
-    /// A directory name that couldn't be interpolated into a shell command is
-    /// never entered, so nothing unquotable reaches the generated pipeline
+    /// A path that couldn't be interpolated into a shell command is not taken
+    /// for a Gradle root, so nothing unquotable reaches the generated pipeline
     #[test]
-    fn test_unsafe_directory_name_is_not_entered() {
+    fn test_gradle_root_in_an_unsafe_path_is_not_found() {
         let dir = project();
         gradle_root(dir.path(), "my project");
         assert!(gather(dir.path()).is_none());
@@ -489,17 +322,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(gather(dir.path()).unwrap().min_sdk, None);
-    }
-
-    /// A level wide enough to be read on several threads is still read whole,
-    /// and in order
-    #[test]
-    fn test_wide_level_is_read_in_full() {
-        let dir = project();
-        wide(dir.path(), PARALLEL_LEVEL_FROM * 2);
-        let last = format!("pkg{}/android", PARALLEL_LEVEL_FROM * 2 - 1);
-        gradle_root(dir.path(), &last);
-        assert_eq!(gather(dir.path()).unwrap().dir, last);
     }
 
     /// Past the bound the walk gives up rather than reading an arbitrarily
