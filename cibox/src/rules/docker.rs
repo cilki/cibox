@@ -11,6 +11,16 @@ fn dockerfile_flag(facts: &ProjectFacts) -> String {
     }
 }
 
+/// Whether `docker build` can succeed on a checkout of the project. A
+/// Dockerfile whose last stage needs a binary built elsewhere fails on every
+/// push. The last stage doesn't matter when every image is built from another
+/// one, by name.
+fn builds_from_checkout(facts: &ProjectFacts, images: &[DockerImage]) -> bool {
+    facts.docker.as_ref().is_some_and(|docker| {
+        docker.missing_source.is_none() || images.iter().all(|image| image.stage.is_some())
+    })
+}
+
 /// One image built from the Dockerfile
 #[derive(Debug, Clone, PartialEq)]
 pub struct DockerImage {
@@ -91,7 +101,7 @@ impl Rule for DockerBuild {
     }
 
     fn detect(&self, facts: &ProjectFacts) -> bool {
-        facts.docker.is_some()
+        builds_from_checkout(facts, &self.images)
     }
 
     fn jobs(&self, facts: &ProjectFacts) -> Vec<Job> {
@@ -341,7 +351,7 @@ impl Rule for DockerRelease {
     }
 
     fn detect(&self, facts: &ProjectFacts) -> bool {
-        facts.docker.is_some()
+        builds_from_checkout(facts, &self.images)
     }
 
     fn jobs(&self, facts: &ProjectFacts) -> Vec<Job> {
@@ -400,6 +410,31 @@ mod tests {
         let dir = tempdir().unwrap();
         fs::write(dir.path().join("Dockerfile"), "FROM alpine\n").unwrap();
         crate::detection::gather_facts(dir.path())
+    }
+
+    #[test]
+    fn test_not_detected_when_the_last_stage_copies_a_missing_file() {
+        let dir = tempdir().unwrap();
+        let dockerfile = "FROM alpine AS server\nFROM scratch\nCOPY app /app\n";
+        fs::write(dir.path().join("Dockerfile"), dockerfile).unwrap();
+        let facts = crate::detection::gather_facts(dir.path());
+        let named = |stage: Option<&str>| DockerImage {
+            name: "example/app".to_string(),
+            stage: stage.map(str::to_string),
+        };
+        for (images, detected) in [
+            (vec![named(None)], false),
+            (vec![named(Some("server"))], true),
+        ] {
+            let build = DockerBuild { images: images.clone() };
+            assert_eq!(build.detect(&facts), detected, "{images:?}");
+            let release = DockerRelease {
+                images: images.clone(),
+                platforms: Vec::new(),
+                sync_readme: false,
+            };
+            assert_eq!(release.detect(&facts), detected, "{images:?}");
+        }
     }
 
     /// One image, built from the last stage

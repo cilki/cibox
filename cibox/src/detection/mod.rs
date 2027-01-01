@@ -108,6 +108,7 @@ pub fn gather_facts(path: &Path) -> ProjectFacts {
         .unwrap_or_else(|| "app".to_string());
 
     let git = git::gather(path);
+    let submodules = git::submodules(path);
 
     ProjectFacts {
         rust: rust::gather(path),
@@ -116,14 +117,14 @@ pub fn gather_facts(path: &Path) -> ProjectFacts {
         node: node::gather(path),
         zig: zig::gather(path),
         cmake: cmake::gather(path),
-        docker: docker::gather(path),
+        docker: docker::gather(path, &submodules),
         android: android::gather(path),
         shell: shell::gather(path),
         first_tape: vhs::first_tape(path),
         dev_shell: nix::dev_shell(path),
         uses_blockwatch: blockwatch::is_used(path),
         is_git_repo: git.is_repo,
-        submodules: git::submodules(path),
+        submodules,
         repo_slug: git.repo_slug,
         remote_host: git.remote_host,
         existing_ci: existing_ci(path),

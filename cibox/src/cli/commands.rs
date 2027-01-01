@@ -273,6 +273,9 @@ pub fn handle_detect(dir: &str) -> Result<()> {
     }
     if let Some(docker) = &facts.docker {
         println!("  {} Docker ({})", "✓".green(), docker.dockerfile);
+        if let Some(source) = &docker.missing_source {
+            println!("    copies a file the repository doesn't have: {source}");
+        }
     }
     if let Some(android) = &facts.android {
         println!("  {} Android ({})", "✓".green(), android.dir);

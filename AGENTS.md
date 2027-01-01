@@ -709,6 +709,17 @@ remote becomes `fossable/cibox`. The derived name is pushed to Docker Hub, which
 only has `namespace/repository`, so a GitLab subgroup remote like
 `group/subgroup/app` becomes `group/app`; setting `images` pushes elsewhere.
 
+Detection leaves both rules off when the Dockerfile copies a file that a
+checkout doesn't have. Many release tools build the binary first and only then
+run docker (goreleaser with `COPY glow /usr/local/bin/glow`, a Makefile with
+`COPY .build/${OS}-${ARCH}/prometheus ...`), so `docker build` would fail on
+every push. `cibox detect` names the file. It is one that isn't there, or one
+git ignores and doesn't track, among those the last stage is built from, with
+the `ARG` defaults filled in for linux/amd64. A wildcard never counts, because
+docker accepts one that matches nothing (`yarn.lock*`). `enabled: true` turns a
+rule on regardless, and so does an `images` map (see below), whose stages aren't
+checked.
+
 `docker-release` pushes the image under two tags of its own: `latest` and the
 name of the git tag that triggered the release. An image name that already
 carries a `:tag` keeps it as a prefix on both — `example/app:edge` releases as
