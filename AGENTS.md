@@ -234,6 +234,19 @@ checked with `tsc --noEmit`, or with `vue-tsc` if it depends on that. A
 have, needs `--build` instead: `tsc` checks no files there otherwise, and
 succeeds.
 
+### Prettier
+
+`node-fmt` runs `prettier --check` on the files the project itself formats. It
+takes them, and options like `--ignore-path`, from a package.json script that
+runs `prettier` and has `check`, `fmt`, `format`, `lint` or `prett` in its name.
+A script that checks (`--check`, `--list-different`) wins over one that
+rewrites. Without such a script, or when its command uses shell syntax such as
+a variable or a pipe, the job checks every file.
+
+It doesn't run the script itself, because the job leaves out files the script
+knows nothing about: the pipelines cibox writes, pnpm's lockfile and the
+submodules.
+
 ### PyPI releases
 
 `python-release` builds a pure Python package with `python -m build` and

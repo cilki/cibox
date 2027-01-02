@@ -95,7 +95,8 @@ pub struct CiboxConfig {
     /// never downloaded.
     #[serde(skip_serializing_if = "is_default")]
     pub node_typecheck: RuleToggle,
-    /// Check formatting with prettier. Needs `prettier` among the project's
+    /// Check formatting with prettier: the files the package.json script for
+    /// it names, or else all of them. Needs `prettier` among the project's
     /// dependencies, as above.
     #[serde(skip_serializing_if = "is_default")]
     pub node_fmt: RuleToggle,

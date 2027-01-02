@@ -347,7 +347,13 @@ impl Rule for NodeTypecheck {
     }
 }
 
-/// `prettier --check .`, minus the pipeline files cibox manages.
+/// `prettier --check` on the files the project's own script formats, or else
+/// on all of them, minus the pipeline files cibox manages.
+///
+/// A project whose script formats `src/**/*.ts` has never formatted the rest,
+/// so a check of everything would fail on files nobody means to change. The
+/// script itself can't be run instead, because it can't be told which files to
+/// leave out.
 ///
 /// Prettier formats YAML, and its style (indented block sequences, double
 /// quotes) is not the one cibox writes, so a fresh `cibox update` would
@@ -363,7 +369,7 @@ impl Rule for NodeTypecheck {
 /// And it skips the submodules, which the install step may need: their code
 /// is formatted to the style of another project.
 fn prettier_check(n: &NodeFacts, facts: &ProjectFacts) -> String {
-    let mut command = "prettier --check .".to_string();
+    let mut command = format!("prettier --check {}", n.prettier_args.as_deref().unwrap_or("."));
     for path in Platform::all().iter().flat_map(Platform::managed_paths) {
         command.push_str(&format!(" '!{}'", path.display()));
     }
@@ -992,6 +998,19 @@ mod tests {
                 path.display()
             );
         }
+    }
+
+    #[test]
+    fn test_prettier_checks_the_files_the_project_formats() {
+        let facts = facts_with(&[(
+            "package.json",
+            r#"{"scripts": {"format": "prettier --write 'src/**/*.ts'"}}"#,
+        )]);
+        let check = NodeFmt.jobs(&facts)[0].command("Check formatting").to_string();
+        assert!(
+            check.starts_with("./node_modules/.bin/prettier --check 'src/**/*.ts' '!.github/"),
+            "{check}"
+        );
     }
 
     #[test]

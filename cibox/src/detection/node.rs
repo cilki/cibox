@@ -1,6 +1,8 @@
+use regex::Regex;
 use serde_json::Value;
 use std::fs;
 use std::path::Path;
+use std::sync::LazyLock;
 
 /// Package manager inferred from the lockfile present
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -52,6 +54,9 @@ pub struct NodeFacts {
     pub has_vue_tsc_dep: bool,
     /// `prettier` is a declared dependency, as above
     pub has_prettier_dep: bool,
+    /// What the project's own script passes to prettier, see
+    /// [`prettier_args`]
+    pub prettier_args: Option<String>,
     /// `engines.node` from package.json, verbatim: the Node versions the
     /// project declares it runs on. pnpm and Yarn Classic refuse to install a
     /// project whose own `engines` excludes the running Node.
@@ -91,6 +96,7 @@ pub(super) fn gather(path: &Path) -> Option<NodeFacts> {
         has_typescript_dep: has_dependency(&manifest, "typescript"),
         has_vue_tsc_dep: has_dependency(&manifest, "vue-tsc"),
         has_prettier_dep: has_dependency(&manifest, "prettier"),
+        prettier_args: prettier_args(&manifest),
         engines_node: text("/engines/node").map(str::to_string),
         pinned_major: pinned_major(path),
         pnpm_major: (package_manager == NodePackageManager::Pnpm)
@@ -109,6 +115,63 @@ fn typecheck_script(manifest: &Value) -> Option<&'static str> {
         .into_iter()
         .find(|name| script(name).is_some())
         .or_else(|| script("check")?.contains("svelte-check").then_some("check"))
+}
+
+/// The files and options package.json's formatting script gives prettier
+/// (`'src/**/*.ts' --ignore-path .gitignore`), without the options that say
+/// whether to check the files or rewrite them. A script that checks is
+/// preferred to one that rewrites.
+///
+/// The arguments stay as they are written, quotes included, since the shell
+/// expands an unquoted pattern and prettier a quoted one. A command that needs
+/// more of the shell than that (a variable, a pipe) is ignored.
+fn prettier_args(manifest: &Value) -> Option<String> {
+    const ARG: &str = r#"(?:[^[:space:]"'$`\\;|&<>()#]|"[^"$`\\<]*"|'[^'$<]*')+"#;
+    static ARGS: LazyLock<Regex> = LazyLock::new(|| Regex::new(ARG).unwrap());
+    static COMMAND: LazyLock<Regex> = LazyLock::new(|| {
+        let space = "[[:space:]]";
+        Regex::new(&format!("^{space}*(?:npx +)?prettier((?:{space}+{ARG})+){space}*$")).unwrap()
+    });
+    const CHECK: [&str; 4] = ["--check", "-c", "--list-different", "-l"];
+    const WRITE: [&str; 2] = ["--write", "-w"];
+    // Options followed by a value, which is not a file to format
+    const VALUED: [&str; 9] = [
+        "--cache-location",
+        "--cache-strategy",
+        "--config",
+        "--ignore-path",
+        "--log-level",
+        "--loglevel",
+        "--parser",
+        "--plugin",
+        "--print-width",
+    ];
+    // A command without files gets them from whoever runs the script
+    let names_files = |args: &Vec<&str>| {
+        args.iter().enumerate().any(|(i, arg)| {
+            !arg.starts_with('-') && (i == 0 || !VALUED.contains(&args[i - 1]))
+        })
+    };
+
+    let scripts = manifest.get("scripts")?.as_object()?;
+    let commands: Vec<Vec<&str>> = scripts
+        .iter()
+        // Others run prettier on a few files they have just generated
+        .filter(|(name, _)| {
+            ["check", "fmt", "format", "lint", "prett"].iter().any(|word| name.contains(word))
+        })
+        .filter_map(|(_, script)| script.as_str())
+        .flat_map(|script| script.split("&&"))
+        .filter_map(|command| COMMAND.captures(command)?.get(1))
+        .map(|args| ARGS.find_iter(args.as_str()).map(|arg| arg.as_str()).collect())
+        .filter(names_files)
+        .collect();
+    let checks = |args: &&Vec<&str>| {
+        args.iter().any(|arg| CHECK.contains(arg)) && !args.iter().any(|arg| WRITE.contains(arg))
+    };
+    let mut args = commands.iter().find(checks).or(commands.first())?.clone();
+    args.retain(|arg| !CHECK.contains(arg) && !WRITE.contains(arg));
+    Some(args.join(" "))
 }
 
 /// See [`NodeFacts::tsconfig_only_references`]
@@ -560,6 +623,58 @@ mod tests {
         fs::write(dir.path().join("package.json"), "{}").unwrap();
         fs::write(dir.path().join("tsconfig.json"), "{}").unwrap();
         assert!(gather(dir.path()).unwrap().has_tsconfig);
+    }
+
+    fn prettier_args_of(scripts: Value) -> Option<String> {
+        prettier_args(&serde_json::json!({ "scripts": scripts }))
+    }
+
+    #[test]
+    fn test_prettier_args_come_from_the_formatting_script() {
+        for (script, expected) in [
+            ("prettier --check .", "."),
+            ("prettier --write 'src/**/*.ts' 'test/**/*.ts'", "'src/**/*.ts' 'test/**/*.ts'"),
+            ("prettier -l packages/**/*.ts", "packages/**/*.ts"),
+            ("npx prettier \"{src,test}/**/*.@(js|ts)\" -w", "\"{src,test}/**/*.@(js|ts)\""),
+            ("eslint . && prettier --check --ignore-path .gitignore '*.md'", "--ignore-path .gitignore '*.md'"),
+            ("prettier docs --write && git status", "docs"),
+        ] {
+            let args = prettier_args_of(serde_json::json!({ "format": script }));
+            assert_eq!(args.as_deref(), Some(expected), "{script}");
+        }
+    }
+
+    #[test]
+    fn test_prettier_args_prefer_the_script_that_checks() {
+        let args = prettier_args_of(serde_json::json!({
+            "format": "prettier --write .",
+            "format:all": "prettier --write --list-different . website",
+            "lint:format": "prettier --check src",
+        }));
+        assert_eq!(args.as_deref(), Some("src"));
+    }
+
+    #[test]
+    fn test_prettier_args_of_other_commands_are_ignored() {
+        for (name, script) in [
+            // Formats what it generated
+            ("postbuild", "prettier --write dist"),
+            // Another program, or a script of this name
+            ("format", "turbo run format"),
+            ("format", "pnpm prettier --write"),
+            // Names no files
+            ("format", "prettier --write"),
+            ("format", "prettier --config .prettierrc --write"),
+            // Needs the shell, or would be read as an expression by a platform
+            ("format", "prettier --write $(git ls-files)"),
+            ("format", "prettier --write \"${{ github.token }}\""),
+            ("format", "prettier --check src | tee log"),
+            ("format", "prettier --check src; rm log"),
+            ("format", "prettier --check '<< pipeline.id >>'"),
+        ] {
+            let args = prettier_args_of(serde_json::json!({ name: script }));
+            assert_eq!(args, None, "{script}");
+        }
     }
 
     #[test]
