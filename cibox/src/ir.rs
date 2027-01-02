@@ -79,6 +79,8 @@ pub struct Shell {
     pub prebuilt_libs: bool,
     /// Make [`FONTS`] known to fontconfig
     pub fonts: bool,
+    /// Let nix-ld find [`BROWSER_LIBS`]
+    pub browser_libs: bool,
     /// The job compiles C or C++ without optimization, see
     /// [`Shell::with_unoptimized_c`]
     pub unoptimized_c: bool,
@@ -93,9 +95,45 @@ pub struct Shell {
 const PREBUILT_LIBS: [&str; 2] = ["stdenv.cc.cc", "zlib"];
 
 /// The fonts for a job that draws text, as nixpkgs attributes: the image has
-/// none. JetBrains Mono is what VHS uses unless a tape says otherwise, and
-/// DejaVu has the symbols it lacks.
-const FONTS: [&str; 2] = ["jetbrains-mono", "dejavu_fonts"];
+/// none. JetBrains Mono is what VHS uses unless a tape says otherwise, DejaVu
+/// has the symbols it lacks, and Liberation stands in for Arial, Times and
+/// Courier, whose widths a web page's tests may count on.
+const FONTS: [&str; 3] = ["jetbrains-mono", "dejavu_fonts", "liberation_ttf"];
+
+/// What the Chromium and the Firefox that Playwright downloads link against
+/// beyond the libraries the image's nix-ld has, as nixpkgs attributes
+const BROWSER_LIBS: [&str; 30] = [
+    "alsa-lib",
+    "at-spi2-core",
+    "cairo",
+    "cups",
+    "dbus",
+    "expat",
+    "fontconfig",
+    "freetype",
+    "gdk-pixbuf",
+    "glib",
+    "gtk3",
+    "libdrm",
+    "libgbm",
+    "libx11",
+    "libxcb",
+    "libxcomposite",
+    "libxcursor",
+    "libxdamage",
+    "libxext",
+    "libxfixes",
+    "libxi",
+    "libxkbcommon",
+    "libxrandr",
+    "libxrender",
+    "libxtst",
+    "nspr",
+    "nss",
+    "pango",
+    "stdenv.cc.cc",
+    "systemdLibs",
+];
 
 impl Shell {
     pub fn new(packages: &[&str]) -> Self {
@@ -125,6 +163,12 @@ impl Shell {
     /// For a program that draws text
     pub fn with_fonts(mut self) -> Self {
         self.fonts = true;
+        self
+    }
+
+    /// For a job that runs a browser built elsewhere
+    pub fn with_browser_libs(mut self) -> Self {
+        self.browser_libs = true;
         self
     }
 
@@ -160,6 +204,7 @@ impl Shell {
         self.base = self.base.take().or(other.base);
         self.prebuilt_libs |= other.prebuilt_libs;
         self.fonts |= other.fonts;
+        self.browser_libs |= other.browser_libs;
         self.unoptimized_c |= other.unoptimized_c;
     }
 
@@ -191,8 +236,9 @@ impl Shell {
         for (key, value) in &self.env {
             attrs.push(format!("{key} = {};", nix_string(value)));
         }
-        if let Some(hook) = &self.hook {
-            attrs.push(format!("shellHook = {};", nix_string(hook)));
+        let hook = self.hook_exprs();
+        if !hook.is_empty() {
+            attrs.push(format!("shellHook = {};", hook.join(" + ")));
         }
         if attrs.is_empty() {
             "mkShell { }".to_string()
@@ -245,7 +291,7 @@ impl Shell {
                 FONTS.join(" ")
             ));
         }
-        hook.extend(self.hook.as_deref().map(nix_string));
+        hook.extend(self.hook_exprs());
         if !hook.is_empty() {
             attrs.push(format!(
                 r#"ciboxHook = {}; postHook = old.postHook or "" + "\nshellHook+=\"\n$ciboxHook\"";"#,
@@ -253,6 +299,18 @@ impl Shell {
             ));
         }
         format!("({base}).overrideAttrs (old: {{ {} }})", attrs.join(" "))
+    }
+
+    /// The parts of the job's own hook, as nix expressions. The image sets
+    /// `NIX_LD_LIBRARY_PATH`, so an attribute would lose what it lists.
+    fn hook_exprs(&self) -> Vec<String> {
+        let browser_libs = self.browser_libs.then(|| {
+            format!(
+                r#""export NIX_LD_LIBRARY_PATH=" + lib.makeLibraryPath [ {} ] + "\${{NIX_LD_LIBRARY_PATH:+:$NIX_LD_LIBRARY_PATH}}\n""#,
+                BROWSER_LIBS.join(" ")
+            )
+        });
+        browser_libs.into_iter().chain(self.hook.as_deref().map(nix_string)).collect()
     }
 }
 
@@ -624,8 +682,21 @@ mod tests {
         assert_eq!(
             Shell::new(&["vhs"]).with_fonts().expr(),
             "mkShell { packages = [ vhs ]; \
-             FONTCONFIG_FILE = makeFontsConf { fontDirectories = [ jetbrains-mono dejavu_fonts ]; }; }"
+             FONTCONFIG_FILE = makeFontsConf { fontDirectories = [ jetbrains-mono dejavu_fonts liberation_ttf ]; }; }"
         );
+        // The image has a NIX_LD_LIBRARY_PATH, which is extended
+        let mut shell = Shell::new(&["nodejs"]).with_browser_libs().with_hook("x");
+        let hook = format!(
+            "\"export NIX_LD_LIBRARY_PATH=\" + lib.makeLibraryPath [ {} ] + \
+             \"\\${{NIX_LD_LIBRARY_PATH:+:$NIX_LD_LIBRARY_PATH}}\\n\" + \"x\";",
+            BROWSER_LIBS.join(" ")
+        );
+        assert_eq!(
+            shell.expr(),
+            format!("mkShell {{ packages = [ nodejs ]; shellHook = {hook} }}")
+        );
+        shell.base = Some("import ./shell.nix { }".to_string());
+        assert!(shell.expr().contains(&format!("ciboxHook = {hook}")), "{}", shell.expr());
         let mut shell = Shell::new(&["cmake"]).with_unoptimized_c();
         assert_eq!(
             shell.expr(),

@@ -222,6 +222,58 @@ fn steps_with_install(n: &NodeFacts, final_step: Step) -> Vec<Step> {
     steps
 }
 
+/// Chrome for the test script: nixpkgs' Chromium, which doesn't start as root
+/// with its sandbox on, and crashes when it runs out of a container's 64 MB of
+/// shared memory. Neither karma nor Puppeteer turns the sandbox off.
+const CHROMIUM: &str = "(chromium.override { commandLineArgs = \
+                        \"--no-sandbox --disable-dev-shm-usage\"; })";
+
+/// Where karma, Web Test Runner and Puppeteer look for Chrome, unless the
+/// project's own shell says. Puppeteer would otherwise download one.
+const CHROME_HOOK: &str = "export CHROME_BIN=\"${CHROME_BIN:-$(command -v chromium)}\" \
+                           PUPPETEER_SKIP_DOWNLOAD=true; \
+                           export CHROME_PATH=\"${CHROME_PATH:-$CHROME_BIN}\" \
+                           PUPPETEER_EXECUTABLE_PATH=\"${PUPPETEER_EXECUTABLE_PATH:-$CHROME_BIN}\"";
+
+/// Playwright looks for its browser's libraries with the system's loader,
+/// which knows nothing of those nix-ld finds
+const PLAYWRIGHT_HOOK: &str = "export PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS=true";
+
+/// The dev shell of the test job, with what the browsers its script runs need
+fn test_shell(n: &NodeFacts, package: &str) -> Shell {
+    let mut shell = shell(n, package);
+    let mut hooks: Vec<String> = shell.hook.take().into_iter().collect();
+    if n.tests_use_chrome {
+        shell.packages.push(CHROMIUM.to_string());
+        hooks.push(CHROME_HOOK.to_string());
+    }
+    if n.tests_use_playwright {
+        shell = shell.with_browser_libs();
+        hooks.push(PLAYWRIGHT_HOOK.to_string());
+    }
+    shell.fonts = n.tests_use_chrome || n.tests_use_playwright;
+    shell.hook = (!hooks.is_empty()).then(|| hooks.join("; "));
+    shell
+}
+
+/// Download the browsers the project's version of Playwright was made for. A
+/// project whose own shell has them says so with the variable, and they are in
+/// the nix store then, where nothing can be added.
+///
+/// Firefox doesn't start as root in another user's home, and on GitHub the
+/// job's belongs to the user of the runner. WebKit is left out: it needs the
+/// very library versions of the Ubuntu release it was built on.
+fn install_playwright_browsers(n: &NodeFacts) -> Step {
+    Step::run(
+        "Install browsers",
+        format!(
+            "chown \"$(id -u)\" \"$HOME\" && \
+             {{ [ -n \"${{PLAYWRIGHT_BROWSERS_PATH:-}}\" ] || {}; }}",
+            tool(n, "playwright install chromium firefox")
+        ),
+    )
+}
+
 /// Run the package.json test script
 #[derive(Default)]
 pub struct NodeTest {
@@ -249,9 +301,13 @@ impl Rule for NodeTest {
 
     fn jobs(&self, facts: &ProjectFacts) -> Vec<Job> {
         let n = node(facts);
-        let job = base_job(self.id(), self.name(), Stage::Test, 30, &n).with_steps(
-            steps_with_install(&n, Step::run("Run tests", run_script(&n, "test"))),
-        );
+        let mut steps = steps_with_install(&n, Step::run("Run tests", run_script(&n, "test")));
+        if n.tests_use_playwright {
+            steps.insert(steps.len() - 1, install_playwright_browsers(&n));
+        }
+        let job = base_job(self.id(), self.name(), Stage::Test, 30, &n)
+            .with_shell(test_shell(&n, package(&n)))
+            .with_steps(steps);
         // A bun project doesn't run on node, so the knob can't apply
         let versions: &[String] = match n.package_manager {
             NodePackageManager::Bun => &[],
@@ -261,7 +317,7 @@ impl Rule for NodeTest {
         // `parse_config`; one that still gets here falls back to the default
         vec![with_versions(job, versions, |v| {
             let configured = crate::config::nix::node_package(v);
-            shell(&n, configured.as_deref().unwrap_or(package(&n)))
+            test_shell(&n, configured.as_deref().unwrap_or(package(&n)))
         })]
     }
 }
@@ -596,6 +652,45 @@ mod tests {
             let job = &rule.jobs(&facts)[0];
             assert_eq!(job.shell, Some(Shell::new(&["nodejs_22", "python3"])), "{}", rule.id());
         }
+    }
+
+    /// Playwright downloads its own browsers, which need their libraries.
+    /// Everything else is told where nixpkgs' Chromium is.
+    #[test]
+    fn test_browsers_come_with_the_test_job_only() {
+        let project = |dependency: &str| {
+            let manifest =
+                format!(r#"{{"scripts": {{"test": "x"}}, "devDependencies": {{"{dependency}": "1"}}}}"#);
+            facts_with(&[("package.json", &manifest), ("yarn.lock", "")])
+        };
+        let versions = NodeTest {
+            versions: vec!["22".to_string(), "24".to_string()],
+        };
+
+        let facts = project("playwright");
+        let job = &mut NodeTest::default().jobs(&facts)[0];
+        let names = job.step_names();
+        assert_eq!(names[names.len() - 2..], ["Install browsers", "Run tests"]);
+        let install = "./node_modules/.bin/playwright install chromium firefox";
+        assert!(job.command("Install browsers").contains(install));
+        for shell in job.shells_mut().chain(versions.jobs(&facts)[0].shells_mut()) {
+            assert!(shell.browser_libs && shell.fonts);
+            assert!(!shell.packages.contains(&CHROMIUM.to_string()));
+            // corepack's directory stays on PATH
+            let hook = shell.hook.as_ref().unwrap();
+            assert!(hook.contains(COREPACK_DIR) && hook.contains(PLAYWRIGHT_HOOK), "{hook}");
+        }
+
+        let facts = project("puppeteer");
+        let job = &mut NodeTest::default().jobs(&facts)[0];
+        assert!(!job.step_names().contains(&"Install browsers"));
+        for shell in job.shells_mut().chain(versions.jobs(&facts)[0].shells_mut()) {
+            assert!(!shell.browser_libs && shell.fonts);
+            assert!(shell.packages.contains(&CHROMIUM.to_string()));
+            let hook = shell.hook.as_ref().unwrap();
+            assert!(hook.contains(COREPACK_DIR) && hook.contains(CHROME_HOOK), "{hook}");
+        }
+        assert_eq!(NodeLint.jobs(&facts)[0].shell, Some(shell(&node(&facts), "nodejs_22")));
     }
 
     #[test]

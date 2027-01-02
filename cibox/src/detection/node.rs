@@ -70,6 +70,12 @@ pub struct NodeFacts {
     pub pnpm_major: Option<u32>,
     /// The install step may compile a native addon, see [`uses_node_gyp`]
     pub uses_node_gyp: bool,
+    /// The test script runs a browser through Playwright, which only starts
+    /// the builds it downloads itself
+    pub tests_use_playwright: bool,
+    /// The test script runs the Chrome it finds on the machine, or the one a
+    /// variable names: karma, Puppeteer and Web Test Runner do
+    pub tests_use_chrome: bool,
 }
 
 pub(super) fn gather(path: &Path) -> Option<NodeFacts> {
@@ -82,6 +88,13 @@ pub(super) fn gather(path: &Path) -> Option<NodeFacts> {
 
     let (package_manager, has_lockfile) = package_manager(path);
     let is_yarn = package_manager == NodePackageManager::Yarn;
+    let test_words = test_words(&manifest);
+    // A test runner shows up in the script. A library doesn't: what imports
+    // it is a test, or the configuration of vitest.
+    let depends_on = |names: &[&str]| names.iter().any(|name| has_dependency(&manifest, name));
+    let runs = |commands: &[&str]| commands.iter().any(|command| test_words.contains(command));
+    let web_test_runner = runs(&["web-test-runner", "wtr"]);
+    let wtr_on_playwright = web_test_runner && depends_on(&["@web/test-runner-playwright"]);
 
     Some(NodeFacts {
         package_manager,
@@ -103,7 +116,64 @@ pub(super) fn gather(path: &Path) -> Option<NodeFacts> {
             .then(|| pnpm_major(path, &manifest))
             .flatten(),
         uses_node_gyp: uses_node_gyp(path, &manifest),
+        tests_use_playwright: depends_on(&[
+            "playwright",
+            "playwright-chromium",
+            "@vitest/browser-playwright",
+        ]) || (depends_on(&["@playwright/test"]) && runs(&["playwright"]))
+            || wtr_on_playwright,
+        tests_use_chrome: depends_on(&["puppeteer"])
+            || (depends_on(&["karma"]) && runs(&["karma"]))
+            || (depends_on(&["@web/test-runner"]) && web_test_runner && !wtr_on_playwright),
     })
+}
+
+/// The words of the commands `npm test` runs, those of the other package.json
+/// scripts it calls included.
+///
+/// A script is called by its name in any of a dozen ways (`npm run lint`,
+/// `yarn lint`, `run-s lint unit`) or by a pattern (`test:*`, `"/^test:.*/"`),
+/// so every word that is a name counts as a call, and one that ends like a
+/// prefix calls all scripts that start with it.
+fn test_words(manifest: &Value) -> Vec<&str> {
+    let mut uncalled: Vec<(&str, &str)> = manifest
+        .get("scripts")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, command)| Some((name.as_str(), command.as_str()?)))
+        .collect();
+    let mut words = vec!["test"];
+    let mut next = 0;
+    while let Some(&word) = words.get(next) {
+        next += 1;
+        let is_prefix = word.ends_with([':', '-']);
+        uncalled.retain(|(name, command)| {
+            let called = [Some(*name), name.strip_prefix("pre")]
+                .into_iter()
+                .flatten()
+                .any(|name| name == word || (is_prefix && name.starts_with(word)));
+            if called {
+                words_of(command).for_each(|word| words.push(word));
+            }
+            !called
+        });
+    }
+    words
+}
+
+/// The names in a shell command, without the `npm:` that `concurrently` wants
+/// in front of a script's
+fn words_of(command: &str) -> impl Iterator<Item = &str> {
+    command
+        .split(|c: char| !c.is_ascii_alphanumeric() && !"-_:.".contains(c))
+        .map(|word| word.trim_end_matches('.'))
+        .map(|word| {
+            ["npm:", "pnpm:", "yarn:", "bun:"]
+                .iter()
+                .find_map(|manager| word.strip_prefix(manager))
+                .unwrap_or(word)
+        })
 }
 
 /// The package.json script that type-checks the project, by the names projects
@@ -216,7 +286,7 @@ fn has_dependency(manifest: &Value, name: &str) -> bool {
         "peerDependencies",
     ]
     .iter()
-    .any(|section| manifest.pointer(&format!("/{section}/{name}")).is_some())
+    .any(|section| manifest.get(section).is_some_and(|deps| deps.get(name).is_some()))
 }
 
 /// Packages an addon depends on to be compiled, or to look for a prebuilt
@@ -468,6 +538,51 @@ mod tests {
         }
         // Only the whole name counts
         assert!(!uses_node_gyp("{}", "yarn.lock", "nanoid@^5:\nnode-gyp-build-optional@^5:\n"));
+    }
+
+    #[test]
+    fn test_browsers_the_test_script_runs() {
+        // Whether the tests use Playwright, and whether they use Chrome
+        let browsers = |dependency: &str, scripts: &str| {
+            let dir = tempdir().unwrap();
+            let manifest = format!(
+                r#"{{"devDependencies": {{"{dependency}": "*"}}, "scripts": {{{scripts}}}}}"#
+            );
+            fs::write(dir.path().join("package.json"), manifest).unwrap();
+            let facts = gather(dir.path()).unwrap();
+            (facts.tests_use_playwright, facts.tests_use_chrome)
+        };
+
+        // The script of a project that uses a library doesn't mention it
+        for library in ["playwright", "playwright-chromium", "@vitest/browser-playwright"] {
+            assert_eq!(browsers(library, r#""test": "vitest""#), (true, false), "{library}");
+        }
+        assert_eq!(browsers("puppeteer", r#""test": "jest""#), (false, true));
+        assert_eq!(browsers("jsdom", r#""test": "jest""#), (false, false));
+
+        // A test runner counts when `npm test` gets to it
+        let wtr = r#""test": "wtr --coverage""#;
+        assert_eq!(browsers("@web/test-runner", wtr), (false, true));
+        assert_eq!(browsers("@web/test-runner-playwright", wtr), (true, false));
+        for (scripts, called) in [
+            (r#""test": "karma start""#, true),
+            (r#""test": "./node_modules/.bin/karma start""#, true),
+            (r#""test": "npm run lint && npm run unit", "unit": "karma start""#, true),
+            (r#""test": "yarn a", "a": "yarn b", "b": "yarn a; karma start""#, true),
+            (r#""test": "mocha", "pretest": "karma start""#, true),
+            (r#""test": "run-s test:*", "test:web": "karma start""#, true),
+            (r#""test": "pnpm run \"/^test:.*/\"", "test:web": "karma start""#, true),
+            (r#""test": "concurrently 'npm:test-*'", "test-web": "karma start""#, true),
+            (r#""test": "mocha", "test:web": "karma start""#, false),
+            (r#""test": "mocha -- - .", "web": "karma start""#, false),
+            (r#""test": "node karma-like.js""#, false),
+        ] {
+            assert_eq!(browsers("karma", scripts), (false, called), "{scripts}");
+            let scripts = scripts.replace("karma start", "playwright test");
+            if !scripts.contains("karma") {
+                assert_eq!(browsers("@playwright/test", &scripts), (called, false), "{scripts}");
+            }
+        }
     }
 
     #[test]

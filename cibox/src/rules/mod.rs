@@ -665,13 +665,19 @@ mod tests {
         fs::remove_file(dir.path().join("pnpm-lock.yaml")).unwrap();
         fs::write(dir.path().join("bun.lock"), "").unwrap();
         let bun = crate::detection::gather_facts(dir.path());
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"devDependencies": {"playwright": "1", "puppeteer": "1"}}"#,
+        )
+        .unwrap();
+        let browsers = crate::detection::gather_facts(dir.path());
 
         // A shell of the project's own, with a variable the jobs set as well
         let mut based = config.clone();
         based.nix.shell = Some("mkShellNoCC { env.LD_LIBRARY_PATH = \"/x\"; }".to_string());
 
         let mut expressions: Vec<String> = Vec::new();
-        for facts in [ProjectFacts::default(), pnpm, bun] {
+        for facts in [ProjectFacts::default(), pnpm, bun, browsers] {
             for mut job in all_jobs(&facts, &config)
                 .into_iter()
                 .chain(all_jobs(&facts, &CiboxConfig::default()))
@@ -691,7 +697,10 @@ mod tests {
     #[test]
     fn test_shell_expressions_cover_the_variants() {
         let expressions = all_shell_expressions();
-        for needle in ["rustup", "go_1_27", "python314", "nodejs_26", "bun", "shellHook", "openssl"] {
+        for needle in [
+            "rustup", "go_1_27", "python314", "nodejs_26", "bun", "shellHook", "openssl", "chromium",
+            "gtk3",
+        ] {
             assert!(
                 expressions.iter().any(|e| e.contains(needle)),
                 "{needle} is in no shell: {expressions:#?}"

@@ -234,6 +234,33 @@ checked with `tsc --noEmit`, or with `vue-tsc` if it depends on that. A
 have, needs `--build` instead: `tsc` checks no files there otherwise, and
 succeeds.
 
+### Tests in a browser
+
+`node-test` gives the test script the browsers it runs, which a container
+lacks. They are only for a project that needs them, as they take a minute to
+install: one that depends on `playwright`, `playwright-chromium`,
+`@vitest/browser-playwright` or `puppeteer`, or whose `test` script gets to
+`playwright test`, `karma` or `web-test-runner`. "Gets to" follows the
+package.json scripts it calls. Only the root package.json counts, not those of
+a monorepo's packages.
+
+- Playwright starts nothing but the builds made for its own version, so an
+  "Install browsers" step downloads them with the project's `playwright
+  install`. nix-ld starts them, with the libraries the dev shell adds to
+  `NIX_LD_LIBRARY_PATH`. The step is skipped when the project's own dev shell
+  sets `PLAYWRIGHT_BROWSERS_PATH`.
+- It installs Chromium and Firefox, not WebKit, which needs the library
+  versions of one Ubuntu release. A project that tests in WebKit by default
+  fails with "Executable doesn't exist". Its `test` script has to leave that
+  browser out.
+- Firefox refuses to run as root when `$HOME` belongs to someone else, as it
+  does in a job container on GitHub, so the step makes root its owner.
+- karma, Puppeteer and Web Test Runner get Chromium from nixpkgs, through
+  `CHROME_BIN`, `CHROME_PATH` and `PUPPETEER_EXECUTABLE_PATH`. It is the newest
+  one, not the one a version of Puppeteer names. It runs without its sandbox,
+  which doesn't start as root.
+- Browsers run headless: there is no display. Cypress gets nothing.
+
 ### Prettier
 
 `node-fmt` runs `prettier --check` on the files the project itself formats. It
@@ -499,9 +526,10 @@ What the shells hold:
   because node-gyp is written in Python: there is a `binding.gyp`, or
   package.json or the lockfile names a package addons are built with
   (`node-gyp`, `node-gyp-build`, `node-addon-api`, `nan`, `prebuild-install`).
-- The `vhs` job gets fonts through `FONTCONFIG_FILE`, since the image has none:
-  JetBrains Mono, VHS's default, and DejaVu. A tape that sets another
-  `FontFamily` is drawn in one of these.
+- The `vhs` job, and `node-test` when it runs a browser, get fonts through
+  `FONTCONFIG_FILE`, since the image has none: JetBrains Mono, VHS's default,
+  DejaVu, and Liberation, which has the metrics of Arial. A tape that sets
+  another `FontFamily` is drawn in one of these.
 - The default Python and Node.js follow the project (`requires-python`,
   setup.cfg's `python_requires`, `.python-version`, `engines.node`, `.nvmrc`,
   `.node-version`) among the
